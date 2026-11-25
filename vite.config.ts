@@ -8,7 +8,7 @@ export default defineConfig({
     name: 'tizen-widget',
     closeBundle() {
       const config = readFileSync('tizen-meta/config.xml', 'utf-8')
-        .replace(/version="[^"]*"/, `version="${pkg.version}"`)
+        .replace(/(<widget\b[^>]*\bversion=")[^"]*(")/, `$1${pkg.version}$2`)
       writeFileSync('dist/config.xml', config)
       copyFileSync('tizen-meta/icon.png', 'dist/icon.png')
       copyFileSync('LICENSE', 'dist/LICENSE')
