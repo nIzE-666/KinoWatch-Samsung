@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { getAudioTrackName, saveAudioPreference, getSavedAudioPreference, findAudioIndex } from '../../src/storage'
+import { getAudioTrackName, saveAudioPreference, getSavedAudioPreference, findAudioIndex, AUDIO_PREF_LIMIT } from '../../src/storage'
 
 describe('audio preference', () => {
   beforeEach(() => {
@@ -80,5 +80,15 @@ describe('audio preference', () => {
       { id: 99, lang: 'rus', type: { title: 'Дубляж' }, author: { title: 'LostFilm' } }
     ]
     expect(findAudioIndex(nextEpisodeAudios, saved)).toBe(1)
+  })
+
+  it('prunes oldest audio preference entries beyond AUDIO_PREF_LIMIT', () => {
+    for (let id = 1; id <= AUDIO_PREF_LIMIT + 5; id++) {
+      saveAudioPreference(id, { id, lang: 'rus', type: { title: 'Дубляж' } })
+    }
+    expect(getSavedAudioPreference(1)).toBeNull()
+    expect(getSavedAudioPreference(5)).toBeNull()
+    expect(getSavedAudioPreference(6)?.id).toBe(6)
+    expect(getSavedAudioPreference(AUDIO_PREF_LIMIT + 5)?.id).toBe(AUDIO_PREF_LIMIT + 5)
   })
 })

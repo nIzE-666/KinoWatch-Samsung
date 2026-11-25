@@ -9,10 +9,7 @@ was inspected as a historical reference. No code or assets from that repository
 are incorporated into this MIT application. The new Samsung adapter follows
 Samsung's public API documentation.
 
-Runtime dependencies: Preact (MIT), hls.js (Apache-2.0, browser fallback only),
-@sentry/browser (MIT, inherited diagnostic calls, no configured transport).
-Sentry runtime packages @sentry/core and @sentry-internal/browser-utils,
-feedback, replay and replay-canvas carry their included MIT licenses.
+Runtime dependencies: Preact (MIT), hls.js (Apache-2.0, browser fallback only).
 Dependency licenses are included by scripts/package-tizen.ps1 in the widget.
 The Vite build includes dependency notices and the full
 [Apache License 2.0](licenses/APACHE-2.0.txt) used by hls.js.

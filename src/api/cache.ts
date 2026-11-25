@@ -7,6 +7,7 @@ const cache = new Map<string, CacheEntry<unknown>>()
 const inflight = new Map<string, Promise<unknown>>()
 
 const DEFAULT_TTL = 5 * 60 * 1000
+export const MAX_CACHE_ENTRIES = 250
 
 export function getCached<T>(key: string, ttl: number = DEFAULT_TTL): T | null {
   const entry = cache.get(key)
@@ -17,14 +18,25 @@ export function getCached<T>(key: string, ttl: number = DEFAULT_TTL): T | null {
     return null
   }
 
+  // Refresh LRU recency in Map insertion order.
+  cache.delete(key)
+  cache.set(key, entry)
   return entry.data as T
 }
 
 export function setCache<T>(key: string, data: T): void {
+  if (cache.has(key)) {
+    cache.delete(key)
+  }
   cache.set(key, {
     data,
     timestamp: Date.now()
   })
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
 }
 
 export function invalidateCache(pattern?: string): void {

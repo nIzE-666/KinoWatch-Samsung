@@ -5,12 +5,26 @@ import { withHlsAudioIndex } from '../platform/media'
 export function streamCandidates(primary: string, files: VideoFile[], quality: string, audioIndex: number): string[] {
   const file = files.find(file => file.quality === quality)
   const urls = file?.url
-  // On the 2020 TV the supplied HEVC HLS can buffer to 99% without becoming
-  // READY. The MP4 at the same quality has been verified to play on this TV.
-  const candidates = (urls?.hls4 === primary
-    ? [primary, urls?.hls2, urls?.hls, urls?.http]
-    : [urls?.http, primary, urls?.hls2, urls?.hls4, urls?.hls])
+  const isHttpMp4 = (url?: string) => !!url && (url === urls?.http || /\.mp4(?:\?|$)/i.test(url))
+  const primaryIsHls = !!primary && !isHttpMp4(primary)
+  const primaryIsHls4 = !!urls?.hls4 && (
+    primary === urls.hls4 ||
+    withHlsAudioIndex(urls.hls4, audioIndex) === primary
+  )
+  // Always prefer HLS streams (hls4 -> primary HLS -> hls2 -> hls) because
+  // progressive MP4 hangs/crashes on seek in Samsung AVPlay. Keep HTTP MP4 only
+  // as the final fallback.
+  const hlsCandidates = [
+    primaryIsHls4 ? primary : urls?.hls4,
+    primaryIsHls ? primary : undefined,
+    urls?.hls2,
+    urls?.hls
+  ]
     .filter((url): url is string => !!url && /^https?:\/\//i.test(url))
     .map(url => withHlsAudioIndex(url, audioIndex))
-  return Array.from(new Set(candidates))
+  const fallbackCandidates = [
+    primaryIsHls ? undefined : primary,
+    urls?.http
+  ].filter((url): url is string => !!url && /^https?:\/\//i.test(url))
+  return Array.from(new Set([...hlsCandidates, ...fallbackCandidates]))
 }

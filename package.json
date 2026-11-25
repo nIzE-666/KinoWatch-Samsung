@@ -20,7 +20,6 @@
     "Chrome 69"
   ],
   "dependencies": {
-    "@sentry/browser": "^10.32.1",
     "hls.js": "^1.5.20",
     "preact": "^10.25.4"
   },

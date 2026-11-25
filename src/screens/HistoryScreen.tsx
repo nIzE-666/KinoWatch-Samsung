@@ -121,7 +121,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
 
     try {
       let page = 1
-      let collected: HistoryItem[] = []
+      const collected: HistoryItem[] = []
       let hasMore = true
       const target = Math.max(listPerRow, 1) * 4
 
@@ -154,7 +154,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setLoadingMore(true)
     try {
       let page = listPage + 1
-      let collected = [...listItems]
+      const collected = [...listItems]
       let hasMore = true
       const before = collected.length
       while (hasMore && collected.length === before) {

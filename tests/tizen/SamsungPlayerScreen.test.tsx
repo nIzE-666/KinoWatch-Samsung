@@ -46,7 +46,7 @@ describe('Samsung player recovery and remote controls', () => {
   })
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
-  it('starts the verified MP4 directly and falls back if that preparation fails', async () => {
+  it('prefers HLS first and falls back to MP4 if HLS preparation fails', async () => {
     let attempt = 0
     vi.mocked(api.prepareAsync).mockImplementation((success, failure) => {
       if (++attempt === 1) failure('PLAYER_ERROR_CONNECTION_FAILED')
@@ -55,7 +55,7 @@ describe('Samsung player recovery and remote controls', () => {
     mount()
     await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
     expect(vi.mocked(api.open).mock.calls.map(call => call[0])).toEqual([
-      'https://example.test/720.mp4', 'https://example.test/master-v1a1.m3u8'
+      'https://example.test/master-v1a1.m3u8', 'https://example.test/720.mp4'
     ])
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -110,5 +110,88 @@ describe('Samsung player recovery and remote controls', () => {
     await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/1080.mp4'))
     expect(api.seekTo).toHaveBeenLastCalledWith(42000, expect.any(Function), expect.any(Function))
     expect(state).toBe('PAUSED')
+  })
+
+  it('buffers rapid seek presses into a single debounced seekTo and previews immediately', async () => {
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    act(() => listener.oncurrentplaytime(20000))
+    onTimeUpdate.mockClear()
+    vi.mocked(api.seekTo).mockClear()
+
+    key(39) // +10s -> 30s
+    key(39) // +10s -> 40s
+    key(417) // FAST_FORWARD +30s -> 70s
+
+    // Preview updates immediately while AVPlay seekTo has not fired yet.
+    expect(document.querySelector('.player-time')?.textContent).toContain('1:10')
+    expect(api.seekTo).not.toHaveBeenCalled()
+    expect(onTimeUpdate).not.toHaveBeenCalled()
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(api.seekTo).toHaveBeenCalledTimes(1)
+    expect(api.seekTo).toHaveBeenCalledWith(70000, expect.any(Function), expect.any(Function))
+    expect(onTimeUpdate).toHaveBeenCalledTimes(1)
+    expect(onTimeUpdate).toHaveBeenCalledWith(70)
+  })
+
+  it('resets recovery attempts after stable playback and recovers from INVALID_URI', async () => {
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    // Exhaust 2 consecutive attempts with an expired link error.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      act(() => listener.onerror('PLAYER_ERROR_INVALID_URI'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+      await waitFor(() => expect(api.play).toHaveBeenCalledTimes(attempt + 1))
+    }
+
+    // Simulate 5 distinct seconds of stable playback to reset recovery budget.
+    for (let sec = 2; sec <= 6; sec++) {
+      act(() => listener.oncurrentplaytime(sec * 1000))
+    }
+
+    // A later drop should recover automatically again.
+    act(() => listener.onerror('PLAYER_ERROR_CONNECTION_FAILED'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
+    await waitFor(() => expect(api.play).toHaveBeenCalledTimes(4))
+    expect(getMediaLinks).toHaveBeenCalledTimes(3)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('focuses the currently playing episode when opening the episodes panel', async () => {
+    const onPlayEpisode = vi.fn()
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series"
+      mediaId={77} season={2} episode={2}
+      seasonsSummary={[
+        { number: 1, episodes: [{ number: 1, title: 'Pilot' }, { number: 2, title: 'Second' }] },
+        { number: 2, episodes: [{ number: 1, title: 'Return' }, { number: 2, title: 'Current Ep' }] }
+      ]}
+      onPlayEpisode={onPlayEpisode}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    key(52) // Episodes panel
+    const selected = document.querySelector('.player-panel-item.selected')
+    expect(selected?.textContent).toContain('S2 E2 Current Ep')
+  })
+
+  it('does not write localStorage on every second tick of oncurrentplaytime', async () => {
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Test video"
+      itemId={99} mediaId={77} onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    setItemSpy.mockClear()
+
+    for (let sec = 2; sec <= 8; sec++) {
+      act(() => listener.oncurrentplaytime(sec * 1000))
+    }
+
+    expect(setItemSpy).not.toHaveBeenCalled()
+    setItemSpy.mockRestore()
   })
 })

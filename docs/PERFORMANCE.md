@@ -40,6 +40,39 @@ Long playback and recovery from another connection interruption remain unverifie
 Production bundle: **589.02 kB**, gzip **177.32 kB**; temporary PC diagnostics
 are disabled in the final package.
 
+Samsung fork optimization pass (**2026-11-25**, local PC verification before TV
+re-test):
+- AVPlay stability & responsiveness: `streamCandidates` now always prioritizes
+  HLS (`hls4` -> primary HLS -> `hls2` -> `hls`) with HTTP MP4 strictly as the
+  last fallback (fixing audio-switch `master-v1aN` regression); safe URL
+  hostname parsing in `SamsungAVPlayer.load()` and `SamsungPlaybackScreen`;
+  450 ms debounced buffered seek with immediate preview and flush-on-real-seek;
+  automatic recovery resets after 5 stable playback ticks and covers
+  `PLAYER_ERROR_INVALID_URI` and `PrepareTimeout` with `refresh: true`; removed
+  per-second synchronous `localStorage` writes from `onTime`/`timeupdate`;
+  single stable `keydown` listener; throttled `onBuffering` updates; episodes
+  panel focuses the current `(season, episode)`; full `useI18n()` localization;
+  visible playback-error toast in `App.handlePlay`.
+- Catalogue, memory & bundle: removed unused `@sentry/browser` dependency and
+  license artifacts; added raw-string parse caching for `getTokens()` and
+  `getLocalSettings()` and capped `kpuppy_audio_*` preferences at 100 entries;
+  added LRU eviction (`MAX_CACHE_ENTRIES = 250`) to `src/api/cache.ts`; moved
+  `screenFocus` in `App` to `useRef` and kept `ScreenManager` mounted under
+  `.player-preparing-overlay` with input blocked; added shared
+  `IntersectionObserver` lazy loading (`rootMargin: '300px 400px'`) in
+  `PosterImage`, prioritized the first 4 home shelves in `MainScreen`, reduced
+  `VirtualGrid` `renderBuffer` for unfocused seasons in `SeasonsScreen`, and
+  replaced focused card `drop-shadow` with `box-shadow`.
+- Chromium 69 CSS & lint hygiene: replaced all `aspect-ratio` rules with
+  `padding-top` percentage boxes and replaced all 14 `gap` declarations with
+  margins (`0` `aspect-ratio:` and `0` `gap:` in production bundle); resolved
+  all 5 ESLint errors and 11 Stylelint errors.
+- Automated baseline (PC): **695 passing tests** across **56 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings), production bundle **588 666 bytes (588.67 kB)**,
+  gzip **176.80 kB**. Real-TV profiling on UE43TU7090UXRU pending next device
+  session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
@@ -97,14 +130,24 @@ material performance change or dependency upgrade.
 | Playback progress submission | wall-clock 10s while playing, plus pause/exit/hide; localStorage snapshot | existing player callback + interval; power-off keeps last local time |
 | API cache default TTL | 5 minutes | `src/api/cache.ts` |
 
-The full repository ESLint baseline at v0.0.91 contains five pre-existing
-errors outside this performance batch: invalid `react-hooks/exhaustive-deps`
-disable comments in Bookmarks/Category and `prefer-const` findings in
-Collections/History. There are also two existing `no-explicit-any` warnings in
-`kinopub.ts`. Do not report these as a regression from unrelated work, but do
-not add new lint debt.
+The full repository ESLint baseline previously contained five pre-existing
+errors; as of **2026-11-25** both ESLint (`npm run lint`) and Stylelint
+(`npm run lint:css`) report **0 errors** (and 0 `flexbox-gap` warnings). Do not
+add new lint debt.
 
 ## 4. Implemented optimizations
+
+### KinoWatch Tizen pass (2026-11-25)
+
+| Area | Current design | Expected effect |
+| --- | --- | --- |
+| Samsung stream priority | `streamCandidates` always puts HLS (`hls4` -> primary HLS -> `hls2` -> `hls`) before HTTP MP4 even after `withHlsAudioIndex` rewrites `master-v1aN` | Avoids falling back to AVPlay MP4 seek hangs when switching audio tracks |
+| Samsung seek & UI load | 450 ms debounced buffered seek with immediate preview, throttled `onBuffering` (>=5% and >=200 ms), single stable `keydown` listener, no per-second `localStorage` writes in `onTime`/`timeupdate` | Prevents dropped remote seek presses, reduces main-thread jank and synchronous storage I/O during playback |
+| Recovery & errors | `recoveryAttempts` resets after 5 stable ticks; auto-recovery refreshes links on `PLAYER_ERROR_INVALID_URI` and `PrepareTimeout`; `App.handlePlay` displays a dismissible error toast instead of swallowing failures | Keeps long sessions resilient to CDN link expiry and surfaces startup errors clearly |
+| Play preparation & App focus | `ScreenManager` stays mounted under `.player-preparing-overlay` (input blocked); `screenFocus` moved to `useRef` | Eliminates browse UI unmount/remount churn on Play and avoids full `App`/`SideMenu` re-renders on D-pad navigation |
+| Poster & shelf loading | Shared `IntersectionObserver` (`300px 400px`) gates `PosterImage` `src` and stall timers; `MainScreen` loads the first 4 shelves before lower shelves; `SeasonsScreen` reduces `renderBuffer` for unfocused seasons | Eliminates initial Chromium 69 poster download/decode storm and reduces offscreen DOM/image pressure |
+| Caches, storage & bundle | Unused `@sentry/browser` removed; `getTokens`/`getLocalSettings` reuse parsed values when raw storage is unchanged; `kpuppy_audio_*` pruned at 100 entries; API cache uses 250-entry LRU; card focus uses `box-shadow` instead of `drop-shadow` | Bounds memory/storage growth over long sessions and avoids GPU filter repaints |
+| Chrome 69 CSS compatibility | Replaced all `aspect-ratio` and `gap` rules with `padding-top` boxes and margins (`0` occurrences in built bundle) | Ensures consistent card geometry and spacing on Tizen 5.5 / Chromium 69 |
 
 ### v0.0.93
 
@@ -154,46 +197,40 @@ based on likely TV impact.
 
 ### P0 — highest expected impact
 
-1. **Play preparation unmounts the browse UI.**
-   `app.tsx` returns a standalone preparation overlay while there is no player,
-   so home/grids/posters can be destroyed and mounted again. Investigate
-   keeping `ScreenManager` mounted under the overlay. Verify Play, failed Play,
-   Back, native player return, trailers, and Live TV.
+1. ~~**Play preparation unmounts the browse UI.**~~ *(Implemented 2026-11-25)*
+   `ScreenManager` now stays mounted under `.player-preparing-overlay` while
+   input is blocked (`!state.playerPreparing`). Verify on real TV for Play,
+   failed Play, Back, trailers, and Live TV.
 
-2. **Card poster downloads are not truly lazy on Chrome 53.**
-   `PosterImage` retries stalled requests, but its native `loading="lazy"`
-   attribute cannot be trusted on the target browser. A home screen may start
-   many poster downloads and decodes at once. Prefer explicit visible/near-
-   visible source gating or row/card windowing. Preserve retry behavior.
+2. ~~**Card poster downloads are not truly lazy on Chrome 53/69.**~~ *(Implemented 2026-11-25)*
+   `PosterImage` now gates `src` and the stall timer via a shared
+   `IntersectionObserver` (`rootMargin: '300px 400px'`) with immediate fallback
+   when unsupported, and `MainScreen` prioritizes the first 4 shelves.
 
 3. **Quality navigation reloads the stream on every Up/Down step.**
-   `PlayerScreen.selectQuality` immediately tears down and reloads playback.
-   Prefer moving a pending highlight and applying on Enter, or a carefully
-   tested debounce. Verify audio selection, resume time, MSE fallback, Back,
-   pointer clicks, and colored remote keys.
+   Already fixed in Samsung players (apply on OK); still open in legacy webOS
+   `PlayerScreen` if needed.
 
-4. **Large season screens can mount too many episode images.**
-   `VirtualGrid` defaults to a render buffer of 48 and multiple season grids
-   can coexist. Measure DOM nodes and memory for a long-running series. Options
-   include a smaller buffer for unfocused seasons or mounting only the focused
-   season grid.
+4. ~~**Large season screens can mount too many episode images.**~~ *(Mitigated 2026-11-25)*
+   `SeasonsScreen` now passes a smaller `renderBuffer` to `VirtualGrid` for
+   unfocused seasons (`Math.max(episodesPerRow, 6)` vs `24` for focused).
 
 ### P1 — meaningful, measure before implementation
 
-1. **Focus and search state are lifted into `App`.** Frequent D-pad or IME
-   updates may reconcile the base layout and menu. Consider keeping transient
-   focus/query state local and persisting it only on leave/select/Back.
+1. **Focus and search state are lifted into `App`.** *(Partially implemented 2026-11-25)*
+   `screenFocus` is now stored in a `useRef` to avoid `App`/`SideMenu`
+   re-renders on D-pad movement; search state remains lifted.
 2. **Search and category loading can replace the existing grid.** Prefer soft
    loading, retained results, and request-generation guards so stale responses
    cannot overwrite newer filters.
 3. **All home rows and cards stay mounted.** Measure DOM count, image requests,
    and focus-navigation cost before adding vertical/horizontal windowing.
-4. **Tokens are parsed from localStorage in API paths.** Consider an in-memory,
-   write-through token cache if profiling shows meaningful synchronous storage
-   cost during home fan-out.
-5. **The API cache is unbounded and uses substring invalidation.** Consider an
-   LRU/size cap plus exact-key or explicit-prefix invalidation. Preserve
-   in-flight deduplication and current navigation behavior.
+4. ~~**Tokens are parsed from localStorage in API paths.**~~ *(Implemented 2026-11-25)*
+   `getTokens()` and `getLocalSettings()` now cache parsed objects keyed by the
+   raw storage string.
+5. ~~**The API cache is unbounded and uses substring invalidation.**~~ *(Partially implemented 2026-11-25)*
+   `src/api/cache.ts` now enforces a 250-entry LRU cap while preserving
+   `withInflight` and `invalidateCache`.
 6. **hls.js runs on the main thread with 40-second buffers.** Measure buffering,
    memory, and dropped frames on weak TVs before changing buffer sizes. Network
    stability may be more important than lower memory use.
@@ -206,11 +243,11 @@ based on likely TV impact.
 
 ### P2 — lower expected impact
 
-1. Focused movie cards use CSS `drop-shadow`, which can be expensive on an old
-   GPU. It is disabled during wheel movement; compare the remaining static
-   shadow with a simpler border/box-shadow on the actual TV.
-2. Per-title audio preferences (`kpuppy_audio_*`) are not pruned. A capped map
-   would prevent slow storage growth over long-lived installations.
+1. ~~Focused movie cards use CSS `drop-shadow`~~ *(Implemented 2026-11-25)* —
+   replaced with `box-shadow: 0 8px 16px rgba(0, 0, 0, 0.55)` and disabled
+   during wheel scrolling.
+2. ~~Per-title audio preferences (`kpuppy_audio_*`) are not pruned.~~ *(Implemented 2026-11-25)* —
+   pruned to the 100 most recent entries via `kpuppy_audio_index`.
 
 ## 6. Measurement protocol
 

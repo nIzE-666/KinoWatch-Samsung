@@ -1,8 +1,35 @@
-import { useEffect, useRef } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 
 const MAX_RETRIES = 3
 const STALL_MS = 5000
+const OBSERVER_ROOT_MARGIN = '300px 400px'
 let retryRequestId = 0
+
+let sharedObserver: IntersectionObserver | null = null
+let sharedObserverCtor: typeof IntersectionObserver | undefined
+const observerCallbacks = new WeakMap<Element, () => void>()
+
+function getSharedObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null
+  if (!sharedObserver || sharedObserverCtor !== IntersectionObserver) {
+    sharedObserverCtor = IntersectionObserver
+    sharedObserver = new IntersectionObserver(
+      entries => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue
+          const callback = observerCallbacks.get(entry.target)
+          if (callback) {
+            observerCallbacks.delete(entry.target)
+            sharedObserver?.unobserve(entry.target)
+            callback()
+          }
+        }
+      },
+      { rootMargin: OBSERVER_ROOT_MARGIN }
+    )
+  }
+  return sharedObserver
+}
 
 interface PosterImageProps {
   src?: string | null
@@ -32,12 +59,14 @@ function reloadImage(img: HTMLImageElement, src: string): void {
 }
 
 /**
- * Poster image with retries for aborted / stalled loads (common on webOS when
- * many cards mount at once or VirtualGrid unmounts mid-download).
+ * Poster image with Chromium 69-safe IntersectionObserver lazy loading and
+ * bounded retries for aborted / stalled loads.
  */
 export function PosterImage({ src, fallbackSrc, alt, class: className, loading = 'lazy', onFailure }: PosterImageProps) {
   const baseSrc = (src || '').trim()
   const fallbackBaseSrc = (fallbackSrc || '').trim()
+  const canObserve = loading !== 'eager' && typeof IntersectionObserver !== 'undefined'
+  const [shouldLoad, setShouldLoad] = useState(!canObserve)
   const imgRef = useRef<HTMLImageElement>(null)
   const retriesRef = useRef(0)
   const activeSrcRef = useRef(baseSrc)
@@ -52,7 +81,27 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
   }, [baseSrc, fallbackBaseSrc])
 
   useEffect(() => {
-    if (!baseSrc) return
+    if (!baseSrc || shouldLoad) return
+    if (loading === 'eager' || typeof IntersectionObserver === 'undefined') {
+      setShouldLoad(true)
+      return
+    }
+    const img = imgRef.current
+    const observer = getSharedObserver()
+    if (!img || !observer) {
+      setShouldLoad(true)
+      return
+    }
+    observerCallbacks.set(img, () => setShouldLoad(true))
+    observer.observe(img)
+    return () => {
+      observerCallbacks.delete(img)
+      observer.unobserve(img)
+    }
+  }, [baseSrc, loading, shouldLoad])
+
+  useEffect(() => {
+    if (!baseSrc || !shouldLoad) return
 
     let disposed = false
     let timeoutId = 0
@@ -100,19 +149,20 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       disposed = true
       window.clearTimeout(timeoutId)
     }
-  }, [baseSrc, fallbackBaseSrc])
+  }, [baseSrc, fallbackBaseSrc, shouldLoad])
 
   if (!baseSrc) return null
 
   return (
     <img
       ref={imgRef}
-      src={baseSrc}
+      src={shouldLoad ? baseSrc : undefined}
       alt={alt}
       class={className}
       loading={loading}
       decoding="async"
       onError={(event) => {
+        if (!shouldLoad) return
         const img = event.currentTarget
         if (retriesRef.current >= MAX_RETRIES) {
           // Preserve transient-error recovery for the episode image before

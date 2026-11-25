@@ -212,7 +212,19 @@
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 5px 8px;
+}
+
+.item-detail-inline > *,
+.item-detail-cast > *,
+.item-detail-block > * {
+  margin-right: 8px;
+  margin-bottom: 5px;
+}
+
+.item-detail-inline > *:last-child,
+.item-detail-cast > *:last-child,
+.item-detail-block > *:last-child {
+  margin-right: 0;
 }
 
 .item-detail-topline {
@@ -240,9 +252,17 @@
 .item-cast-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 2px 6px;
   flex: 1;
   min-width: 0;
+}
+
+.item-cast-list > * {
+  margin-right: 6px;
+  margin-bottom: 2px;
+}
+
+.item-cast-list > *:last-child {
+  margin-right: 0;
 }
 
 /* Kino.watch-style people links: green text with a quiet focused state. */
@@ -365,9 +385,12 @@
 .item-detail-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
   flex: 1;
   min-width: 0;
+}
+
+.item-detail-list > * + * {
+  margin-top: 2px;
 }
 
 .item-detail-list-item {
@@ -389,17 +412,28 @@
   margin-bottom: 18px;
 }
 
-.item-details-page .item-detail-inline,
-.item-details-page .item-detail-block {
-  gap: 8px 12px;
+.item-details-page .item-detail-inline > *,
+.item-details-page .item-detail-block > * {
+  margin-right: 12px;
+  margin-bottom: 8px;
 }
 
-.item-details-page .item-cast-list {
-  gap: 6px 9px;
+.item-details-page .item-detail-inline > *:last-child,
+.item-details-page .item-detail-block > *:last-child {
+  margin-right: 0;
 }
 
-.item-details-page .item-detail-list {
-  gap: 6px;
+.item-details-page .item-cast-list > * {
+  margin-right: 9px;
+  margin-bottom: 6px;
+}
+
+.item-details-page .item-cast-list > *:last-child {
+  margin-right: 0;
+}
+
+.item-details-page .item-detail-list > * + * {
+  margin-top: 6px;
 }
 
 .item-detail-more {
@@ -525,7 +559,6 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
   padding: 0 28px;
   font-size: 22px;
   font-weight: 600;
@@ -536,6 +569,10 @@
   min-height: 56px;
   height: 56px;
   box-sizing: border-box;
+}
+
+.item-button > * + * {
+  margin-left: 10px;
 }
 
 .item-button-primary {

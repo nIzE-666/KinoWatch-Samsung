@@ -35,7 +35,9 @@ vi.mock('../src/api/kinopub', () => ({
   getItem: vi.fn(),
   getMediaLinks: vi.fn(() => Promise.resolve({ files: [], subtitles: [] })),
   setOnAuthError: vi.fn(),
-  getDeviceInfo: vi.fn(),
+  getDeviceInfo: vi.fn(() => Promise.resolve(null)),
+  getWatchingProgress: vi.fn(() => Promise.resolve(null)),
+  invalidatePlaybackLists: vi.fn(),
   markTime: vi.fn(),
   registerDevice: vi.fn(() => Promise.resolve()),
   getUser: vi.fn(() => Promise.resolve({ username: 'testuser', avatar: null })),
@@ -487,6 +489,105 @@ describe('App Navigation', () => {
         expect(document.querySelector('.screen-base.is-hidden')).not.toBeNull()
         expect(document.querySelector('.screen-overlay .item-screen')).not.toBeNull()
         expect(document.querySelector('.main-screen')).not.toBeNull()
+      })
+    })
+  })
+
+  describe('Playback preparation and errors', () => {
+    beforeEach(() => {
+      vi.mocked(storage.isAuthenticated).mockReturnValue(true)
+      vi.mocked(storage.getTokens).mockReturnValue({
+        access: 'token',
+        refresh: 'refresh',
+        expiresAt: Date.now() + 100000
+      })
+    })
+
+    const itemFixture = {
+      id: 77,
+      title: 'Playable Movie',
+      type: 'movie',
+      year: 2024,
+      plot: 'Plot',
+      posters: { small: '', medium: '', big: '' },
+      rating: 8,
+      imdbRating: 7.5,
+      kinopoiskRating: 8.2,
+      quality: 1080,
+      views: 100,
+      directors: [],
+      actors: [],
+      countries: [],
+      genres: [],
+      videos: [{ id: 500, number: 1, title: '', files: [], audios: [], subtitles: [] }],
+      duration: { average: 120, total: 120 }
+    }
+
+    it('keeps ScreenManager mounted while preparing playback and shows visible error when no streamUrl is found', async () => {
+      vi.mocked(storage.getReturnTo).mockReturnValueOnce({
+        itemId: 77,
+        seriesId: null,
+        selectedMenuId: 'home',
+        screenFocus: {}
+      })
+      let resolvePlayItem!: (value: typeof itemFixture) => void
+      vi.mocked(kinopub.getItem)
+        .mockResolvedValueOnce(itemFixture)
+        .mockImplementationOnce(() => new Promise(resolve => { resolvePlayItem = resolve }))
+
+      renderApp()
+
+      await waitFor(() => {
+        expect(document.querySelector('.item-button-primary')).not.toBeNull()
+      })
+
+      fireEvent.click(document.querySelector('.item-button-primary')!)
+
+      await waitFor(() => {
+        expect(document.querySelector('.player-preparing-overlay')).not.toBeNull()
+        expect(document.querySelector('.side-menu')).not.toBeNull()
+        expect(document.querySelector('.item-screen')).not.toBeNull()
+      })
+
+      resolvePlayItem(itemFixture)
+
+      await waitFor(() => {
+        const alert = screen.getByRole('alert')
+        expect(alert.textContent).toContain('No playback link available')
+        expect(document.querySelector('.player-preparing-overlay')).toBeNull()
+      })
+
+      // OK dismisses the error toast cleanly.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(screen.queryByRole('alert')).toBeNull()
+      })
+    })
+
+    it('shows visible error toast when handlePlay throws', async () => {
+      vi.mocked(storage.getReturnTo).mockReturnValueOnce({
+        itemId: 77,
+        seriesId: null,
+        selectedMenuId: 'home',
+        screenFocus: {}
+      })
+      vi.mocked(kinopub.getItem)
+        .mockResolvedValueOnce(itemFixture)
+        .mockRejectedValueOnce(new Error('Network down'))
+
+      renderApp()
+
+      await waitFor(() => {
+        expect(document.querySelector('.item-button-primary')).not.toBeNull()
+      })
+
+      fireEvent.click(document.querySelector('.item-button-primary')!)
+
+      await waitFor(() => {
+        const alert = screen.getByRole('alert')
+        expect(alert.textContent).toContain('Failed to start playback')
+        expect(alert.textContent).toContain('Network down')
+        expect(document.querySelector('.player-preparing-overlay')).toBeNull()
       })
     })
   })

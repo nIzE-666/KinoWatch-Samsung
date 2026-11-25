@@ -145,7 +145,7 @@
 }
 
 .history-series-grid .movie-card-poster {
-  aspect-ratio: 16 / 9;
+  padding-top: 56.25%;
 }
 
 

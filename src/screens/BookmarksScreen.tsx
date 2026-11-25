@@ -151,7 +151,6 @@ export function BookmarksScreen({
       cancelled = true
     }
     // intentionally mount-only
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {

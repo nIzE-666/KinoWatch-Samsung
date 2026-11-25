@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { getMediaLinks } from '../api/kinopub'
 import { getAvailableQualities } from '../platform/media'
 import { setScreensaver } from '../platform/tizen'
+import { safeHostname } from '../tizen/avplay'
 import { playerDiagnostic, probeManifest } from '../tizen/diagnostics'
-import { saveLocalPlaybackProgress } from '../storage'
+import { useI18n } from '../i18n'
 import { PlayerScreen, type PlayerProps } from './PlayerScreen'
 import { SamsungPlayerScreen } from './SamsungPlayerScreen'
 
 /** MP4 seek blocks AVPlay on the tested TV. Use the media element for MP4. */
 export function SamsungPlaybackScreen(props: PlayerProps) {
+  const { t } = useI18n()
   const quality = props.initialQuality || getAvailableQualities(props.files)[0]
   const nativeHls4 = props.files?.find(file => file.quality === quality)?.url.hls4
   const mp4 = props.files?.find(file => file.quality === quality)?.url.http
@@ -34,9 +36,8 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     let active = true
     let timer = 0
     let firstTime = false
-    let savedSecond = -1
     const abort = new AbortController()
-    playerDiagnostic('html-load', { host: new URL(source).hostname, kind: 'mp4', resume: position })
+    playerDiagnostic('html-load', { host: safeHostname(source), kind: 'mp4', resume: position })
     const hls = (restart.files || latest.current.files)?.find(file => file.quality === quality)?.url.hls
     if (hls) void probeManifest(hls)
     const metadata = () => playerDiagnostic('html-metadata', { duration: Number.isFinite(video.duration) ? video.duration : 0 })
@@ -44,12 +45,6 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     const pause = () => setScreensaver(true)
     const waiting = () => { setBuffering(true); playerDiagnostic('html-wait', { resume: video.currentTime }) }
     const time = () => {
-      const second = Math.floor(video.currentTime)
-      const item = latest.current
-      if (second !== savedSecond && second > 0) {
-        savedSecond = second
-        if (item.itemId) saveLocalPlaybackProgress(item.itemId, video.currentTime, item.episode || 1, item.season)
-      }
       if (!firstTime && video.currentTime > 0) {
         firstTime = true
         playerDiagnostic('html-first-time', { resume: video.currentTime })
@@ -98,6 +93,6 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   return <>
     <PlayerScreen {...props} {...restart} key={`${props.url}:${restart.count}`}
       url={source} startTime={position} preferHttp />
-    {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />Загрузка видео…</div>}
+    {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />{t.playerLoadingVideo}</div>}
   </>
 }

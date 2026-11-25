@@ -276,6 +276,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
               items={season.episodes}
               focusedIndex={focusedRow === seasonIndex ? focusedCol : -1}
               itemsPerRow={episodesPerRow}
+              renderBuffer={focusedRow === seasonIndex ? 24 : Math.max(episodesPerRow, 6)}
               scrollToFocused={scrollWithFocus && focusedRow === seasonIndex}
               renderItem={(episode, index, focused) => (
                 <EpisodeCard

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
-import { getCached, setCache, invalidateCache, createCacheKey } from '../../src/api/cache'
+import { getCached, setCache, invalidateCache, createCacheKey, MAX_CACHE_ENTRIES } from '../../src/api/cache'
 
 describe('cache', () => {
   beforeEach(() => {
@@ -39,6 +39,19 @@ describe('cache', () => {
 
       vi.advanceTimersByTime(31 * 1000)
       expect(getCached('test', 60 * 1000)).toBeNull()
+    })
+    it('evicts least recently used entries when exceeding MAX_CACHE_ENTRIES', () => {
+      for (let i = 0; i < MAX_CACHE_ENTRIES; i++) {
+        setCache(`key:${i}`, i)
+      }
+      // Touch key:0 so it becomes most recently used.
+      expect(getCached('key:0')).toBe(0)
+
+      // Inserting one more should evict key:1 (oldest unused), keeping key:0.
+      setCache('key:overflow', 'new')
+      expect(getCached('key:1')).toBeNull()
+      expect(getCached('key:0')).toBe(0)
+      expect(getCached('key:overflow')).toBe('new')
     })
   })
 

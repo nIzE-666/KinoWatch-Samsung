@@ -110,7 +110,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   /** Fetch every remaining page so shuffle / A–Z operate on the full catalog. */
   const ensureAllLoaded = useCallback(async (): Promise<Collection[]> => {
-    let all = collectionsRef.current.slice()
+    const all = collectionsRef.current.slice()
     if (!hasMoreRef.current) return all
 
     setLoadingMore(true)

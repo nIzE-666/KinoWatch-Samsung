@@ -6,7 +6,7 @@ import { streamCandidates } from '../tizen/streamCandidates'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import { loadSubtitleCues, subtitleAt, type SubtitleCue } from '../tizen/subtitleCues'
 import { getAvailableQualities, getStreamUrl, withHlsAudioIndex } from '../platform/media'
-import { getAudioTrackName, saveAudioPreference, saveLocalPlaybackProgress } from '../storage'
+import { getAudioTrackName, saveAudioPreference } from '../storage'
 import { sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
@@ -15,6 +15,19 @@ import '../styles/samsung-player.css'
 
 type Panel = 'quality' | 'audio' | 'subtitles' | 'episodes'
 interface Choice { label: string; apply: () => void }
+interface EpisodeChoice extends Choice { seasonNumber: number; episodeNumber: number }
+
+const SEEK_DEBOUNCE_MS = 450
+const MAX_RECOVERY_ATTEMPTS = 2
+const STABLE_PLAYBACK_TICKS_FOR_RESET = 5
+const BUFFER_THROTTLE_MS = 200
+const BUFFER_THROTTLE_STEP = 5
+
+const RECOVERABLE_ERRORS = new Set([
+  'AVPlay: PLAYER_ERROR_CONNECTION_FAILED',
+  'AVPlay: PLAYER_ERROR_INVALID_URI',
+  'AVPlay: PrepareTimeout'
+])
 
 function formatTime(seconds: number): string {
   const value = Math.max(0, Math.floor(seconds))
@@ -33,10 +46,13 @@ function trackLabel(track: AVPlayTrack): string {
 
 export function SamsungPlayerScreen(props: PlayerProps) {
   const { t } = useI18n()
+  const tRef = useRef(t)
+  tRef.current = t
   const latest = useRef(props)
   latest.current = props
   const session = useRef<SamsungAVPlayer | null>(null)
   const time = useRef(props.startTime || 0)
+  const durationRef = useRef(0)
   const playing = useRef(false)
   const ended = useRef(false)
   const stream = useRef(props.url)
@@ -46,12 +62,21 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const refreshAbort = useRef<AbortController | null>(null)
   const recoveryTimer = useRef(0)
   const recoveryAttempts = useRef(0)
+  const stableSeconds = useRef(0)
   const selectedQuality = useRef(props.initialQuality || '')
   const cues = useRef<SubtitleCue[]>([])
   const cueShift = useRef(0)
   const subtitleAbort = useRef<AbortController | null>(null)
   const nativeSubtitle = useRef<number | null>(null)
   const lastDisplayedSecond = useRef(-1)
+  const pendingSeek = useRef<number | null>(null)
+  const seekTimer = useRef(0)
+  const seekInFlight = useRef(false)
+  const lastBufferBusy = useRef(true)
+  const lastBufferPercent = useRef(0)
+  const lastBufferUpdateAt = useRef(0)
+  const recoverRef = useRef<(message: string, pausedOverride?: boolean) => void>(() => {})
+
   const [currentTime, setCurrentTime] = useState(props.startTime || 0)
   const [duration, setDuration] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -72,30 +97,43 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const reportError = useCallback((error: unknown) => {
-    setNotice(error instanceof Error ? error.message : 'Не удалось применить настройку')
+  const reportError = useCallback((err: unknown) => {
+    setNotice(err instanceof Error ? err.message : tRef.current.playerSettingError)
     setVisible(true)
   }, [])
+
+  const clearPendingSeek = useCallback(() => {
+    window.clearTimeout(seekTimer.current)
+    seekTimer.current = 0
+    pendingSeek.current = null
+    seekInFlight.current = false
+  }, [])
+
   const flush = useCallback(() => latest.current.onTimeUpdate?.(time.current), [])
+
   const leave = useCallback(() => {
     loadSequence.current++
+    clearPendingSeek()
     window.clearTimeout(recoveryTimer.current)
     refreshAbort.current?.abort()
     flush()
     session.current?.close()
     latest.current.onBack()
-  }, [flush])
+  }, [clearPendingSeek, flush])
 
   const reload = useCallback(async (url: string, position: number, paused = !playing.current, refresh = false) => {
     const player = session.current
     if (!player) return
     const sequence = ++loadSequence.current
+    clearPendingSeek()
     window.clearTimeout(recoveryTimer.current)
     refreshAbort.current?.abort()
     stream.current = url
     ended.current = false
+    stableSeconds.current = 0
     setError(null)
     setNotice(null)
+    lastBufferBusy.current = true
     setBuffering(true)
     loading.current = true
     if (refresh && latest.current.mediaId) {
@@ -116,17 +154,19 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     const options = streamCandidates(url, resolvedFiles.current, selectedQuality.current, audioSelection.current)
     if (!options.length) {
       loading.current = false
+      lastBufferBusy.current = false
       setBuffering(false)
-      setError('Нет доступной ссылки для воспроизведения')
+      setError(tRef.current.playerNoStreamUrl)
       return
     }
     for (let index = 0; index < options.length; index++) {
       if (sequence !== loadSequence.current) return
       try {
         stream.current = options[index]
-        if (index) setNotice('Проверка другого формата потока…')
+        if (index) setNotice(tRef.current.playerTryingAltFormat)
         const media = await player.load(options[index], position, paused, 45000)
         if (sequence !== loadSequence.current) return
+        durationRef.current = media.duration
         setDuration(media.duration)
         setTracks(media.tracks)
         setLive(media.live)
@@ -140,32 +180,43 @@ export function SamsungPlayerScreen(props: PlayerProps) {
             if (audio) player.selectAudio(audio.index)
           }
           if (nativeSubtitle.current !== null) player.selectSubtitle(nativeSubtitle.current)
-        } catch (error) { reportError(error) }
+        } catch (trackError) { reportError(trackError) }
         return
-      } catch (error) {
+      } catch (loadError) {
         if (sequence !== loadSequence.current) return
         if (index < options.length - 1) continue
+        const message = loadError instanceof Error ? loadError.message : tRef.current.playerAvplayError
         loading.current = false
         playing.current = false
         setIsPlaying(false)
+        lastBufferBusy.current = false
         setBuffering(false)
-        setError(error instanceof Error ? error.message : 'Ошибка AVPlay')
+        if (RECOVERABLE_ERRORS.has(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
+          recoverRef.current(message, paused)
+          return
+        }
+        setError(message)
         setVisible(true)
       }
     }
-  }, [reportError])
+  }, [clearPendingSeek, reportError])
 
-  const recoverConnection = useCallback((message: string) => {
+  const recoverConnection = useCallback((message: string, pausedOverride?: boolean) => {
     if (loading.current) return // Preparation failures are handled by format fallback.
-    const paused = !playing.current
+    const paused = pausedOverride ?? !playing.current
     playing.current = false
+    stableSeconds.current = 0
     setIsPlaying(false)
     flush()
-    if (message === 'AVPlay: PLAYER_ERROR_CONNECTION_FAILED' && !document.hidden && recoveryAttempts.current < 2) {
+    if (RECOVERABLE_ERRORS.has(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
       recoveryAttempts.current++
       loading.current = true
       setError(null)
-      setNotice(`Соединение прервалось. Повтор ${recoveryAttempts.current} из 2…`)
+      setNotice(
+        tRef.current.playerReconnecting
+          .replace('{attempt}', String(recoveryAttempts.current))
+          .replace('{total}', String(MAX_RECOVERY_ATTEMPTS))
+      )
       setVisible(true)
       playerDiagnostic('reconnect', { attempt: recoveryAttempts.current, resume: time.current })
       recoveryTimer.current = window.setTimeout(() => {
@@ -177,23 +228,32 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     }
   }, [flush, reload])
 
+  recoverRef.current = recoverConnection
+
   useEffect(() => {
     const api = window.webapis?.avplay
     if (!api) {
-      setError('Samsung AVPlay недоступен. Запустите установленное приложение на телевизоре.')
+      setError(tRef.current.playerAvplayUnavailable)
+      lastBufferBusy.current = false
       setBuffering(false)
       return
     }
     document.body.classList.add('avplay-active')
     document.documentElement.classList.add('avplay-active')
     time.current = props.startTime || 0
+    durationRef.current = 0
     lastDisplayedSecond.current = -1
     audioSelection.current = props.initialAudioIndex || 0
     resolvedFiles.current = props.files || []
     recoveryAttempts.current = 0
+    stableSeconds.current = 0
     selectedQuality.current = props.initialQuality || ''
     cues.current = []
     nativeSubtitle.current = null
+    clearPendingSeek()
+    lastBufferBusy.current = true
+    lastBufferPercent.current = 0
+    lastBufferUpdateAt.current = 0
     setCurrentTime(time.current)
     setQuality(props.initialQuality || '')
     setAudioIndex(audioSelection.current)
@@ -209,13 +269,35 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         const integer = Math.floor(seconds)
         if (lastDisplayedSecond.current !== integer) {
           lastDisplayedSecond.current = integer
-          setCurrentTime(seconds)
-          const item = latest.current
-          if (item.itemId) saveLocalPlaybackProgress(item.itemId, seconds, item.episode || 1, item.season)
+          if (pendingSeek.current === null) setCurrentTime(seconds)
+          if (playing.current && !loading.current && recoveryAttempts.current > 0) {
+            stableSeconds.current += 1
+            if (stableSeconds.current >= STABLE_PLAYBACK_TICKS_FOR_RESET) {
+              recoveryAttempts.current = 0
+              stableSeconds.current = 0
+            }
+          }
         }
         setSubtitle(subtitleAt(cues.current, seconds - cueShift.current))
       },
-      onBuffering: (busy, percent) => { setBuffering(busy); setBufferPercent(percent) },
+      onBuffering: (busy, percent) => {
+        const now = Date.now()
+        const busyChanged = busy !== lastBufferBusy.current
+        const edgePercent = percent === 0 || percent === 100
+        const percentDelta = Math.abs(percent - lastBufferPercent.current) >= BUFFER_THROTTLE_STEP
+        const timeElapsed = now - lastBufferUpdateAt.current >= BUFFER_THROTTLE_MS
+        if (busyChanged) {
+          lastBufferBusy.current = busy
+          setBuffering(busy)
+        }
+        if (busyChanged || edgePercent || (percentDelta && timeElapsed)) {
+          if (percent !== lastBufferPercent.current || busyChanged) {
+            lastBufferPercent.current = percent
+            lastBufferUpdateAt.current = now
+            setBufferPercent(percent)
+          }
+        }
+      },
       onPlaying: value => { playing.current = value; setIsPlaying(value) },
       onEnded: () => {
         flush()
@@ -223,7 +305,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setVisible(true)
         latest.current.onPlayNextEpisode?.()
       },
-      onError: recoverConnection
+      onError: message => recoverConnection(message)
     })
     session.current = player
     void reload(props.url, props.startTime || 0, false)
@@ -236,6 +318,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     window.addEventListener('pagehide', flush)
     return () => {
       loadSequence.current++
+      clearPendingSeek()
       window.clearTimeout(recoveryTimer.current)
       refreshAbort.current?.abort()
       flush()
@@ -248,7 +331,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       document.body.classList.remove('avplay-active')
       document.documentElement.classList.remove('avplay-active')
     }
-  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flush, recoverConnection])
+  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flush, recoverConnection, clearPendingSeek])
 
   useEffect(() => {
     if (!visible || panel || toolbar || !isPlaying || error || buffering) return
@@ -256,21 +339,64 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     return () => window.clearTimeout(timer)
   }, [visible, panel, toolbar, isPlaying, error, buffering])
 
+  const commitPendingSeek = () => {
+    if (seekInFlight.current || loading.current) return
+    const target = pendingSeek.current
+    if (target === null) return
+    const player = session.current
+    if (!player) {
+      pendingSeek.current = null
+      return
+    }
+    seekInFlight.current = true
+    void player.seek(target).then(
+      performed => {
+        seekInFlight.current = false
+        if (pendingSeek.current !== null && pendingSeek.current !== target) {
+          if (!seekTimer.current) commitPendingSeek()
+          return
+        }
+        pendingSeek.current = null
+        setCurrentTime(time.current)
+        if (performed) flush()
+      },
+      seekError => {
+        seekInFlight.current = false
+        if (pendingSeek.current === target) {
+          pendingSeek.current = null
+          setCurrentTime(time.current)
+        }
+        reportError(seekError)
+      }
+    )
+  }
+
   const seek = (offset: number) => {
     setVisible(true)
-    if (live) { setNotice('Перемотка прямого эфира недоступна'); return }
-    session.current?.seek(time.current + offset).then(flush).catch(reportError)
+    if (live) { setNotice(t.playerLiveSeekUnavailable); return }
+    const base = pendingSeek.current ?? time.current
+    const maxTime = durationRef.current > 0 ? Math.max(0, durationRef.current - 1) : Number.POSITIVE_INFINITY
+    const target = Math.max(0, Math.min(base + offset, maxTime))
+    pendingSeek.current = target
+    setCurrentTime(target)
+    window.clearTimeout(seekTimer.current)
+    seekTimer.current = window.setTimeout(() => {
+      seekTimer.current = 0
+      commitPendingSeek()
+    }, SEEK_DEBOUNCE_MS)
   }
+
   const toggle = () => {
     setVisible(true)
     try {
       if (error || ended.current) {
         recoveryAttempts.current = 0
+        stableSeconds.current = 0
         void reload(stream.current, error ? time.current : 0, false, !!error)
       }
       else if (playing.current) { session.current?.pause(); flush() }
       else session.current?.play()
-    } catch (error) { reportError(error) }
+    } catch (toggleError) { reportError(toggleError) }
   }
 
   const qualities = useMemo(() => getAvailableQualities(props.files), [props.files])
@@ -281,7 +407,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
   const chooseQuality = (selected: string) => {
     let url = getStreamUrl(resolvedFiles.current, selected, props.streamingType, { preferClassicHls: props.streamingType !== 'hls4' })
-    if (!url) { setNotice('Нет ссылки для выбранного качества'); return }
+    if (!url) { setNotice(t.playerNoQualityUrl); return }
     url = withHlsAudioIndex(url, audioSelection.current)
     setQuality(selected)
     selectedQuality.current = selected
@@ -296,13 +422,13 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         void reload(changed, time.current)
       } else {
         const track = nativeAudios[index]
-        if (!track) throw new Error('Эта дорожка недоступна в текущем потоке')
+        if (!track) throw new Error(t.playerTrackUnavailable)
         session.current?.selectAudio(track.index)
         audioSelection.current = index
       }
       setAudioIndex(index)
       if (props.itemId && audios[index]) saveAudioPreference(props.itemId, audios[index])
-    } catch (error) { reportError(error) }
+    } catch (audioError) { reportError(audioError) }
   }
   const chooseSubtitle = async (index: number) => {
     subtitleAbort.current?.abort()
@@ -316,7 +442,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       if (external) {
         const abort = new AbortController()
         subtitleAbort.current = abort
-        setNotice('Загрузка субтитров…')
+        setNotice(t.playerLoadingSubtitles)
         const timer = window.setTimeout(() => abort.abort(), 15000)
         try {
           const loaded = await loadSubtitleCues(external.url, abort.signal)
@@ -333,12 +459,22 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         nativeSubtitle.current = track.index
         setSubtitleIndex(index)
       }
-    } catch (error) {
+    } catch (subError) {
       if (subtitleAbort.current?.signal.aborted) return
       setSubtitleIndex(-1)
-      reportError(error)
+      reportError(subError)
     }
   }
+
+  const episodeChoices: EpisodeChoice[] = (props.seasonsSummary || []).reduce<EpisodeChoice[]>((list, season) => {
+    for (const episode of season.episodes) list.push({
+      seasonNumber: season.number,
+      episodeNumber: episode.number,
+      label: `${season.number === 0 ? '' : `S${season.number} `}E${episode.number} ${episode.title || ''}`,
+      apply: () => { flush(); props.onPlayEpisode?.(season.number, episode.number) }
+    })
+    return list
+  }, [])
 
   const choices: Record<Panel, Choice[]> = {
     quality: qualities.map(value => ({ label: value, apply: () => chooseQuality(value) })),
@@ -347,69 +483,84 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     subtitles: [{ label: t.subtitlesOff, apply: () => void chooseSubtitle(-1) },
       ...externalSubs.map((sub, index) => ({ label: subtitleLanguageLabel(sub.lang, sub.forced), apply: () => void chooseSubtitle(index) })),
       ...nativeSubs.map((track, index) => ({ label: trackLabel(track), apply: () => void chooseSubtitle(externalSubs.length + index) }))],
-    episodes: (props.seasonsSummary || []).reduce<Choice[]>((list, season) => {
-      for (const episode of season.episodes) list.push({
-        label: `${season.number === 0 ? '' : `S${season.number} `}E${episode.number} ${episode.title || ''}`,
-        apply: () => { flush(); props.onPlayEpisode?.(season.number, episode.number) }
-      })
-      return list
-    }, [])
+    episodes: episodeChoices
   }
   const openPanel = (target: Panel) => {
-    if (!choices[target].length) { setNotice('Нет доступных вариантов'); setVisible(true); return }
-    setChoiceIndex(target === 'quality' ? Math.max(0, qualities.indexOf(quality))
-      : target === 'audio' ? audioIndex : target === 'subtitles' ? subtitleIndex + 1 : 0)
+    if (!choices[target].length) { setNotice(t.playerNoOptions); setVisible(true); return }
+    let nextIndex = 0
+    if (target === 'quality') {
+      nextIndex = Math.max(0, qualities.indexOf(quality))
+    } else if (target === 'audio') {
+      nextIndex = Math.max(0, Math.min(audioIndex, choices.audio.length - 1))
+    } else if (target === 'subtitles') {
+      nextIndex = Math.max(0, Math.min(subtitleIndex + 1, choices.subtitles.length - 1))
+    } else if (target === 'episodes') {
+      const currentEpisodeIdx = episodeChoices.findIndex(choice =>
+        (props.season === undefined ? choice.seasonNumber === 0 : choice.seasonNumber === props.season)
+        && choice.episodeNumber === props.episode
+      )
+      nextIndex = Math.max(0, currentEpisodeIdx)
+    }
+    setChoiceIndex(nextIndex)
     setPanel(target)
     setVisible(true)
   }
   const buttons: Choice[] = [
-    { label: isPlaying ? 'Ⅱ Пауза' : '▶ Смотреть', apply: toggle },
+    { label: isPlaying ? `Ⅱ ${t.pause}` : `▶ ${t.play}`, apply: toggle },
     { label: `1 · ${quality || t.quality}`, apply: () => openPanel('quality') },
     { label: `2 · ${t.audio}`, apply: () => openPanel('audio') },
     { label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
     ...(choices.episodes.length ? [{ label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
-    ...(props.onPlayPreviousEpisode ? [{ label: '◀ Предыдущая', apply: () => { flush(); props.onPlayPreviousEpisode?.() } }] : []),
-    ...(props.onPlayNextEpisode ? [{ label: 'Следующая ▶', apply: () => { flush(); props.onPlayNextEpisode?.() } }] : [])
+    ...(props.onPlayPreviousEpisode ? [{ label: `◀ ${t.previousEpisode}`, apply: () => { flush(); props.onPlayPreviousEpisode?.() } }] : []),
+    ...(props.onPlayNextEpisode ? [{ label: `${t.nextEpisode} ▶`, apply: () => { flush(); props.onPlayNextEpisode?.() } }] : [])
   ]
+  const safeButtonIndex = Math.min(buttonIndex, Math.max(0, buttons.length - 1))
 
   useEffect(() => {
-    const keydown = (event: KeyboardEvent) => {
-      const key = event.keyCode
-      if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
-        if (panel) setPanel(null)
-        else leave()
-      } else if (key === KEY_CODES.RED || key === 49) openPanel('quality')
-      else if (key === KEY_CODES.GREEN || key === 50) openPanel('audio')
-      else if (key === KEY_CODES.YELLOW || key === 51) openPanel('subtitles')
-      else if (key === KEY_CODES.BLUE || key === 52) openPanel('episodes')
-      else if (key === KEY_CODES.PLAY_PAUSE || key === KEY_CODES.TIZEN_PLAY_PAUSE || key === 32) toggle()
-      else if (key === KEY_CODES.PLAY) { try { session.current?.play() } catch (error) { reportError(error) } }
-      else if (key === KEY_CODES.PAUSE) { try { session.current?.pause(); flush() } catch (error) { reportError(error) } }
-      else if (key === KEY_CODES.STOP) leave()
-      else if (key === KEY_CODES.REWIND) seek(-30)
-      else if (key === KEY_CODES.FAST_FORWARD) seek(30)
-      else if (panel) {
-        if (key === KEY_CODES.UP) setChoiceIndex(Math.max(0, choiceIndex - 1))
-        else if (key === KEY_CODES.DOWN) setChoiceIndex(Math.min(choices[panel].length - 1, choiceIndex + 1))
-        else if (key === KEY_CODES.ENTER) { choices[panel][choiceIndex]?.apply(); setPanel(null) }
-        else return
-      } else if (key === KEY_CODES.UP) { setVisible(true); setToolbar(true); setButtonIndex(0) }
-      else if (key === KEY_CODES.DOWN) { setToolbar(false); setVisible(false) }
-      else if (key === KEY_CODES.LEFT || key === KEY_CODES.RIGHT) {
-        const delta = key === KEY_CODES.LEFT ? -1 : 1
-        if (toolbar) setButtonIndex(Math.max(0, Math.min(buttons.length - 1, buttonIndex + delta)))
-        else seek(delta * 10)
-      } else if (key === KEY_CODES.ENTER) {
-        if (toolbar) buttons[buttonIndex]?.apply()
-        else toggle()
-      } else if (key === 457) { setVisible(true); setToolbar(true) }
+    setButtonIndex(prev => Math.min(prev, Math.max(0, buttons.length - 1)))
+  }, [buttons.length])
+
+  const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {})
+  keydownRef.current = (event: KeyboardEvent) => {
+    const key = event.keyCode
+    if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
+      if (panel) setPanel(null)
+      else leave()
+    } else if (key === KEY_CODES.RED || key === 49) openPanel('quality')
+    else if (key === KEY_CODES.GREEN || key === 50) openPanel('audio')
+    else if (key === KEY_CODES.YELLOW || key === 51) openPanel('subtitles')
+    else if (key === KEY_CODES.BLUE || key === 52) openPanel('episodes')
+    else if (key === KEY_CODES.PLAY_PAUSE || key === KEY_CODES.TIZEN_PLAY_PAUSE || key === 32) toggle()
+    else if (key === KEY_CODES.PLAY) { try { session.current?.play() } catch (playError) { reportError(playError) } }
+    else if (key === KEY_CODES.PAUSE) { try { session.current?.pause(); flush() } catch (pauseError) { reportError(pauseError) } }
+    else if (key === KEY_CODES.STOP) leave()
+    else if (key === KEY_CODES.REWIND) seek(-30)
+    else if (key === KEY_CODES.FAST_FORWARD) seek(30)
+    else if (panel) {
+      if (key === KEY_CODES.UP) setChoiceIndex(Math.max(0, choiceIndex - 1))
+      else if (key === KEY_CODES.DOWN) setChoiceIndex(Math.min(choices[panel].length - 1, choiceIndex + 1))
+      else if (key === KEY_CODES.ENTER) { choices[panel][choiceIndex]?.apply(); setPanel(null) }
       else return
-      event.preventDefault()
-      event.stopPropagation()
-    }
-    document.addEventListener('keydown', keydown)
-    return () => document.removeEventListener('keydown', keydown)
-  })
+    } else if (key === KEY_CODES.UP) { setVisible(true); setToolbar(true); setButtonIndex(0) }
+    else if (key === KEY_CODES.DOWN) { setToolbar(false); setVisible(false) }
+    else if (key === KEY_CODES.LEFT || key === KEY_CODES.RIGHT) {
+      const delta = key === KEY_CODES.LEFT ? -1 : 1
+      if (toolbar) setButtonIndex(Math.max(0, Math.min(buttons.length - 1, safeButtonIndex + delta)))
+      else seek(delta * 10)
+    } else if (key === KEY_CODES.ENTER) {
+      if (toolbar) buttons[safeButtonIndex]?.apply()
+      else toggle()
+    } else if (key === 457) { setVisible(true); setToolbar(true) }
+    else return
+    event.preventDefault()
+    event.stopPropagation()
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => keydownRef.current(event)
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   useEffect(() => {
     document.querySelector('.samsung-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
@@ -421,13 +572,13 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     {subtitle && <div class="samsung-subtitle">{subtitle}</div>}
     {(visible || error || notice) && <div class="player-overlay">
       <div class="player-top"><h1 class="player-title">{props.title}</h1></div>
-      {error && <div class="samsung-message" role="alert">{error}<br />Нажмите OK для повтора или «Назад» для выхода.</div>}
+      {error && <div class="samsung-message" role="alert">{error}<br />{t.playerRetryOrBack}</div>}
       {notice && !error && <div class="samsung-message" role="status">{notice}</div>}
       <div class="player-bottom">
         <div class="player-progress-bar"><div class="player-progress-current" style={{ width: `${duration > 0 ? Math.min(100, currentTime / duration * 100) : 0}%` }} /></div>
         <div class="player-time"><span>{formatTime(currentTime)}</span><span>{live ? 'LIVE' : formatTime(duration)}</span></div>
-        <div class="samsung-controls">{buttons.map((button, index) => <button type="button" class={toolbar && index === buttonIndex ? 'focused' : ''} onClick={button.apply} key={button.label}>{button.label}</button>)}</div>
-        <p class="samsung-help">← / → · 10 сек. &nbsp; ↑ · настройки &nbsp; OK · пауза &nbsp; Назад · выход</p>
+        <div class="samsung-controls">{buttons.map((button, index) => <button type="button" class={toolbar && index === safeButtonIndex ? 'focused' : ''} onClick={button.apply} key={button.label}>{button.label}</button>)}</div>
+        <p class="samsung-help">{t.playerRemoteHelp}</p>
       </div>
     </div>}
     {panel && <div class="player-panel"><h2 class="player-panel-title">{t[panel === 'quality' ? 'quality' : panel === 'audio' ? 'audio' : panel === 'subtitles' ? 'subtitles' : 'episodes']}</h2>

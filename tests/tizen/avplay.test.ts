@@ -173,4 +173,16 @@ describe('Samsung AVPlay', () => {
     player.selectSubtitle(null)
     expect(api.setSilentSubtitle).toHaveBeenLastCalledWith(true)
   })
+  it('rejects malformed or empty URLs cleanly via promise instead of throwing synchronously', async () => {
+    const player = new SamsungAVPlayer(api, events)
+    let badPromise: Promise<unknown> | undefined
+    expect(() => { badPromise = player.load('not a valid url') }).not.toThrow()
+    await expect(badPromise).rejects.toThrow('AVPlay: Error')
+    expect(events.onError).toHaveBeenCalledWith('AVPlay: Error')
+    expect(api.open).not.toHaveBeenCalled()
+
+    let emptyPromise: Promise<unknown> | undefined
+    expect(() => { emptyPromise = player.load('') }).not.toThrow()
+    await expect(emptyPromise).rejects.toThrow('AVPlay: Error')
+  })
 })

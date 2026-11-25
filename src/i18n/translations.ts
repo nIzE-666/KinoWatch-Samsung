@@ -154,6 +154,22 @@ export interface Translations {
   player: string
   playerNative: string
   playerBuiltin: string
+  pause: string
+  playerLoadingVideo: string
+  playerSettingError: string
+  playerNoStreamUrl: string
+  playerTryingAltFormat: string
+  playerAvplayError: string
+  playerReconnecting: string
+  playerAvplayUnavailable: string
+  playerLiveSeekUnavailable: string
+  playerNoQualityUrl: string
+  playerTrackUnavailable: string
+  playerLoadingSubtitles: string
+  playerNoOptions: string
+  playerRetryOrBack: string
+  playerRemoteHelp: string
+  playbackStartFailed: string
 
   // Bookmarks
   addToBookmarks: string
@@ -349,6 +365,22 @@ const en: Translations = {
   player: 'Player',
   playerNative: 'Native (Samsung AVPlay)',
   playerBuiltin: 'Built-in',
+  pause: 'Pause',
+  playerLoadingVideo: 'Loading video…',
+  playerSettingError: 'Failed to apply setting',
+  playerNoStreamUrl: 'No playback link available',
+  playerTryingAltFormat: 'Trying another stream format…',
+  playerAvplayError: 'AVPlay error',
+  playerReconnecting: 'Connection lost. Retry {attempt} of {total}…',
+  playerAvplayUnavailable: 'Samsung AVPlay is unavailable. Launch the installed app on the TV.',
+  playerLiveSeekUnavailable: 'Seeking is unavailable for live streams',
+  playerNoQualityUrl: 'No stream link for the selected quality',
+  playerTrackUnavailable: 'This track is unavailable in the current stream',
+  playerLoadingSubtitles: 'Loading subtitles…',
+  playerNoOptions: 'No options available',
+  playerRetryOrBack: 'Press OK to retry or Back to exit.',
+  playerRemoteHelp: '← / → · 10 sec   ↑ · settings   OK · pause   Back · exit',
+  playbackStartFailed: 'Failed to start playback',
 
   addToBookmarks: 'Add to Bookmarks',
   removeFromBookmarks: 'Remove from Bookmarks',
@@ -537,6 +569,22 @@ const ru: Translations = {
   player: 'Плеер',
   playerNative: 'Нативный (Samsung AVPlay)',
   playerBuiltin: 'Встроенный',
+  pause: 'Пауза',
+  playerLoadingVideo: 'Загрузка видео…',
+  playerSettingError: 'Не удалось применить настройку',
+  playerNoStreamUrl: 'Нет доступной ссылки для воспроизведения',
+  playerTryingAltFormat: 'Проверка другого формата потока…',
+  playerAvplayError: 'Ошибка AVPlay',
+  playerReconnecting: 'Соединение прервалось. Повтор {attempt} из {total}…',
+  playerAvplayUnavailable: 'Samsung AVPlay недоступен. Запустите установленное приложение на телевизоре.',
+  playerLiveSeekUnavailable: 'Перемотка прямого эфира недоступна',
+  playerNoQualityUrl: 'Нет ссылки для выбранного качества',
+  playerTrackUnavailable: 'Эта дорожка недоступна в текущем потоке',
+  playerLoadingSubtitles: 'Загрузка субтитров…',
+  playerNoOptions: 'Нет доступных вариантов',
+  playerRetryOrBack: 'Нажмите OK для повтора или «Назад» для выхода.',
+  playerRemoteHelp: '← / → · 10 сек.   ↑ · настройки   OK · пауза   Назад · выход',
+  playbackStartFailed: 'Не удалось запустить воспроизведение',
 
   addToBookmarks: 'Добавить в закладки',
   removeFromBookmarks: 'Удалить из закладок',
@@ -725,6 +773,22 @@ const de: Translations = {
   player: 'Player',
   playerNative: 'Nativ (Samsung AVPlay)',
   playerBuiltin: 'Eingebaut',
+  pause: 'Pause',
+  playerLoadingVideo: 'Video wird geladen…',
+  playerSettingError: 'Einstellung konnte nicht angewendet werden',
+  playerNoStreamUrl: 'Kein Wiedergabelink verfügbar',
+  playerTryingAltFormat: 'Anderes Stream-Format wird geprüft…',
+  playerAvplayError: 'AVPlay-Fehler',
+  playerReconnecting: 'Verbindung unterbrochen. Versuch {attempt} von {total}…',
+  playerAvplayUnavailable: 'Samsung AVPlay ist nicht verfügbar. Starten Sie die installierte App auf dem Fernseher.',
+  playerLiveSeekUnavailable: 'Spulen ist im Live-Stream nicht verfügbar',
+  playerNoQualityUrl: 'Kein Link für die gewählte Qualität',
+  playerTrackUnavailable: 'Diese Tonspur ist im aktuellen Stream nicht verfügbar',
+  playerLoadingSubtitles: 'Untertitel werden geladen…',
+  playerNoOptions: 'Keine Optionen verfügbar',
+  playerRetryOrBack: 'Drücken Sie OK zum Wiederholen oder Zurück zum Beenden.',
+  playerRemoteHelp: '← / → · 10 Sek.   ↑ · Einstellungen   OK · Pause   Zurück · Beenden',
+  playbackStartFailed: 'Wiedergabe konnte nicht gestartet werden',
 
   addToBookmarks: 'Zu Lesezeichen hinzufügen',
   removeFromBookmarks: 'Aus Lesezeichen entfernen',
@@ -913,6 +977,22 @@ const uk: Translations = {
   player: 'Плеєр',
   playerNative: 'Нативний (Samsung AVPlay)',
   playerBuiltin: 'Вбудований',
+  pause: 'Пауза',
+  playerLoadingVideo: 'Завантаження відео…',
+  playerSettingError: 'Не вдалося застосувати налаштування',
+  playerNoStreamUrl: 'Немає доступного посилання для відтворення',
+  playerTryingAltFormat: 'Перевірка іншого формату потоку…',
+  playerAvplayError: 'Помилка AVPlay',
+  playerReconnecting: 'Зʼєднання перервалося. Повтор {attempt} із {total}…',
+  playerAvplayUnavailable: 'Samsung AVPlay недоступний. Запустіть встановлений застосунок на телевізорі.',
+  playerLiveSeekUnavailable: 'Перемотування прямого ефіру недоступне',
+  playerNoQualityUrl: 'Немає посилання для вибраної якості',
+  playerTrackUnavailable: 'Ця доріжка недоступна в поточному потоці',
+  playerLoadingSubtitles: 'Завантаження субтитрів…',
+  playerNoOptions: 'Немає доступних варіантів',
+  playerRetryOrBack: 'Натисніть OK для повтору або «Назад» для виходу.',
+  playerRemoteHelp: '← / → · 10 сек.   ↑ · налаштування   OK · пауза   Назад · вихід',
+  playbackStartFailed: 'Не вдалося запустити відтворення',
 
   addToBookmarks: 'Додати до закладок',
   removeFromBookmarks: 'Видалити із закладок',

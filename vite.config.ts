@@ -8,14 +8,13 @@ export default defineConfig({
     name: 'tizen-widget',
     closeBundle() {
       const config = readFileSync('tizen-meta/config.xml', 'utf-8')
-        .replace(/version="0\.2\.0"/, `version="${pkg.version}"`)
+        .replace(/version="[^"]*"/, `version="${pkg.version}"`)
       writeFileSync('dist/config.xml', config)
       copyFileSync('tizen-meta/icon.png', 'dist/icon.png')
       copyFileSync('LICENSE', 'dist/LICENSE')
       copyFileSync('THIRD_PARTY_NOTICES.md', 'dist/THIRD_PARTY_NOTICES.md')
       mkdirSync('dist/licenses', { recursive: true })
-      for (const dependency of ['preact', 'hls.js', '@sentry/browser', '@sentry/core',
-        '@sentry-internal/browser-utils', '@sentry-internal/feedback', '@sentry-internal/replay', '@sentry-internal/replay-canvas']) {
+      for (const dependency of ['preact', 'hls.js']) {
         copyFileSync(`node_modules/${dependency}/LICENSE`, `dist/licenses/${dependency.replace('/', '-').replace('@', '')}.txt`)
       }
       copyFileSync('licenses/APACHE-2.0.txt', 'dist/licenses/APACHE-2.0.txt')

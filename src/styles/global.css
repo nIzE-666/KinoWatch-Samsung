@@ -107,6 +107,29 @@ html, body {
   background: #141414;
 }
 
+.playback-error-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 64px;
+  transform: translateX(-50%);
+  z-index: 2100;
+  max-width: 80%;
+  padding: 20px 32px;
+  border-radius: var(--radius-md);
+  background: rgba(20, 20, 20, 0.96);
+  border: 2px solid #e50914;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.75);
+  cursor: pointer;
+}
+
+.playback-error-text {
+  color: #ffffff;
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: center;
+}
+
 .hide-scrollbar {
   scrollbar-width: none;
 }
@@ -122,6 +145,5 @@ html, body {
 }
 
 .kpuppy-wheel-scrolling .movie-card.focused {
-  -webkit-filter: none;
-  filter: none;
+  box-shadow: none;
 }

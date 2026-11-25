@@ -90,4 +90,48 @@ describe('PosterImage', () => {
     expect(img.getAttribute('src')).toContain('_kpuppy_retry=')
   })
 
+  it('defers src assignment and stall timer until IntersectionObserver reports visibility', () => {
+    let observerCallback: IntersectionObserverCallback | null = null
+    const observe = vi.fn()
+    const unobserve = vi.fn()
+    class MockIntersectionObserver {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallback = cb
+      }
+      observe = observe
+      unobserve = unobserve
+      disconnect = vi.fn()
+      takeRecords = vi.fn(() => [])
+      root = null
+      rootMargin = '300px 400px'
+      thresholds = [0]
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver)
+
+    try {
+      const { container } = render(<PosterImage src="https://example.com/lazy.jpg" alt="Lazy" />)
+      const img = container.querySelector('img') as HTMLImageElement
+      expect(img.getAttribute('src')).toBeNull()
+      expect(observe).toHaveBeenCalledWith(img)
+
+      // Advancing timers before visibility must not trigger stall retries.
+      act(() => {
+        vi.advanceTimersByTime(10000)
+      })
+      expect(img.getAttribute('src')).toBeNull()
+
+      // Once intersecting, src is set cleanly without a retry query.
+      act(() => {
+        observerCallback?.(
+          [{ isIntersecting: true, target: img } as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        )
+      })
+      expect(img.getAttribute('src')).toBe('https://example.com/lazy.jpg')
+      expect(unobserve).toHaveBeenCalledWith(img)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
 })

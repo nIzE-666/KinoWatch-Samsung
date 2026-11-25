@@ -42,6 +42,7 @@ interface RowConfig {
 }
 
 const HOME_PER_PAGE = 20
+const PRIORITY_ROW_COUNT = 4
 
 function createHomeRowConfigs(): RowConfig[] {
   const lastMonth = monthAgoUnix()
@@ -131,6 +132,8 @@ export function MainScreen({
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const [error] = useState<string | null>(null)
   const rowsContainerRef = useRef<HTMLDivElement>(null)
+  const focusedRowRef = useRef(initialFocusRow)
+  focusedRowRef.current = focusedRow
   /** Last focused column per row, so Up/Down returns to where the user was in that row. */
   const rowColMemory = useRef<Record<number, number>>({ [initialFocusRow]: initialFocusCol })
   const onFocusChangeRef = useRef(onFocusChange)
@@ -195,20 +198,39 @@ export function MainScreen({
       }
     }
 
-    async function loadRowsWithConcurrency(limit = 3) {
-      let next = 0
+    async function loadQueue(indices: number[], limit: number) {
+      const pending = [...indices]
       async function worker() {
-        while (next < rowConfigs.length) {
-          const index = next
-          next += 1
+        while (!cancelled && pending.length > 0) {
+          // Pick the remaining shelf closest to current focus when user scrolls down early.
+          let bestPos = 0
+          let bestDist = Math.abs(pending[0] - focusedRowRef.current)
+          for (let i = 1; i < pending.length; i += 1) {
+            const dist = Math.abs(pending[i] - focusedRowRef.current)
+            if (dist < bestDist) {
+              bestDist = dist
+              bestPos = i
+            }
+          }
+          const [index] = pending.splice(bestPos, 1)
           await loadRow(index)
         }
       }
-      const workers = Array.from({ length: Math.min(limit, rowConfigs.length) }, () => worker())
+      const workers = Array.from({ length: Math.min(limit, pending.length) }, () => worker())
       await Promise.all(workers)
     }
 
-    loadRowsWithConcurrency()
+    async function loadPrioritizedRows() {
+      const priorityCount = Math.min(PRIORITY_ROW_COUNT, rowConfigs.length)
+      const priorityIndices = Array.from({ length: priorityCount }, (_, i) => i)
+      const deferredIndices = Array.from({ length: rowConfigs.length - priorityCount }, (_, i) => i + priorityCount)
+      await loadQueue(priorityIndices, 2)
+      if (!cancelled && deferredIndices.length > 0) {
+        await loadQueue(deferredIndices, 2)
+      }
+    }
+
+    void loadPrioritizedRows()
     return () => {
       cancelled = true
     }

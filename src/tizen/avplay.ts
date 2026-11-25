@@ -40,6 +40,15 @@ export interface PlayerEvents {
 }
 export interface PreparedMedia { duration: number; tracks: AVPlayTrack[]; live: boolean }
 
+/** Extract hostname safely without throwing on malformed or empty URLs. */
+export function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return ''
+  }
+}
+
 /** Do not propagate signed media URLs or firmware error payloads into the UI. */
 function playerError(error: unknown): Error {
   const code = typeof error === 'string' && /^[\w_]{1,80}$/.test(error)
@@ -57,9 +66,8 @@ export class SamsungAVPlayer {
   constructor(private api: AVPlayApi, private events: PlayerEvents) {}
 
   load(url: string, startSeconds = 0, paused = false, timeoutMs = 30000): Promise<PreparedMedia> {
-    playerDiagnostic('load', { host: new URL(url).hostname, kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused })
+    playerDiagnostic('load', { host: safeHostname(url), kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused })
     this.close()
-    void probeManifest(url)
     const generation = this.generation
     const current = () => generation === this.generation
     return new Promise((resolve, reject) => {
@@ -95,6 +103,7 @@ export class SamsungAVPlayer {
       armTimeout()
       try {
         if (!/^https?:\/\//i.test(url)) throw new Error('InvalidURL')
+        void probeManifest(url)
         this.api.open(url)
         playerDiagnostic('opened', { state: this.api.getState() })
         this.loaded = true
@@ -201,8 +210,8 @@ export class SamsungAVPlayer {
     this.events.onPlaying(false)
   }
 
-  seek(seconds: number): Promise<void> {
-    if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.api.getState())) return Promise.resolve()
+  seek(seconds: number): Promise<boolean> {
+    if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.api.getState())) return Promise.resolve(false)
     const duration = this.api.getDuration() / 1000
     if (duration <= 0) return Promise.reject(new Error('Перемотка прямого эфира недоступна'))
     const generation = this.generation
@@ -214,7 +223,7 @@ export class SamsungAVPlayer {
         if (error) reject(playerError(error))
         else {
           if (generation === this.generation) this.events.onTime(target)
-          resolve()
+          resolve(true)
         }
       }
       try { this.api.seekTo(Math.round(target * 1000), () => finish(), finish) }

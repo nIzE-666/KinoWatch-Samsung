@@ -284,7 +284,6 @@ export function CategoryScreen({
     loadItems(1, false)
     // initialFilters / initialGenreId are only applied when the category changes;
     // otherwise filters stay in local state and are reported via onFiltersChange.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
 
   const loadMore = useCallback(() => {

@@ -55,43 +55,83 @@ export function removeStorage(key: string): void {
   }
 }
 
+let cachedSettingsRaw: string | null | undefined = undefined
+let cachedSettingsTizen: boolean | undefined = undefined
+let cachedSettingsValue: LocalSettings | null = null
+
+let cachedTokensRaw: string | null | undefined = undefined
+let cachedTokensValue: Tokens | null = null
+
 export function getLocalSettings(): LocalSettings {
   const data = readStorage(SETTINGS_KEY)
-  const defaults = isTizen() ? { ...DEFAULT_SETTINGS, playerType: 'native' as const } : DEFAULT_SETTINGS
-  if (!data) return defaults
-
-  try {
-    return { ...defaults, ...JSON.parse(data) }
-  } catch {
-    return defaults
+  const tizen = isTizen()
+  if (data === cachedSettingsRaw && tizen === cachedSettingsTizen && cachedSettingsValue) {
+    return { ...cachedSettingsValue }
   }
+  const defaults = tizen ? { ...DEFAULT_SETTINGS, playerType: 'native' as const } : { ...DEFAULT_SETTINGS }
+  let resolved: LocalSettings
+  if (!data) {
+    resolved = defaults
+  } else {
+    try {
+      resolved = { ...defaults, ...JSON.parse(data) }
+    } catch {
+      resolved = defaults
+    }
+  }
+  cachedSettingsRaw = data
+  cachedSettingsTizen = tizen
+  cachedSettingsValue = resolved
+  return { ...resolved }
 }
 
 export function saveLocalSettings(settings: Partial<LocalSettings>): void {
   const current = getLocalSettings()
-  writeStorage(SETTINGS_KEY, JSON.stringify({ ...current, ...settings }))
+  const next = { ...current, ...settings }
+  const raw = JSON.stringify(next)
+  writeStorage(SETTINGS_KEY, raw)
+  cachedSettingsRaw = raw
+  cachedSettingsTizen = isTizen()
+  cachedSettingsValue = next
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('kpuppy-settings-changed'))
   }
 }
 
 export function saveTokens(tokens: Tokens): void {
-  writeStorage(STORAGE_KEY, JSON.stringify(tokens))
+  const raw = JSON.stringify(tokens)
+  writeStorage(STORAGE_KEY, raw)
+  cachedTokensRaw = raw
+  cachedTokensValue = { ...tokens }
 }
 
 export function getTokens(): Tokens | null {
   const data = readStorage(STORAGE_KEY)
-  if (!data) return null
+  if (data === cachedTokensRaw) {
+    return cachedTokensValue ? { ...cachedTokensValue } : null
+  }
+  if (!data) {
+    cachedTokensRaw = data
+    cachedTokensValue = null
+    return null
+  }
 
   try {
-    return JSON.parse(data) as Tokens
+    const parsed = JSON.parse(data) as Tokens
+    cachedTokensRaw = data
+    cachedTokensValue = parsed
+    return { ...parsed }
   } catch {
+    cachedTokensRaw = data
+    cachedTokensValue = null
     return null
   }
 }
 
 export function clearTokens(): void {
   removeStorage(STORAGE_KEY)
+  cachedTokensRaw = null
+  cachedTokensValue = null
 }
 
 export function isAuthenticated(): boolean {
@@ -164,6 +204,19 @@ export function saveContentTypesCache(types: CachedContentType[]): void {
 
 
 const AUDIO_PREF_PREFIX = 'kpuppy_audio_'
+const AUDIO_PREF_INDEX_KEY = 'kpuppy_audio_index'
+export const AUDIO_PREF_LIMIT = 100
+
+function readAudioPrefIndex(): number[] {
+  const data = readStorage(AUDIO_PREF_INDEX_KEY)
+  if (!data) return []
+  try {
+    const parsed = JSON.parse(data)
+    return Array.isArray(parsed) ? parsed.filter((id): id is number => typeof id === 'number') : []
+  } catch {
+    return []
+  }
+}
 
 export interface SavedAudioPreference {
   id: number
@@ -239,6 +292,15 @@ export function saveAudioPreference(itemId: number, audio: {
     name: getAudioTrackName(audio)
   }
   writeStorage(`${AUDIO_PREF_PREFIX}${itemId}`, JSON.stringify(pref))
+  const index = readAudioPrefIndex().filter(id => id !== itemId)
+  index.push(itemId)
+  if (index.length > AUDIO_PREF_LIMIT) {
+    const evicted = index.splice(0, index.length - AUDIO_PREF_LIMIT)
+    for (const oldId of evicted) {
+      removeStorage(`${AUDIO_PREF_PREFIX}${oldId}`)
+    }
+  }
+  writeStorage(AUDIO_PREF_INDEX_KEY, JSON.stringify(index))
 }
 
 const PLAYBACK_PROGRESS_KEY = 'kpuppy_playback_progress'

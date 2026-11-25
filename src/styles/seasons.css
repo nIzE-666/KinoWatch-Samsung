@@ -83,7 +83,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: currentColor;
+  background: currentcolor;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.15);
 }
 
