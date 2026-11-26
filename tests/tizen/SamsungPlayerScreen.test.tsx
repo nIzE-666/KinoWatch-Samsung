@@ -194,4 +194,48 @@ describe('Samsung player recovery and remote controls', () => {
     expect(setItemSpy).not.toHaveBeenCalled()
     setItemSpy.mockRestore()
   })
+
+  it('prefetches nextEpisodeMediaId once within 90 seconds of episode end', async () => {
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series E1"
+      mediaId={77} nextEpisodeMediaId={88} onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    vi.mocked(getMediaLinks).mockClear()
+
+    // 20s / 120s -> 100s left, should not prefetch yet.
+    act(() => listener.oncurrentplaytime(20000))
+    expect(getMediaLinks).not.toHaveBeenCalled()
+
+    // 35s / 120s -> 85s left, should prefetch once.
+    act(() => listener.oncurrentplaytime(35000))
+    expect(getMediaLinks).toHaveBeenCalledTimes(1)
+    expect(getMediaLinks).toHaveBeenCalledWith(88)
+
+    // Subsequent ticks must not repeat the prefetch.
+    act(() => listener.oncurrentplaytime(45000))
+    expect(getMediaLinks).toHaveBeenCalledTimes(1)
+  })
+
+  it('suspends on hidden and reinitializes on Play when restore fails', async () => {
+    api.suspend = vi.fn()
+    api.restore = vi.fn(() => { throw new Error('RestoreFailed') })
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    act(() => listener.oncurrentplaytime(25000))
+
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    expect(api.suspend).toHaveBeenCalledOnce()
+    expect(onTimeUpdate).toHaveBeenCalledWith(25)
+
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    expect(api.restore).toHaveBeenCalledOnce()
+
+    // Pressing Enter/Play after failed restore reloads the stream safely.
+    key(13)
+    await waitFor(() => expect(api.open).toHaveBeenCalledTimes(2))
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  })
 })

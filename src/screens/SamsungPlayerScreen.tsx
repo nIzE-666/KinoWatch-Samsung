@@ -53,6 +53,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const session = useRef<SamsungAVPlayer | null>(null)
   const time = useRef(props.startTime || 0)
   const durationRef = useRef(0)
+  const liveRef = useRef(false)
+  const prefetchedNextRef = useRef(false)
+  const restoreFailed = useRef(false)
   const playing = useRef(false)
   const ended = useRef(false)
   const stream = useRef(props.url)
@@ -130,6 +133,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     refreshAbort.current?.abort()
     stream.current = url
     ended.current = false
+    restoreFailed.current = false
     stableSeconds.current = 0
     setError(null)
     setNotice(null)
@@ -167,6 +171,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         const media = await player.load(options[index], position, paused, 45000)
         if (sequence !== loadSequence.current) return
         durationRef.current = media.duration
+        liveRef.current = media.live
         setDuration(media.duration)
         setTracks(media.tracks)
         setLive(media.live)
@@ -242,6 +247,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     document.documentElement.classList.add('avplay-active')
     time.current = props.startTime || 0
     durationRef.current = 0
+    liveRef.current = false
+    prefetchedNextRef.current = false
+    restoreFailed.current = false
     lastDisplayedSecond.current = -1
     audioSelection.current = props.initialAudioIndex || 0
     resolvedFiles.current = props.files || []
@@ -277,6 +285,16 @@ export function SamsungPlayerScreen(props: PlayerProps) {
               stableSeconds.current = 0
             }
           }
+          if (
+            !prefetchedNextRef.current &&
+            !liveRef.current &&
+            durationRef.current > 0 &&
+            durationRef.current - seconds <= 90 &&
+            latest.current.nextEpisodeMediaId
+          ) {
+            prefetchedNextRef.current = true
+            void getMediaLinks(latest.current.nextEpisodeMediaId).catch(() => {})
+          }
         }
         setSubtitle(subtitleAt(cues.current, seconds - cueShift.current))
       },
@@ -310,8 +328,14 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     session.current = player
     void reload(props.url, props.startTime || 0, false)
     const lifecycle = () => {
-      if (document.hidden) { flush(); player.pause() }
-      else { setVisible(true) } // return paused so TV Home never resumes sound unexpectedly
+      if (document.hidden) {
+        flush()
+        player.suspend()
+      } else {
+        const restored = player.restore()
+        restoreFailed.current = !restored
+        setVisible(true)
+      }
     }
     const periodic = window.setInterval(() => { if (playing.current) flush() }, 10000)
     document.addEventListener('visibilitychange', lifecycle)
@@ -389,10 +413,13 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const toggle = () => {
     setVisible(true)
     try {
-      if (error || ended.current) {
+      if (error || ended.current || restoreFailed.current) {
+        const shouldRefresh = !!error || restoreFailed.current
+        const resumeAt = ended.current ? 0 : time.current
+        restoreFailed.current = false
         recoveryAttempts.current = 0
         stableSeconds.current = 0
-        void reload(stream.current, error ? time.current : 0, false, !!error)
+        void reload(stream.current, resumeAt, false, shouldRefresh)
       }
       else if (playing.current) { session.current?.pause(); flush() }
       else session.current?.play()
@@ -531,7 +558,14 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     else if (key === KEY_CODES.YELLOW || key === 51) openPanel('subtitles')
     else if (key === KEY_CODES.BLUE || key === 52) openPanel('episodes')
     else if (key === KEY_CODES.PLAY_PAUSE || key === KEY_CODES.TIZEN_PLAY_PAUSE || key === 32) toggle()
-    else if (key === KEY_CODES.PLAY) { try { session.current?.play() } catch (playError) { reportError(playError) } }
+    else if (key === KEY_CODES.PLAY) {
+      if (restoreFailed.current) {
+        restoreFailed.current = false
+        void reload(stream.current, time.current, false, true)
+      } else {
+        try { session.current?.play() } catch (playError) { reportError(playError) }
+      }
+    }
     else if (key === KEY_CODES.PAUSE) { try { session.current?.pause(); flush() } catch (pauseError) { reportError(pauseError) } }
     else if (key === KEY_CODES.STOP) leave()
     else if (key === KEY_CODES.REWIND) seek(-30)

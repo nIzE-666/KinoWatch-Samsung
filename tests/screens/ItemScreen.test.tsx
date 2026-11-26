@@ -474,6 +474,7 @@ describe('ItemScreen', () => {
       })
       fireEvent.click(screen.getByText(/Continue · S2E5/))
       expect(mockProps.onPlay).toHaveBeenCalledWith(2, 2, 5, expect.any(Object))
+      expect(kinopub.getMediaLinks).toHaveBeenCalledWith(2)
     })
 
     it('opens seasons when all episodes are watched', async () => {

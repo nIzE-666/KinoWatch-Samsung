@@ -185,4 +185,37 @@ describe('Samsung AVPlay', () => {
     expect(() => { emptyPromise = player.load('') }).not.toThrow()
     await expect(emptyPromise).rejects.toThrow('AVPlay: Error')
   })
+
+  it('uses native suspend and restore when available and stays paused on return', async () => {
+    api.suspend = vi.fn()
+    api.restore = vi.fn(() => { state = 'PLAYING' })
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/a.m3u8')
+    prepare(); await result
+
+    player.suspend()
+    expect(api.suspend).toHaveBeenCalledOnce()
+    expect(events.onPlaying).toHaveBeenLastCalledWith(false)
+
+    expect(player.restore()).toBe(true)
+    expect(api.restore).toHaveBeenCalledOnce()
+    expect(api.pause).toHaveBeenCalledOnce()
+    expect(events.onPlaying).toHaveBeenLastCalledWith(false)
+  })
+
+  it('falls back to pause when suspend is missing and returns false if restore throws', async () => {
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/a.m3u8')
+    prepare(); await result
+
+    player.suspend()
+    expect(api.pause).toHaveBeenCalledOnce()
+    expect(player.restore()).toBe(true)
+
+    api.suspend = vi.fn()
+    api.restore = vi.fn(() => { throw new Error('DecoderLost') })
+    state = 'PLAYING'
+    player.suspend()
+    expect(player.restore()).toBe(false)
+  })
 })

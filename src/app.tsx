@@ -52,6 +52,7 @@ interface PlayerState {
   initialQuality?: string
   itemId: number
   mediaId?: number | string
+  nextEpisodeMediaId?: number | string
   /** Episode/video number for Kinopub marktime API */
   video: number
   season?: number
@@ -513,6 +514,12 @@ export function App() {
       const episodeNeighbors = isSeries
         ? getEpisodeNeighbors(item.seasons, season, episode)
         : { previousEpisode: undefined, nextEpisode: undefined }
+      const nextEpisodeMediaId = isSeries && episodeNeighbors.nextEpisode
+        ? item.seasons
+            ?.find(s => s.number === episodeNeighbors.nextEpisode!.season)
+            ?.episodes.find(e => e.number === episodeNeighbors.nextEpisode!.episode)
+            ?.id
+        : undefined
 
       let files = item.videos?.[0]?.files
       let audios = item.videos?.[0]?.audios || []
@@ -624,6 +631,7 @@ export function App() {
             initialQuality,
             itemId,
             mediaId,
+            nextEpisodeMediaId,
             video: videoNumber,
             season: isSeries ? season : undefined,
             episode: isSeries ? episode : videoNumber,
@@ -854,6 +862,7 @@ export function App() {
           initialAudioIndex={state.player.initialAudioIndex}
           itemId={state.player.itemId}
           mediaId={state.player.mediaId}
+          nextEpisodeMediaId={state.player.nextEpisodeMediaId}
           previousEpisode={state.player.previousEpisode}
           nextEpisode={state.player.nextEpisode}
           season={state.player.season}

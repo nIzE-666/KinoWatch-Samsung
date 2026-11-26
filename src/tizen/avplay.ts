@@ -23,6 +23,8 @@ export interface AVPlayApi {
   play: () => void
   pause: () => void
   stop: () => void
+  suspend?: () => void
+  restore?: () => void
   seekTo: (milliseconds: number, success: () => void, failure: (error: unknown) => void) => void
   getDuration: () => number
   getCurrentTime: () => number
@@ -62,6 +64,7 @@ export class SamsungAVPlayer {
   private pendingCancel: (() => void) | null = null
   private seeking = false
   private loaded = false
+  private suspended = false
 
   constructor(private api: AVPlayApi, private events: PlayerEvents) {}
 
@@ -210,6 +213,43 @@ export class SamsungAVPlayer {
     this.events.onPlaying(false)
   }
 
+  suspend(): void {
+    if (!this.loaded || this.suspended) return
+    const state = this.api.getState()
+    if (
+      typeof this.api.suspend === 'function' &&
+      (state === 'PLAYING' || state === 'PAUSED' || state === 'READY')
+    ) {
+      try {
+        this.api.suspend()
+        this.suspended = true
+        setScreensaver(true)
+        this.events.onPlaying(false)
+        return
+      } catch {
+        // Fall back to pause when firmware rejects suspend() in the current state.
+      }
+    }
+    this.pause()
+  }
+
+  restore(): boolean {
+    if (!this.loaded || !this.suspended) return true
+    this.suspended = false
+    if (typeof this.api.restore !== 'function') return false
+    try {
+      this.api.restore()
+      if (this.api.getState() === 'PLAYING') {
+        try { this.api.pause() } catch { /* ignore */ }
+      }
+      setScreensaver(true)
+      this.events.onPlaying(false)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   seek(seconds: number): Promise<boolean> {
     if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.api.getState())) return Promise.resolve(false)
     const duration = this.api.getDuration() / 1000
@@ -253,6 +293,7 @@ export class SamsungAVPlayer {
     this.pendingCancel?.()
     this.pendingCancel = null
     this.seeking = false
+    this.suspended = false
     if (this.loaded) {
       try { this.api.stop() } catch { /* failed/ended stream */ }
       try { this.api.close() } catch { /* firmware cleanup */ }

@@ -243,8 +243,20 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
         const hasSeries = Boolean(data.seasons && data.seasons.length > 0)
         const newFocusArea: FocusArea = 'play'
-        const defaultVideo = pickDefaultVideo(data.videos) || data.videos?.[0]
-        const files = defaultVideo?.files || data.seasons?.[0]?.episodes?.[0]?.files
+        const defaultVideo = hasSeries ? undefined : (pickDefaultVideo(data.videos) || data.videos?.[0])
+        const seriesContinue = hasSeries ? getContinueAction(data.seasons) : null
+        const targetEpisodeRef = hasSeries && seriesContinue && (seriesContinue.kind === 'start' || seriesContinue.kind === 'continue')
+          ? { season: seriesContinue.season, episode: seriesContinue.episode }
+          : (data.seasons?.[0]?.episodes?.[0]
+              ? { season: data.seasons[0].number, episode: data.seasons[0].episodes[0].number }
+              : null)
+        const targetEpisode = targetEpisodeRef
+          ? data.seasons
+              ?.find(s => s.number === targetEpisodeRef.season)
+              ?.episodes.find(e => e.number === targetEpisodeRef.episode)
+            || data.seasons?.[0]?.episodes?.[0]
+          : undefined
+        const files = defaultVideo?.files || targetEpisode?.files
         const available = getAvailableQualities(files)
         const { defaultQuality } = getLocalSettings()
 
@@ -266,7 +278,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         })
 
         // media-links returns the full subtitle/file set (item payload can be incomplete)
-        const mediaId = defaultVideo?.id || data.seasons?.[0]?.episodes?.[0]?.id
+        const mediaId = defaultVideo?.id || targetEpisode?.id
         if (mediaId) {
           getMediaLinks(mediaId).then(links => {
             if (cancelled) return
@@ -284,31 +296,38 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                     : video
                 ))
               }
-            } else if (data.seasons?.[0]?.episodes?.[0]) {
-              const season0 = data.seasons[0]
-              const ep0 = season0.episodes[0]
+            } else if (targetEpisode && data.seasons?.length) {
+              const targetSeasonNumber = targetEpisodeRef?.season ?? data.seasons[0].number
               enrichedData = {
                 ...data,
-                seasons: [
-                  {
-                    ...season0,
-                    episodes: [
-                      {
-                        ...ep0,
-                        files: links.files.length > 0 ? links.files : ep0.files,
-                        subtitles: links.subtitles.length > 0 ? links.subtitles : ep0.subtitles
-                      },
-                      ...season0.episodes.slice(1)
-                    ]
-                  },
-                  ...data.seasons.slice(1)
-                ]
+                seasons: data.seasons.map(season => (
+                  season.number !== targetSeasonNumber
+                    ? season
+                    : {
+                        ...season,
+                        episodes: season.episodes.map(ep => (
+                          ep.number === targetEpisode.number && ep.id === targetEpisode.id
+                            ? {
+                                ...ep,
+                                files: links.files.length > 0 ? links.files : ep.files,
+                                subtitles: links.subtitles.length > 0 ? links.subtitles : ep.subtitles
+                              }
+                            : ep
+                        ))
+                      }
+                ))
               }
             }
 
             const enrichedFiles = defaultVideo
               ? enrichedData.videos?.find(video => video.number === defaultVideo.number)?.files
-              : enrichedData.videos?.[0]?.files || enrichedData.seasons?.[0]?.episodes?.[0]?.files
+              : (targetEpisode
+                  ? enrichedData.seasons
+                      ?.find(s => s.number === (targetEpisodeRef?.season ?? enrichedData.seasons?.[0]?.number))
+                      ?.episodes.find(ep => ep.number === targetEpisode.number && ep.id === targetEpisode.id)?.files
+                  : undefined)
+                || enrichedData.videos?.[0]?.files
+                || enrichedData.seasons?.[0]?.episodes?.[0]?.files
             const enrichedAvailable = getAvailableQualities(enrichedFiles)
             let enrichedQuality: string | null = null
             if (defaultQuality !== 'auto' && enrichedAvailable.includes(defaultQuality)) {
@@ -344,18 +363,23 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     }
   }, [itemId, t.errorLoading])
 
-  const selectedVideo = findVideoByNumber(item?.videos, selectedVideoNumber) || item?.videos?.[0]
-  const videoData = selectedVideo || item?.seasons?.[0]?.episodes?.[0]
+  const continueAction = useMemo(
+    () => (item?.seasons?.length ? getContinueAction(item.seasons) : null),
+    [item?.seasons]
+  )
+
+  const selectedVideo = item?.seasons?.length
+    ? undefined
+    : (findVideoByNumber(item?.videos, selectedVideoNumber) || item?.videos?.[0])
+  const activeSeriesEpisode = continueAction && (continueAction.kind === 'start' || continueAction.kind === 'continue')
+    ? item?.seasons?.find(s => s.number === continueAction.season)?.episodes.find(e => e.number === continueAction.episode)
+    : undefined
+  const videoData = selectedVideo || activeSeriesEpisode || item?.seasons?.[0]?.episodes?.[0]
   const files = videoData?.files
   const audios = videoData?.audios || []
   const subtitles = videoData?.subtitles || []
   const availableQualities = getAvailableQualities(files)
   const movieVersions = hasVideoVersions(item?.videos) ? (item?.videos || []) : []
-
-  const continueAction = useMemo(
-    () => (item?.seasons?.length ? getContinueAction(item.seasons) : null),
-    [item?.seasons]
-  )
 
   const handleContinuePlay = useCallback(() => {
     if (!item) {
