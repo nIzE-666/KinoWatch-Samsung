@@ -1,3 +1,4 @@
+import { memo } from 'preact/compat'
 import { MovieItem } from '../api/kinopub'
 import { useI18n, Language } from '../i18n'
 import { PosterImage } from './PosterImage'
@@ -16,8 +17,11 @@ interface EpisodeInfo {
 interface MovieCardProps {
   movie: MovieItem
   focused: boolean
+  index?: number
   onSelect?: () => void
   onHover?: () => void
+  onSelectIndex?: (index: number) => void
+  onHoverIndex?: (index: number) => void
   episodeInfo?: EpisodeInfo
   badge?: string
 }
@@ -47,19 +51,31 @@ function formatRating(value: number): string {
   return n > 0 ? n.toFixed(1) : '—'
 }
 
-export function MovieCard({ movie, focused, onSelect, onHover, episodeInfo, badge }: MovieCardProps) {
+export const MovieCard = memo(function MovieCard({
+  movie,
+  focused,
+  index,
+  onSelect,
+  onHover,
+  onSelectIndex,
+  onHoverIndex,
+  episodeInfo,
+  badge
+}: MovieCardProps) {
   const { language } = useI18n()
   const title = cardTitleForLanguage(movie.title, language)
   const episodeBadge = badge || (episodeInfo ? `S${episodeInfo.season}E${episodeInfo.episode}` : null)
   const imageSrc = episodeInfo?.thumbnail || movie.posters?.medium || movie.posters?.big || movie.posters?.small
   const showRatings = movie.imdbRating > 0 || movie.kinopoiskRating > 0 || movie.ratingPercentage > 0
   const quality = qualityLabel(movie.quality)
+  const handleHover = onHover ?? (onHoverIndex && index !== undefined ? () => onHoverIndex(index) : undefined)
+  const handleSelect = onSelect ?? (onSelectIndex && index !== undefined ? () => onSelectIndex(index) : undefined)
 
   return (
     <div
       class={`movie-card ${focused ? 'focused' : ''}`}
-      onMouseEnter={onHover}
-      onClick={onSelect}
+      onMouseEnter={handleHover}
+      onClick={handleSelect}
     >
       <div class="movie-card-poster">
         <PosterImage
@@ -94,4 +110,4 @@ export function MovieCard({ movie, focused, onSelect, onHover, episodeInfo, badg
       </div>
     </div>
   )
-}
+})

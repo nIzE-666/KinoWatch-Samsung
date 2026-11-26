@@ -55,6 +55,8 @@ export function BookmarksScreen({
   const [actionLoading, setActionLoading] = useState(false)
   const [dialogFocusIndex, setDialogFocusIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const itemsRef = useRef(items)
+  itemsRef.current = items
   const folderInputRef = useRef<HTMLInputElement>(null)
   const requestIdRef = useRef(0)
   const onStateChangeRef = useRef(onStateChange)
@@ -359,17 +361,25 @@ export function BookmarksScreen({
     enabled: isActive && !loading && viewMode === 'folders' && scrollWithFocus
   })
 
+  const handleHoverItem = useCallback((index: number) => {
+    setScrollWithFocus(false)
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectItemIndex = useCallback((index: number) => {
+    const item = itemsRef.current[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
+
   const renderItem = useCallback((item: MovieItem, index: number, focused: boolean) => (
     <MovieCard
       movie={item}
+      index={index}
       focused={focused}
-      onHover={() => {
-        setScrollWithFocus(false)
-        setFocusedIndex(index)
-      }}
-      onSelect={() => onSelectItem(item.id, item)}
+      onHoverIndex={handleHoverItem}
+      onSelectIndex={handleSelectItemIndex}
     />
-  ), [onSelectItem])
+  ), [handleHoverItem, handleSelectItemIndex])
 
   if (loading && viewMode === 'folders') {
     return (

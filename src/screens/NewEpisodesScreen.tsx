@@ -87,6 +87,23 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   useKeyboardNavigation(handlers, isActive && !loading)
 
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  const cardMetaRef = useRef(cardMeta)
+  cardMetaRef.current = cardMeta
+
+  const handleHoverIndex = useCallback((index: number) => {
+    setScrollWithFocus(false)
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectIndex = useCallback((index: number) => {
+    const item = itemsRef.current[index]
+    if (!item) return
+    const movie = cardMetaRef.current.get(item.id) || watchingToMovieItem(item)
+    onSelectItem(item.id, movie)
+  }, [onSelectItem])
+
   const renderItem = useCallback((item: WatchingItem, index: number, focused: boolean) => {
     const newEpisodes = item.new || 0
     const badge = newEpisodes > 0
@@ -97,16 +114,14 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     return (
       <MovieCard
         movie={movie}
+        index={index}
         focused={focused}
-        onHover={() => {
-          setScrollWithFocus(false)
-          setFocusedIndex(index)
-        }}
-        onSelect={() => onSelectItem(item.id, movie)}
+        onHoverIndex={handleHoverIndex}
+        onSelectIndex={handleSelectIndex}
         badge={badge}
       />
     )
-  }, [onSelectItem, t, cardMeta])
+  }, [handleHoverIndex, handleSelectIndex, t, cardMeta])
 
   return (
     <GridScreen

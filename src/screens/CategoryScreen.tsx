@@ -121,6 +121,8 @@ export function CategoryScreen({
   const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
+  const itemsRef = useRef(items)
+  itemsRef.current = items
   const requestIdRef = useRef(0)
   const prevCategoryIdRef = useRef<string>(categoryId)
   const categoryIdRef = useRef(categoryId)
@@ -569,6 +571,27 @@ export function CategoryScreen({
       : []),
   ]
 
+  const handleHoverIndex = useCallback((index: number) => {
+    setScrollWithFocus(false)
+    setFocusArea('grid')
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectIndex = useCallback((index: number) => {
+    const item = itemsRef.current[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
+
+  const renderCategoryItem = useCallback((item: MovieItem, index: number, focused: boolean) => (
+    <MovieCard
+      movie={item}
+      index={index}
+      focused={focused}
+      onHoverIndex={handleHoverIndex}
+      onSelectIndex={handleSelectIndex}
+    />
+  ), [handleHoverIndex, handleSelectIndex])
+
   return (
     <GridScreen
       title={title}
@@ -577,18 +600,7 @@ export function CategoryScreen({
       focusedIndex={focusedIndex}
       itemsPerRow={itemsPerRow}
       scrollToFocused={scrollWithFocus}
-      renderItem={(item, index, focused) => (
-        <MovieCard
-          movie={item}
-          focused={focused}
-          onHover={() => {
-            setScrollWithFocus(false)
-            setFocusArea('grid')
-            setFocusedIndex(index)
-          }}
-          onSelect={() => onSelectItem(item.id, item)}
-        />
-      )}
+      renderItem={renderCategoryItem}
       getItemKey={(item) => item.id}
       emptyMessage={t.errorNoItems}
       containerRef={containerRef}

@@ -1,14 +1,18 @@
-import { useEffect, useState } from 'preact/hooks'
+import { useCallback, useEffect, useState } from 'preact/hooks'
 
 const SAFETY_TIMEOUT_MS = 15000
 const RETRY_DELAY_MS = 1500
 const MAX_RETRIES = 2
 
 export interface DecodedImageState {
-  /** The fully loaded image element, or null if the load failed / timed out. */
+  /** The fully loaded image element, or null if failed / timed out / released. */
   image: HTMLImageElement | null
   /** True once the spinner can be dropped (loaded, failed, or timed out). */
   ready: boolean
+  /** True when the preload succeeded with a bitmap (stays true after releaseImage). */
+  hasImage: boolean
+  /** Drop the source HTMLImageElement reference after drawing it to a canvas. */
+  releaseImage: () => void
 }
 
 /**
@@ -24,10 +28,23 @@ export interface DecodedImageState {
  * main thread here, so the later canvas draw is cheap.
  */
 export function useDecodedImage(url: string | null): DecodedImageState {
-  const [state, setState] = useState<DecodedImageState>({ image: null, ready: false })
+  const [state, setState] = useState<{ image: HTMLImageElement | null; ready: boolean; hasImage: boolean }>({
+    image: null,
+    ready: false,
+    hasImage: false
+  })
+
+  const releaseImage = useCallback(() => {
+    setState(prev => {
+      if (!prev.image) return prev
+      prev.image.onload = null
+      prev.image.onerror = null
+      return { ...prev, image: null }
+    })
+  }, [])
 
   useEffect(() => {
-    setState({ image: null, ready: false })
+    setState({ image: null, ready: false, hasImage: false })
     if (!url) return
 
     let disposed = false
@@ -38,7 +55,7 @@ export function useDecodedImage(url: string | null): DecodedImageState {
     const finish = (image: HTMLImageElement | null) => {
       if (disposed) return
       disposed = true
-      setState({ image, ready: true })
+      setState({ image, ready: true, hasImage: Boolean(image) })
     }
 
     const start = () => {
@@ -79,5 +96,5 @@ export function useDecodedImage(url: string | null): DecodedImageState {
     }
   }, [url])
 
-  return state
+  return { ...state, releaseImage }
 }

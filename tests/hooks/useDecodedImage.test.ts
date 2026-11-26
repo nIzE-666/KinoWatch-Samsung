@@ -102,4 +102,24 @@ describe('useDecodedImage', () => {
     expect(result.current.ready).toBe(true)
     expect(result.current.image).toBeNull()
   })
+
+  it('releases the decoded image reference while keeping ready and hasImage true', async () => {
+    const { result } = renderHook(() => useDecodedImage('https://example.com/wide.jpg'))
+
+    await act(async () => {
+      vi.advanceTimersByTime(50)
+    })
+
+    expect(result.current.ready).toBe(true)
+    expect(result.current.hasImage).toBe(true)
+    expect(result.current.image).not.toBeNull()
+
+    act(() => {
+      result.current.releaseImage()
+    })
+
+    expect(result.current.ready).toBe(true)
+    expect(result.current.hasImage).toBe(true)
+    expect(result.current.image).toBeNull()
+  })
 })

@@ -1,4 +1,5 @@
-import { useRef } from 'preact/hooks'
+import { memo } from 'preact/compat'
+import { useCallback, useRef } from 'preact/hooks'
 import { MovieItem } from '../api/kinopub'
 import { MovieCard } from './MovieCard'
 import { useScrollToFocused, useWheelScroll } from '../hooks'
@@ -19,20 +20,26 @@ interface MovieRowProps {
   movies: MovieWithEpisode[]
   loading?: boolean
   focusedIndex: number | null
+  rowIndex?: number
   /** Auto-scroll row to focused card (keyboard/D-pad only; not pointer hover). */
   scrollToFocused?: boolean
   onSelect?: (index: number) => void
   onActivate?: (index: number) => void
+  onSelectRow?: (rowIndex: number, colIndex: number) => void
+  onActivateRow?: (rowIndex: number, colIndex: number) => void
 }
 
-export function MovieRow({
+export const MovieRow = memo(function MovieRow({
   title,
   movies,
   loading,
   focusedIndex,
+  rowIndex,
   scrollToFocused = true,
   onSelect,
-  onActivate
+  onActivate,
+  onSelectRow,
+  onActivateRow
 }: MovieRowProps) {
   const gridRef = useRef<HTMLDivElement>(null)
 
@@ -49,6 +56,22 @@ export function MovieRow({
     containerRef: gridRef,
     direction: 'horizontal'
   })
+
+  const handleHoverIndex = useCallback((index: number) => {
+    if (onSelectRow && rowIndex !== undefined) {
+      onSelectRow(rowIndex, index)
+    } else {
+      onSelect?.(index)
+    }
+  }, [onSelectRow, rowIndex, onSelect])
+
+  const handleSelectIndex = useCallback((index: number) => {
+    if (onActivateRow && rowIndex !== undefined) {
+      onActivateRow(rowIndex, index)
+    } else {
+      (onActivate || onSelect)?.(index)
+    }
+  }, [onActivateRow, rowIndex, onActivate, onSelect])
 
   if (loading) {
     return (
@@ -73,13 +96,14 @@ export function MovieRow({
           <MovieCard
             key={movie.id}
             movie={movie}
+            index={index}
             focused={index === focusedIndex}
-            onHover={() => onSelect?.(index)}
-            onSelect={() => (onActivate || onSelect)?.(index)}
+            onHoverIndex={handleHoverIndex}
+            onSelectIndex={handleSelectIndex}
             episodeInfo={movie.episodeInfo}
           />
         ))}
       </div>
     </div>
   )
-}
+})

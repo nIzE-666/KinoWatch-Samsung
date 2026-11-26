@@ -132,6 +132,8 @@ export function MainScreen({
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const [error] = useState<string | null>(null)
   const rowsContainerRef = useRef<HTMLDivElement>(null)
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
   const focusedRowRef = useRef(initialFocusRow)
   focusedRowRef.current = focusedRow
   /** Last focused column per row, so Up/Down returns to where the user was in that row. */
@@ -277,6 +279,20 @@ export function MainScreen({
     update()
   }, [])
 
+  const handleSelectRow = useCallback((rowIndex: number, colIndex: number) => {
+    setScrollWithFocus(false)
+    setFocusedRow(rowIndex)
+    setFocusedCol(colIndex)
+  }, [])
+
+  const handleActivateRow = useCallback((rowIndex: number, colIndex: number) => {
+    setScrollWithFocus(false)
+    setFocusedRow(rowIndex)
+    setFocusedCol(colIndex)
+    const movie = rowsRef.current[rowIndex]?.items[colIndex]
+    if (movie) onSelectItem(movie.id, movie)
+  }, [onSelectItem])
+
   const handlers = useMemo(() => {
     const currentRow = rows[focusedRow]
     const itemCount = currentRow?.items.length || 0
@@ -378,20 +394,11 @@ export function MainScreen({
               title={t[row.titleKey]}
               movies={row.items}
               loading={row.loading}
+              rowIndex={rowIndex}
               focusedIndex={rowIndex === focusedRow ? focusedCol : null}
               scrollToFocused={scrollWithFocus && rowIndex === focusedRow}
-              onSelect={(colIndex) => {
-                setScrollWithFocus(false)
-                setFocusedRow(rowIndex)
-                setFocusedCol(colIndex)
-              }}
-              onActivate={(colIndex) => {
-                setScrollWithFocus(false)
-                setFocusedRow(rowIndex)
-                setFocusedCol(colIndex)
-                const movie = row.items[colIndex]
-                if (movie) onSelectItem(movie.id, movie)
-              }}
+              onSelectRow={handleSelectRow}
+              onActivateRow={handleActivateRow}
             />
           </div>
         ))}

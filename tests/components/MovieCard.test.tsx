@@ -235,6 +235,29 @@ describe('MovieCard', () => {
         fireEvent.click(screen.getByText('Test Movie').closest('.movie-card')!)
       }).not.toThrow()
     })
+
+    it('invokes stable index callbacks on hover and click', () => {
+      const movie = createMockMovie()
+      const onHoverIndex = vi.fn()
+      const onSelectIndex = vi.fn()
+
+      renderCard(
+        <MovieCard
+          movie={movie}
+          index={4}
+          focused={false}
+          onHoverIndex={onHoverIndex}
+          onSelectIndex={onSelectIndex}
+        />
+      )
+
+      const card = screen.getByText('Test Movie').closest('.movie-card')!
+      fireEvent.mouseEnter(card)
+      fireEvent.click(card)
+
+      expect(onHoverIndex).toHaveBeenCalledWith(4)
+      expect(onSelectIndex).toHaveBeenCalledWith(4)
+    })
   })
 
   describe('focus state', () => {

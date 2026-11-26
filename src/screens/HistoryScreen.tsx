@@ -387,30 +387,57 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     if (remaining <= listPerRow * 2) void loadMoreList()
   }, [viewMode, listHasMore, loadingMore, listItems.length, focusedIndex, listPerRow, loadMoreList])
 
+  const seriesPreviewRef = useRef(seriesPreview)
+  seriesPreviewRef.current = seriesPreview
+  const moviesPreviewRef = useRef(moviesPreview)
+  moviesPreviewRef.current = moviesPreview
+  const listItemsRef = useRef(listItems)
+  listItemsRef.current = listItems
+  const viewModeRef = useRef(viewMode)
+  viewModeRef.current = viewMode
+
+  const handleHoverSeries = useCallback((index: number) => {
+    if (viewModeRef.current === 'hub') setHubFocus('series')
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectSeries = useCallback((index: number) => {
+    const list = viewModeRef.current === 'hub' ? seriesPreviewRef.current : listItemsRef.current
+    const item = list[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
+
+  const handleHoverMovie = useCallback((index: number) => {
+    if (viewModeRef.current === 'hub') setHubFocus('movies')
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectMovie = useCallback((index: number) => {
+    const list = viewModeRef.current === 'hub' ? moviesPreviewRef.current : listItemsRef.current
+    const item = list[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
+
   const renderSeriesItem = useCallback((item: HistoryItem, index: number, focused: boolean) => (
     <MovieCard
       movie={item}
+      index={index}
       focused={focused}
-      onHover={() => {
-        if (viewMode === 'hub') setHubFocus('series')
-        setFocusedIndex(index)
-      }}
-      onSelect={() => onSelectItem(item.id, item)}
+      onHoverIndex={handleHoverSeries}
+      onSelectIndex={handleSelectSeries}
       episodeInfo={item.episodeInfo}
     />
-  ), [onSelectItem, viewMode])
+  ), [handleHoverSeries, handleSelectSeries])
 
   const renderMovieItem = useCallback((item: HistoryItem, index: number, focused: boolean) => (
     <MovieCard
       movie={item}
+      index={index}
       focused={focused}
-      onHover={() => {
-        if (viewMode === 'hub') setHubFocus('movies')
-        setFocusedIndex(index)
-      }}
-      onSelect={() => onSelectItem(item.id, item)}
+      onHoverIndex={handleHoverMovie}
+      onSelectIndex={handleSelectMovie}
     />
-  ), [onSelectItem, viewMode])
+  ), [handleHoverMovie, handleSelectMovie])
 
   if (loading) {
     return (

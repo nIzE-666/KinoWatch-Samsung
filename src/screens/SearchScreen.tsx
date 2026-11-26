@@ -121,6 +121,25 @@ export function SearchScreen({
     () => sortMovieItems(results, sortMode),
     [results, sortMode]
   )
+  const displayedResultsRef = useRef(displayedResults)
+  displayedResultsRef.current = displayedResults
+  const focusAreaRef = useRef(focusArea)
+  focusAreaRef.current = focusArea
+
+  const handleHoverResult = useCallback((index: number) => {
+    setScrollWithFocus(false)
+    // Keep IME open while typing — cards often appear under the pointer.
+    if (focusAreaRef.current === 'query' || document.activeElement === queryInputRef.current) {
+      return
+    }
+    setFocusArea('results')
+    setResultIndex(index)
+  }, [])
+
+  const handleSelectResult = useCallback((index: number) => {
+    const item = displayedResultsRef.current[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
   const { itemsPerRow: resultsPerRow, cardWidth } = useGridLayout(
     '.search-results-grid',
     240,
@@ -546,17 +565,10 @@ export function SearchScreen({
               <div key={item.id} data-result-index={index}>
                 <MovieCard
                   movie={item}
+                  index={index}
                   focused={focusArea === 'results' && resultIndex === index}
-                  onHover={() => {
-                    setScrollWithFocus(false)
-                    // Keep IME open while typing — cards often appear under the pointer.
-                    if (focusArea === 'query' || document.activeElement === queryInputRef.current) {
-                      return
-                    }
-                    setFocusArea('results')
-                    setResultIndex(index)
-                  }}
-                  onSelect={() => onSelectItem(item.id, item)}
+                  onHoverIndex={handleHoverResult}
+                  onSelectIndex={handleSelectResult}
                 />
               </div>
             ))}

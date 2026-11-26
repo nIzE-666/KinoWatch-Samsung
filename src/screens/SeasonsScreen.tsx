@@ -56,6 +56,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   }, [itemId])
 
   const seasons = item?.seasons || []
+  const seasonsRef = useRef(seasons)
+  seasonsRef.current = seasons
   const seriesPoster = item?.posters?.medium || item?.posters?.small
   const isGridMode = seasons.length > 0 && seasons.length <= 2
   const { itemsPerRow: episodesPerRow, cardWidth: episodeCardWidth } = useGridLayout('.seasons-episode-grid', 240, [isGridMode, seasons.length])
@@ -74,6 +76,17 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     setFocusedRow(seasonIndex)
     setFocusedCol(episodeIndex)
   }, [])
+
+  const activateEpisode = useCallback((seasonIndex: number, episodeIndex: number) => {
+    setScrollWithFocus(false)
+    setFocusedRow(seasonIndex)
+    setFocusedCol(episodeIndex)
+    const season = seasonsRef.current[seasonIndex]
+    const episode = season?.episodes[episodeIndex]
+    if (season && episode) {
+      onPlay(itemId, season.number, episode.number)
+    }
+  }, [itemId, onPlay])
 
   const focusSeasonRow = useCallback((newRow: number) => {
     const newRowEpisodeCount = seasons[newRow]?.episodes?.length || 0
@@ -311,16 +324,11 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
               title={`${t.season} ${season.number}`}
               episodes={season.episodes}
               seriesPoster={seriesPoster}
+              rowIndex={rowIndex}
               focusedIndex={rowIndex === focusedRow ? focusedCol : null}
               scrollToFocused={scrollWithFocus && rowIndex === focusedRow}
-              onSelect={(colIndex) => hoverEpisode(rowIndex, colIndex)}
-              onActivate={(colIndex) => {
-                hoverEpisode(rowIndex, colIndex)
-                const episode = season.episodes[colIndex]
-                if (episode) {
-                  onPlay(itemId, season.number, episode.number)
-                }
-              }}
+              onSelectRow={hoverEpisode}
+              onActivateRow={activateEpisode}
             />
           </div>
         ))}

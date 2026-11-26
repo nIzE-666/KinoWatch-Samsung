@@ -27,8 +27,11 @@ export function useScrollToFocused({
     const container = containerRef.current
     if (!container || focusedIndex === null) return
 
-    const items = container.querySelectorAll(itemSelector)
-    const focusedItem = items[focusedIndex] as HTMLElement
+    const focusedItem = (
+      itemSelector === ':scope > *'
+        ? container.children[focusedIndex]
+        : container.querySelectorAll(itemSelector)[focusedIndex]
+    ) as HTMLElement | undefined
     if (!focusedItem) return
 
     const containerRect = container.getBoundingClientRect()

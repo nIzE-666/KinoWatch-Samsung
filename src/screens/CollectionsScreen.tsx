@@ -200,6 +200,8 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     () => sortMovieItems(items, itemSortMode),
     [items, itemSortMode]
   )
+  const displayedItemsRef = useRef(displayedItems)
+  displayedItemsRef.current = displayedItems
 
   const setItemsSort = useCallback((mode: MovieSortMode) => {
     setItemSortMode(prev => (prev === mode ? 'default' : mode))
@@ -322,17 +324,25 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     enabled: isActive && !loading && viewMode === 'collections'
   })
 
+  const handleHoverItem = useCallback((index: number) => {
+    setScrollWithFocus(false)
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectItemIndex = useCallback((index: number) => {
+    const item = displayedItemsRef.current[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
+
   const renderItem = useCallback((item: MovieItem, index: number, focused: boolean) => (
     <MovieCard
       movie={item}
+      index={index}
       focused={focused}
-      onHover={() => {
-        setScrollWithFocus(false)
-        setFocusedIndex(index)
-      }}
-      onSelect={() => onSelectItem(item.id, item)}
+      onHoverIndex={handleHoverItem}
+      onSelectIndex={handleSelectItemIndex}
     />
-  ), [onSelectItem])
+  ), [handleHoverItem, handleSelectItemIndex])
 
   if (loading && collections.length === 0 && viewMode === 'collections') {
     return (

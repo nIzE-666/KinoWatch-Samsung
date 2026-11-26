@@ -1,4 +1,6 @@
+import { memo } from 'preact/compat'
 import { Collection } from '../api/kinopub'
+import { PosterImage } from './PosterImage'
 import '../styles/collection-card.css'
 
 interface CollectionCardProps {
@@ -13,9 +15,14 @@ export function collectionPosterUrls(posters: Collection['posters'] | unknown): 
   if (!posters) return []
 
   if (Array.isArray(posters)) {
+    const isCollage = posters.length >= 2
     return posters
       .slice(0, 4)
-      .map((p: { big?: string; medium?: string; small?: string }) => p?.big || p?.medium || p?.small || '')
+      .map((p: { big?: string; medium?: string; small?: string }) => (
+        isCollage
+          ? (p?.small || p?.medium || p?.big || '')
+          : (p?.medium || p?.big || p?.small || '')
+      ))
       .filter(Boolean)
   }
 
@@ -26,7 +33,7 @@ export function collectionPosterUrls(posters: Collection['posters'] | unknown): 
       const entry = record[String(i)] ?? record[i]
       if (entry && typeof entry === 'object') {
         const p = entry as { big?: string; medium?: string; small?: string }
-        const url = p.big || p.medium || p.small
+        const url = p.small || p.medium || p.big
         if (url) indexed.push(url)
       } else if (typeof entry === 'string' && entry) {
         indexed.push(entry)
@@ -34,14 +41,14 @@ export function collectionPosterUrls(posters: Collection['posters'] | unknown): 
     }
     if (indexed.length >= 2) return indexed.slice(0, 4)
 
-    const single = (record.big || record.medium || record.small) as string | undefined
+    const single = (record.medium || record.big || record.small) as string | undefined
     if (single) return [single]
   }
 
   return []
 }
 
-export function CollectionCard({ collection, focused, onSelect, onHover }: CollectionCardProps) {
+export const CollectionCard = memo(function CollectionCard({ collection, focused, onSelect, onHover }: CollectionCardProps) {
   const urls = collectionPosterUrls(collection.posters)
   const collage = urls.length >= 2
 
@@ -57,7 +64,7 @@ export function CollectionCard({ collection, focused, onSelect, onHover }: Colle
             {[0, 1, 2, 3].map(i => (
               <div key={i} class="collection-collage-cell">
                 {urls[i] ? (
-                  <img src={urls[i]} alt="" loading="lazy" />
+                  <PosterImage src={urls[i]} alt="" />
                 ) : (
                   <div class="collection-collage-empty" />
                 )}
@@ -65,7 +72,7 @@ export function CollectionCard({ collection, focused, onSelect, onHover }: Colle
             ))}
           </div>
         ) : urls[0] ? (
-          <img src={urls[0]} alt={collection.title} class="collection-card-image" loading="lazy" />
+          <PosterImage src={urls[0]} alt={collection.title} class="collection-card-image" />
         ) : (
           <div class="collection-card-placeholder" />
         )}
@@ -78,4 +85,4 @@ export function CollectionCard({ collection, focused, onSelect, onHover }: Colle
       </div>
     </div>
   )
-}
+})

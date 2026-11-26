@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useMemo, useReducer, useRef } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef } from 'preact/hooks'
 import { getItem, getMediaLinks, getSimilarItems, getBookmarkFolders, getItemFolders, addToBookmark, removeFromBookmark, toggleWatchlist, isItemInWatchlist, ItemDetails as ItemDetailsType, MovieItem, BookmarkFolder } from '../api/kinopub'
 import { getLocalSettings } from '../storage'
 import { useDecodedImage, useEventListener, useKeyboardNavigation, useWheelScroll, useGridLayout, createGridNavigationHandlers } from '../hooks'
@@ -200,7 +200,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   )
   // Landscape banner only — never use list medium/big (portrait) as full-bleed art.
   const posterUrl = (item?.posters?.wide || '').trim() || null
-  const { image: bannerImage, ready: bannerReady } = useDecodedImage(posterUrl)
+  const { image: bannerImage, ready: bannerReady, hasImage: bannerHasImage, releaseImage: releaseBannerImage } = useDecodedImage(posterUrl)
 
   // Downscale the poster to screen size: the webOS compositor stalls forever
   // (frozen frame until a key press) when asked to rasterize huge bitmaps.
@@ -208,7 +208,20 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     const canvas = bannerCanvasRef.current
     if (!canvas || !bannerImage) return
     drawBannerCover(canvas, bannerImage)
-  }, [bannerImage])
+    // Free the decoded full-resolution HTMLImageElement once painted to canvas;
+    // keep bannerReady & bannerHasImage intact so the <canvas> stays mounted.
+    releaseBannerImage()
+  }, [bannerImage, releaseBannerImage])
+
+  // Release canvas GPU backing store when the banner unmounts or poster changes.
+  useLayoutEffect(() => {
+    const canvas = bannerCanvasRef.current
+    if (!canvas) return
+    return () => {
+      canvas.width = 0
+      canvas.height = 0
+    }
+  }, [posterUrl, bannerReady, bannerHasImage])
 
   useEffect(() => {
     let cancelled = false
@@ -881,7 +894,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
             <LoadingSpinner size="md" />
           </div>
         )}
-        {posterUrl && bannerReady && bannerImage && (
+        {posterUrl && bannerReady && bannerHasImage && (
           <canvas
             ref={bannerCanvasRef}
             class="item-banner-image"

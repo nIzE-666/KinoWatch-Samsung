@@ -262,14 +262,19 @@ describe('ItemScreen', () => {
     })
 
     it('shows the backdrop canvas only after the poster is preloaded', async () => {
-      renderWithI18n(<ItemScreen {...mockProps} />)
+      const { unmount } = renderWithI18n(<ItemScreen {...mockProps} />)
 
+      let backdrop!: HTMLCanvasElement
       await waitFor(() => {
-        const backdrop = document.querySelector('.item-banner-image') as HTMLCanvasElement
+        backdrop = document.querySelector('.item-banner-image') as HTMLCanvasElement
         expect(backdrop).not.toBeNull()
         expect(backdrop.tagName).toBe('CANVAS')
         expect(backdrop.getAttribute('data-src')).toBe('wide.jpg')
       })
+
+      unmount()
+      expect(backdrop.width).toBe(0)
+      expect(backdrop.height).toBe(0)
     })
 
     it('prefers the wide poster once the full item is loaded', async () => {

@@ -284,5 +284,26 @@ describe('useScrollToFocused', () => {
 
       expect(container.scrollTop).toBe(300 - 250 + 50)
     })
+
+    it('reads container.children directly when itemSelector is :scope > *', () => {
+      const container = createMockContainer({ clientWidth: 800, scrollLeft: 0 })
+      const children = [
+        createMockItem(container, { offsetLeft: 0, clientWidth: 200 }),
+        createMockItem(container, { offsetLeft: 400, clientWidth: 200 })
+      ]
+      const containerWithChildren = { ...container, children }
+      const ref = { current: containerWithChildren as unknown as HTMLElement }
+
+      renderHook(() => useScrollToFocused({
+        containerRef: ref,
+        focusedIndex: 1,
+        itemSelector: ':scope > *',
+        direction: 'horizontal',
+        center: true
+      }))
+
+      expect(container.querySelectorAll).not.toHaveBeenCalled()
+      expect(containerWithChildren.scrollLeft).toBe(100)
+    })
   })
 })

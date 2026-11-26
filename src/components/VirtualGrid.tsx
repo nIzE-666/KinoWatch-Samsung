@@ -105,6 +105,7 @@ export function VirtualGrid<T>({
   }, [focusedIndex, itemsPerRow, items.length, renderBuffer, rowHeight, scrollMetrics.height, scrollMetrics.top])
 
   useEffect(() => {
+    if (measuredRowHeight > 0) return
     const root = rootRef.current
     if (!root || items.length === 0) return
 
@@ -122,7 +123,7 @@ export function VirtualGrid<T>({
         setMeasuredRowHeight(measured)
       }
     }
-  }, [focusedIndex, itemsPerRow, rowHeight, items.length, cardWidth, scrollMetrics.top])
+  }, [measuredRowHeight, itemsPerRow, rowHeight, items.length, cardWidth])
 
   // Keep the same row under the viewport when measured height replaces the estimate.
   const appliedHeightRef = useRef(itemHeight)
