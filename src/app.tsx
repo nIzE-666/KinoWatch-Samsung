@@ -21,7 +21,7 @@ import { ALL_MENU_ITEMS_COUNT, getMenuIdByIndex, getMenuIndexById } from './comp
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
 import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, ReturnToState } from './storage'
-import { refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem } from './api/kinopub'
+import { ApiError, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce } from './preferredDefaults'
 import { saveTokens } from './storage'
 import { launchNativePlayer, getStreamUrl, withHlsAudioIndex, getAvailableQualities } from './webos/player'
@@ -176,41 +176,70 @@ export function App() {
     return initial
   })
   const [initializing, setInitializing] = useState(true)
+  const [startupNetworkError, setStartupNetworkError] = useState(false)
+  const initializingRef = useRef(initializing)
+  initializingRef.current = initializing
+  const startupNetworkErrorRef = useRef(startupNetworkError)
+  startupNetworkErrorRef.current = startupNetworkError
   const stateRef = useRef(state)
   stateRef.current = state
   const playInFlightRef = useRef(false)
+  const playRequestIdRef = useRef(0)
 
-  useEffect(() => {
-    async function checkAndRefreshToken() {
-      const tokens = getTokens()
-      if (!tokens) {
-        setState(prev => ({ ...prev, authenticated: false }))
-        setInitializing(false)
-        return
-      }
-
-      if (Date.now() >= tokens.expiresAt) {
-        try {
-          const newTokens = await refreshAccessToken(tokens.refresh)
-          saveTokens({
-            access: newTokens.accessToken,
-            refresh: newTokens.refreshToken,
-            expiresAt: Date.now() + newTokens.expiresIn * 1000
-          })
-          setState(prev => ({ ...prev, authenticated: true }))
-        } catch {
-          clearTokens()
-          setState(prev => ({ ...prev, authenticated: false }))
-        }
-      } else {
-        setState(prev => ({ ...prev, authenticated: true }))
-      }
-
+  const checkAndRefreshToken = useCallback(async () => {
+    setInitializing(true)
+    setStartupNetworkError(false)
+    const tokens = getTokens()
+    if (!tokens) {
+      setState(prev => ({ ...prev, authenticated: false }))
       setInitializing(false)
+      return
     }
 
-    checkAndRefreshToken()
+    if (Date.now() >= tokens.expiresAt) {
+      try {
+        const newTokens = await refreshAccessToken(tokens.refresh)
+        saveTokens({
+          access: newTokens.accessToken,
+          refresh: newTokens.refreshToken,
+          expiresAt: Date.now() + newTokens.expiresIn * 1000
+        })
+        setState(prev => ({ ...prev, authenticated: true }))
+      } catch (err) {
+        const isAuthError = err instanceof ApiError && (err.status === 400 || err.status === 401)
+        if (isAuthError) {
+          clearTokens()
+          setState(prev => ({ ...prev, authenticated: false }))
+        } else {
+          setStartupNetworkError(true)
+        }
+      }
+    } else {
+      setState(prev => ({ ...prev, authenticated: true }))
+    }
+
+    setInitializing(false)
   }, [])
+
+  useEffect(() => {
+    void checkAndRefreshToken()
+  }, [checkAndRefreshToken])
+
+  useEffect(() => {
+    const handleStartupErrorKey = (event: KeyboardEvent) => {
+      if (!startupNetworkErrorRef.current || initializingRef.current) return
+      const key = event.keyCode
+      if (key === KEY_CODES.ENTER) {
+        event.preventDefault()
+        void checkAndRefreshToken()
+      } else if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
+        event.preventDefault()
+        platformBack()
+      }
+    }
+    document.addEventListener('keydown', handleStartupErrorKey)
+    return () => document.removeEventListener('keydown', handleStartupErrorKey)
+  }, [checkAndRefreshToken])
 
   useEffect(() => {
     if (!state.authenticated) return
@@ -431,10 +460,12 @@ export function App() {
   }, [])
 
   const handlePlayTrailer = useCallback((url: string, title: string) => {
+    const requestId = ++playRequestIdRef.current
     // Show the same preparing spinner as VOD so pointer clicks feel acknowledged
     // before the player mounts (live TV / trailers have no async prefetch).
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null, player: null }))
     window.setTimeout(() => {
+      if (playRequestIdRef.current !== requestId) return
       setState(prev => ({
         ...prev,
         playerPreparing: false,
@@ -456,6 +487,7 @@ export function App() {
   const handlePlay = useCallback(async (itemId: number, season?: number, episode?: number, options?: { quality?: string; video?: number }) => {
     if (playInFlightRef.current) return
     playInFlightRef.current = true
+    const requestId = ++playRequestIdRef.current
 
     const localSettings = getLocalSettings()
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null }))
@@ -474,7 +506,9 @@ export function App() {
       // Ensure the service knows this TV client's codec capabilities before
       // requesting playback links, including a fast first Play after login.
       if (isTizen()) await applyPreferredDeviceDefaultsOnce()
+      if (playRequestIdRef.current !== requestId) return
       const item = await getItem(itemId)
+      if (playRequestIdRef.current !== requestId) return
       const isSeries = Boolean(item.seasons && item.seasons.length > 0)
       const episodeNeighbors = isSeries
         ? getEpisodeNeighbors(item.seasons, season, episode)
@@ -529,6 +563,7 @@ export function App() {
         getWatchingProgress(itemId, videoNumber, isSeries ? season : undefined).catch(() => null),
         getDeviceInfo().catch(() => null)
       ])
+      if (playRequestIdRef.current !== requestId) return
 
       if (linksResult) {
         if (linksResult.files.length > 0) files = linksResult.files
@@ -608,6 +643,7 @@ export function App() {
         })
       }
     } catch (err) {
+      if (playRequestIdRef.current !== requestId) return
       const rawMessage = err instanceof Error ? err.message.trim() : ''
       const safeDetail = rawMessage && !/https?:\/\//i.test(rawMessage) ? rawMessage : ''
       const message = safeDetail
@@ -619,8 +655,10 @@ export function App() {
         playbackError: message
       }))
     } finally {
-      playInFlightRef.current = false
-      setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
+      if (playRequestIdRef.current === requestId) {
+        playInFlightRef.current = false
+        setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
+      }
     }
   }, [])
 
@@ -633,9 +671,23 @@ export function App() {
   }, [state.playbackError])
 
   useEffect(() => {
-    const dismissOnKey = (event: KeyboardEvent) => {
-      if (!stateRef.current.playbackError) return
+    const handleOverlayKey = (event: KeyboardEvent) => {
       const key = event.keyCode
+      if (stateRef.current.playerPreparing) {
+        if (
+          key === KEY_CODES.BACK ||
+          key === KEY_CODES.TIZEN_BACK ||
+          key === KEY_CODES.BACKSPACE
+        ) {
+          playRequestIdRef.current += 1
+          playInFlightRef.current = false
+          setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
+          event.preventDefault()
+          event.stopImmediatePropagation()
+        }
+        return
+      }
+      if (!stateRef.current.playbackError) return
       if (
         key === KEY_CODES.ENTER ||
         key === KEY_CODES.BACK ||
@@ -647,8 +699,8 @@ export function App() {
         event.stopImmediatePropagation()
       }
     }
-    document.addEventListener('keydown', dismissOnKey, true)
-    return () => document.removeEventListener('keydown', dismissOnKey, true)
+    document.addEventListener('keydown', handleOverlayKey, true)
+    return () => document.removeEventListener('keydown', handleOverlayKey, true)
   }, [])
 
   useEffect(() => {
@@ -760,6 +812,22 @@ export function App() {
             to { transform: rotate(360deg); }
           }
         `}</style>
+      </div>
+    )
+  }
+
+  if (startupNetworkError) {
+    return (
+      <div class="startup-error-screen" role="alert">
+        <div class="startup-error-message">{t.startupNetworkError}</div>
+        <div class="startup-error-hint">{t.playerRetryOrBack}</div>
+        <button
+          type="button"
+          class="startup-error-retry"
+          onClick={() => { void checkAndRefreshToken() }}
+        >
+          {t.retry}
+        </button>
       </div>
     )
   }

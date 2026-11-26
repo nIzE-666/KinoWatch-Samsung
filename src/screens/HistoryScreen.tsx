@@ -37,6 +37,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const [focusedIndex, setFocusedIndex] = useState(0)
   const [actionLoading, setActionLoading] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
+  const listRequestIdRef = useRef(0)
   const loadingMoreRef = useRef(false)
   const seenIdsRef = useRef<Set<number>>(new Set())
 
@@ -106,10 +107,12 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     void loadHub()
     return () => {
       cancelled = true
+      listRequestIdRef.current += 1
     }
   }, [])
 
   const openFullList = useCallback(async (mode: 'series' | 'movies') => {
+    const requestId = ++listRequestIdRef.current
     setViewMode(mode)
     setLoading(true)
     setListItems([])
@@ -127,6 +130,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
 
       while (hasMore && collected.length < target) {
         const response = await getHistory(page, HISTORY_PER_PAGE)
+        if (listRequestIdRef.current !== requestId) return
         hasMore = page < response.pagination.total
         for (const item of response.items) {
           if (mode === 'series' ? !isHistorySeriesType(item.type) : isHistorySeriesType(item.type)) continue
@@ -138,18 +142,23 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         if (!hasMore) break
       }
 
+      if (listRequestIdRef.current !== requestId) return
       setListItems(collected)
       setListPage(page - 1)
       setListHasMore(hasMore)
     } catch (err) {
+      if (listRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to open history list:', err)
     } finally {
-      setLoading(false)
+      if (listRequestIdRef.current === requestId) {
+        setLoading(false)
+      }
     }
   }, [listPerRow])
 
   const loadMoreList = useCallback(async () => {
     if (viewMode === 'hub' || loadingMoreRef.current || !listHasMore) return
+    const requestId = listRequestIdRef.current
     loadingMoreRef.current = true
     setLoadingMore(true)
     try {
@@ -159,6 +168,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       const before = collected.length
       while (hasMore && collected.length === before) {
         const response = await getHistory(page, HISTORY_PER_PAGE)
+        if (listRequestIdRef.current !== requestId) return
         hasMore = page < response.pagination.total
         for (const item of response.items) {
           if (viewMode === 'series' ? !isHistorySeriesType(item.type) : isHistorySeriesType(item.type)) continue
@@ -169,19 +179,27 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         page += 1
         if (!hasMore) break
       }
+      if (listRequestIdRef.current !== requestId) return
       setListItems(collected)
       setListPage(page - 1)
       setListHasMore(hasMore)
     } catch (err) {
+      if (listRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load more history:', err)
       setListHasMore(false)
     } finally {
-      loadingMoreRef.current = false
-      setLoadingMore(false)
+      if (listRequestIdRef.current === requestId) {
+        loadingMoreRef.current = false
+        setLoadingMore(false)
+      }
     }
   }, [viewMode, listHasMore, listPage, listItems])
 
   const backToHub = useCallback(() => {
+    listRequestIdRef.current += 1
+    loadingMoreRef.current = false
+    setLoading(false)
+    setLoadingMore(false)
     const returnFocus: HubFocus = viewMode === 'movies' ? 'movies' : 'series'
     setViewMode('hub')
     setListItems([])
@@ -353,9 +371,14 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     handleClearItem
   ])
 
+  const loadingHandlers = useMemo(() => ({
+    onBack: viewMode === 'hub' ? onNavigateToMenu : backToHub,
+    onLeft: onNavigateToMenu
+  }), [viewMode, onNavigateToMenu, backToHub])
+
   useKeyboardNavigation(
-    viewMode === 'hub' ? hubHandlers : listHandlers,
-    isActive && !loading
+    loading ? loadingHandlers : (viewMode === 'hub' ? hubHandlers : listHandlers),
+    isActive
   )
 
   useEffect(() => {

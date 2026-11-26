@@ -219,5 +219,54 @@ describe('SearchScreen', () => {
         })
       })
     })
+
+    it('ignores stale search responses when a newer query resolves first', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      type SearchRes = { items: kinopub.MovieItem[]; pagination: kinopub.Pagination }
+      let resolveFirst!: (val: SearchRes) => void
+      let resolveSecond!: (val: SearchRes) => void
+      vi.mocked(kinopub.searchItems)
+        .mockImplementationOnce(() => new Promise(r => { resolveFirst = r }))
+        .mockImplementationOnce(() => new Promise(r => { resolveSecond = r }))
+
+      renderWithI18n(<SearchScreen {...mockProps} initialQuery="ma" />)
+
+      await waitFor(() => {
+        expect(kinopub.searchItems).toHaveBeenCalledTimes(1)
+      })
+
+      const input = document.querySelector('.search-query-input') as HTMLInputElement
+      fireEvent.input(input, { target: { value: 'matrix' } })
+
+      await waitFor(() => {
+        expect(kinopub.searchItems).toHaveBeenCalledTimes(2)
+      })
+
+      resolveSecond({
+        items: [{
+          id: 2, title: 'Newer Result', type: 'movie', year: 2024, plot: '',
+          posters: { small: '', medium: '', big: '' }, rating: 0, imdbRating: 0,
+          kinopoiskRating: 0, ratingPercentage: 0, quality: 0, views: 0
+        }],
+        pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 }
+      })
+
+      await waitFor(() => {
+        expect(screen.getByText('Newer Result')).toBeDefined()
+      })
+
+      resolveFirst({
+        items: [{
+          id: 1, title: 'Stale Result', type: 'movie', year: 2000, plot: '',
+          posters: { small: '', medium: '', big: '' }, rating: 0, imdbRating: 0,
+          kinopoiskRating: 0, ratingPercentage: 0, quality: 0, views: 0
+        }],
+        pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 }
+      })
+
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(screen.getByText('Newer Result')).toBeDefined()
+      expect(screen.queryByText('Stale Result')).toBeNull()
+    })
   })
 })

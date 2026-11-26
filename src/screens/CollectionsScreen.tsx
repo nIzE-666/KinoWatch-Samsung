@@ -59,6 +59,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const [savedCollectionIndex, setSavedCollectionIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const itemsRequestIdRef = useRef(0)
   const collectionsRef = useRef(collections)
   collectionsRef.current = collections
   const hasMoreRef = useRef(hasMore)
@@ -100,6 +101,9 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   useEffect(() => {
     loadCollectionsPage(1, false)
+    return () => {
+      itemsRequestIdRef.current += 1
+    }
   }, [loadCollectionsPage])
 
   const loadMore = useCallback(() => {
@@ -156,6 +160,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   }, [])
 
   const loadCollectionItems = useCallback(async (collection: Collection, collectionIndex: number) => {
+    const requestId = ++itemsRequestIdRef.current
     // Flip to items view immediately so large collections show a spinner instead of a dead list.
     setSavedCollectionIndex(collectionIndex)
     setSelectedCollection(collection)
@@ -166,18 +171,24 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     setLoading(true)
     try {
       const data = await getCollectionItems(collection.id)
+      if (itemsRequestIdRef.current !== requestId) return
       setItems(data)
     } catch (err) {
+      if (itemsRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load collection items:', err)
       setViewMode('collections')
       setSelectedCollection(null)
       setFocusedIndex(collectionIndex)
     } finally {
-      setLoading(false)
+      if (itemsRequestIdRef.current === requestId) {
+        setLoading(false)
+      }
     }
   }, [])
 
   const goBackToCollections = useCallback(() => {
+    itemsRequestIdRef.current += 1
+    setLoading(false)
     setViewMode('collections')
     setSelectedCollection(null)
     setItems([])
@@ -291,9 +302,14 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     onBlue: () => setItemsSort('rating')
   }), [displayedItems, focusedIndex, onNavigateToMenu, onSelectItem, itemsPerRow, goBackToCollections, setItemsSort])
 
+  const loadingHandlers = useMemo(() => ({
+    onBack: viewMode === 'items' ? goBackToCollections : onNavigateToMenu,
+    onLeft: onNavigateToMenu
+  }), [viewMode, goBackToCollections, onNavigateToMenu])
+
   useKeyboardNavigation(
-    viewMode === 'collections' ? collectionsHandlers : itemsHandlers,
-    isActive && !loading
+    loading ? loadingHandlers : (viewMode === 'collections' ? collectionsHandlers : itemsHandlers),
+    isActive
   )
 
   useScrollToFocused({

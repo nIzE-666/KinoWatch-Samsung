@@ -55,6 +55,8 @@ export function BookmarksScreen({
   const [actionLoading, setActionLoading] = useState(false)
   const [dialogFocusIndex, setDialogFocusIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+  const requestIdRef = useRef(0)
   const onStateChangeRef = useRef(onStateChange)
   onStateChangeRef.current = onStateChange
   const restoredFolderRef = useRef(false)
@@ -72,14 +74,18 @@ export function BookmarksScreen({
     append: boolean,
     focusIndex?: number
   ) => {
+    const requestId = ++requestIdRef.current
     if (page > 1) {
       setLoadingMore(true)
     } else if (!append) {
+      setSelectedFolder(folder)
+      setViewMode('items')
       setLoading(true)
     }
     setSavedFolderIndex(folderIndex)
     try {
       const response = await getBookmarkItems(folder.id, page, BOOKMARKS_PER_PAGE)
+      if (requestIdRef.current !== requestId) return
       setItems(prev => {
         if (!append) return response.items
         const seen = new Set(prev.map(i => i.id))
@@ -98,14 +104,17 @@ export function BookmarksScreen({
         emitState(folder.id, folderIndex, safeFocus)
       }
     } catch (err) {
+      if (requestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load bookmark items:', err)
       if (!append) {
         setItems([])
         setHasMore(false)
       }
     } finally {
-      setLoading(false)
-      setLoadingMore(false)
+      if (requestIdRef.current === requestId) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [emitState])
 
@@ -149,6 +158,7 @@ export function BookmarksScreen({
     loadFolders()
     return () => {
       cancelled = true
+      requestIdRef.current += 1
     }
     // intentionally mount-only
   }, [])
@@ -171,6 +181,9 @@ export function BookmarksScreen({
   }, [selectedFolder, loadingMore, hasMore, savedFolderIndex, currentPage, loadFolderItemsPage])
 
   const goBackToFolders = useCallback(() => {
+    requestIdRef.current += 1
+    setLoading(false)
+    setLoadingMore(false)
     setViewMode('folders')
     setSelectedFolder(null)
     setItems([])
@@ -228,23 +241,34 @@ export function BookmarksScreen({
   }, [selectedFolder, items, focusedIndex, actionLoading])
 
   const foldersHandlers = useMemo(() => {
-    if (showCreateDialog || showDeleteConfirm) {
+    if (showCreateDialog) {
       return {
         onLeft: () => setDialogFocusIndex(prev => Math.max(0, prev - 1)),
         onRight: () => setDialogFocusIndex(prev => Math.min(2, prev + 1)),
+        onUp: () => setDialogFocusIndex(0),
+        onDown: () => setDialogFocusIndex(prev => (prev === 0 ? 2 : prev)),
         onEnter: () => {
-          if (showCreateDialog) {
-            if (dialogFocusIndex <= 1) setShowCreateDialog(false)
-            else handleCreateFolder()
-          } else if (showDeleteConfirm) {
-            if (dialogFocusIndex === 0) setShowDeleteConfirm(false)
-            else handleDeleteFolder()
+          if (dialogFocusIndex === 0) {
+            folderInputRef.current?.focus()
+          } else if (dialogFocusIndex === 1) {
+            setShowCreateDialog(false)
+          } else {
+            handleCreateFolder()
           }
         },
-        onBack: () => {
-          setShowCreateDialog(false)
-          setShowDeleteConfirm(false)
-        }
+        onBack: () => setShowCreateDialog(false)
+      }
+    }
+
+    if (showDeleteConfirm) {
+      return {
+        onLeft: () => setDialogFocusIndex(prev => Math.max(0, prev - 1)),
+        onRight: () => setDialogFocusIndex(prev => Math.min(1, prev + 1)),
+        onEnter: () => {
+          if (dialogFocusIndex === 0) setShowDeleteConfirm(false)
+          else handleDeleteFolder()
+        },
+        onBack: () => setShowDeleteConfirm(false)
       }
     }
 
@@ -315,9 +339,14 @@ export function BookmarksScreen({
     }
   }, [items, focusedIndex, onNavigateToMenu, onSelectItem, itemsPerRow, goBackToFolders, handleRemoveItem, hasMore, loadMore])
 
+  const loadingHandlers = useMemo(() => ({
+    onBack: viewMode === 'items' ? goBackToFolders : onNavigateToMenu,
+    onLeft: onNavigateToMenu
+  }), [viewMode, goBackToFolders, onNavigateToMenu])
+
   useKeyboardNavigation(
-    viewMode === 'folders' ? foldersHandlers : itemsHandlers,
-    isActive && !loading
+    loading ? loadingHandlers : (viewMode === 'folders' ? foldersHandlers : itemsHandlers),
+    isActive
   )
 
   useScrollToFocused({
@@ -424,6 +453,7 @@ export function BookmarksScreen({
           <div class="bookmarks-dialog">
             <h2>{t.createFolder}</h2>
             <input
+              ref={folderInputRef}
               type="text"
               class={`bookmarks-dialog-input ${dialogFocusIndex === 0 ? 'focused' : ''}`}
               value={newFolderName}
@@ -435,7 +465,7 @@ export function BookmarksScreen({
                 onClick={() => setShowCreateDialog(false)}
                 disabled={actionLoading}
               >
-                Cancel
+                {t.cancel}
               </button>
               <button
                 class={`bookmarks-dialog-button bookmarks-dialog-button-primary ${dialogFocusIndex === 2 ? 'focused' : ''}`}
@@ -461,7 +491,7 @@ export function BookmarksScreen({
                 onClick={() => setShowDeleteConfirm(false)}
                 disabled={actionLoading}
               >
-                Cancel
+                {t.cancel}
               </button>
               <button
                 class={`bookmarks-dialog-button bookmarks-dialog-button-danger ${dialogFocusIndex === 1 ? 'focused' : ''}`}

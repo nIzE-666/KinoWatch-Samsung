@@ -2572,4 +2572,102 @@ describe('kinopub API', () => {
       await expect(getTVChannels()).rejects.toThrow(ApiError)
     })
   })
+
+  describe('authFetch resilience and inflight deduplication', () => {
+    it('proactively refreshes tokens within the 60s clock-skew window', async () => {
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'expiring-token',
+        refresh: 'refresh-token',
+        expiresAt: Date.now() + 30_000
+      }))
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'fresh-token',
+            refresh_token: 'fresh-refresh',
+            expires_in: 3600
+          })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [] })
+        })
+
+      await getBookmarkFolders()
+
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/oauth2/token')
+      expect(mockFetch.mock.calls[1][1].headers['Authorization']).toBe('Bearer fresh-token')
+    })
+
+    it('retries once after refreshing tokens on 401 without triggering auth error', async () => {
+      const onAuthError = vi.fn()
+      setOnAuthError(onAuthError)
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'stale-token',
+        refresh: 'refresh-token',
+        expiresAt: Date.now() + 3600_000
+      }))
+
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status: 401 })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'recovered-token',
+            refresh_token: 'new-refresh',
+            expires_in: 3600
+          })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [{ id: 1, title: 'Favs', count: 2 }] })
+        })
+
+      const folders = await getBookmarkFolders()
+
+      expect(folders).toHaveLength(1)
+      expect(onAuthError).not.toHaveBeenCalled()
+      expect(mockFetch).toHaveBeenCalledTimes(3)
+      expect(mockFetch.mock.calls[2][1].headers['Authorization']).toBe('Bearer recovered-token')
+      setOnAuthError(null)
+    })
+
+    it('deduplicates concurrent inflight calls for getDeviceInfo and getHistory', async () => {
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'valid-token',
+        refresh: 'refresh-token',
+        expiresAt: Date.now() + 3600_000
+      }))
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ device: { id: 42, settings: {} } })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ history: [], pagination: { current: 1, total: 1, perpage: 50, total_items: 0 } })
+        })
+
+      const [d1, d2, h1, h2] = await Promise.all([
+        getDeviceInfo(),
+        getDeviceInfo(),
+        getHistory(1, 50),
+        getHistory(1, 50)
+      ])
+
+      expect(d1).toEqual(d2)
+      expect(h1).toEqual(h2)
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+    })
+  })
 })

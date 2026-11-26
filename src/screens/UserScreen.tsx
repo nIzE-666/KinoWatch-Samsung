@@ -34,6 +34,7 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
 
   const handlers = useMemo(() => ({
     onLeft: onNavigateToMenu,
+    onBack: onNavigateToMenu,
     onUp: () => setFocusedIndex(0),
     onDown: () => setFocusedIndex(0),
     onEnter: () => {

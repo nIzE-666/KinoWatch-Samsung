@@ -415,22 +415,16 @@ export async function refreshAccessToken(refreshToken: string): Promise<TokenRes
   }
 }
 
+const TOKEN_CLOCK_SKEW_MS = 60_000
 let refreshPromise: Promise<Tokens> | null = null
 
-async function ensureFreshTokens(): Promise<Tokens> {
-  const tokens = getTokens()
-  if (!tokens) {
-    handleAuthError()
-    throw new ApiError('Not authenticated', 401)
-  }
-
-  if (Date.now() < tokens.expiresAt) {
-    return tokens
-  }
-
+async function forceRefreshTokens(refreshToken: string): Promise<Tokens> {
   if (!refreshPromise) {
-    refreshPromise = refreshAccessToken(tokens.refresh)
+    refreshPromise = refreshAccessToken(refreshToken)
       .then(newTokens => {
+        if (!newTokens?.accessToken) {
+          throw new ApiError('Token refresh failed', 401)
+        }
         const updatedTokens: Tokens = {
           access: newTokens.accessToken,
           refresh: newTokens.refreshToken,
@@ -444,15 +438,29 @@ async function ensureFreshTokens(): Promise<Tokens> {
       })
   }
 
+  return await refreshPromise
+}
+
+async function ensureFreshTokens(): Promise<Tokens> {
+  const tokens = getTokens()
+  if (!tokens) {
+    handleAuthError()
+    throw new ApiError('Not authenticated', 401)
+  }
+
+  if (Date.now() + TOKEN_CLOCK_SKEW_MS < tokens.expiresAt) {
+    return tokens
+  }
+
   try {
-    return await refreshPromise
+    return await forceRefreshTokens(tokens.refresh)
   } catch {
     handleAuthError()
     throw new ApiError('Token refresh failed', 401)
   }
 }
 
-async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 20000): Promise<Response> {
+async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 20000, isRetry = false): Promise<Response> {
   const freshTokens = await ensureFreshTokens()
   const accessToken = freshTokens.access
 
@@ -468,25 +476,65 @@ async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 200
   }
   headers['Authorization'] = `Bearer ${accessToken}`
 
-  // Chrome 53 / older webOS has no AbortController — race a timeout instead.
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const externalSignal = options.signal
+  let onExternalAbort: (() => void) | null = null
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      onExternalAbort = () => controller.abort()
+      externalSignal.addEventListener('abort', onExternalAbort)
+    }
+  }
+
+  const cleanupExternalSignal = () => {
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+
+  const fetchOptions: RequestInit = controller
+    ? { ...options, headers, signal: controller.signal }
+    : { ...options, headers }
+
+  let timedOut = false
   const response = await new Promise<Response>((resolve, reject) => {
     const timer = window.setTimeout(() => {
+      timedOut = true
+      controller?.abort()
+      cleanupExternalSignal()
       reject(new ApiError('Request timeout', 408))
     }, timeoutMs)
 
-    fetch(url, { ...options, headers }).then(
+    fetch(url, fetchOptions).then(
       (res) => {
         window.clearTimeout(timer)
+        cleanupExternalSignal()
         resolve(res)
       },
       (err) => {
         window.clearTimeout(timer)
-        reject(err)
+        cleanupExternalSignal()
+        if (timedOut) {
+          reject(new ApiError('Request timeout', 408))
+        } else {
+          reject(err)
+        }
       }
     )
   })
 
   if (response.status === 401) {
+    if (!isRetry && freshTokens.refresh) {
+      try {
+        await forceRefreshTokens(freshTokens.refresh)
+      } catch {
+        handleAuthError()
+        throw new ApiError('Not authenticated', 401)
+      }
+      return authFetch(url, options, timeoutMs, true)
+    }
     handleAuthError()
     throw new ApiError('Not authenticated', 401)
   }
@@ -628,29 +676,31 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
   const cached = getCached<WatchingItem[]>(cacheKey)
   if (cached) return cached
 
-  const response = await authFetch(`${BASE_URL}/v1/watching/serials?subscribed=1`)
+  return withInflight(cacheKey, async () => {
+    const response = await authFetch(`${BASE_URL}/v1/watching/serials?subscribed=1`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to fetch watching serials', response.status)
-  }
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch watching serials', response.status)
+    }
 
-  const data = await response.json()
-  const items = data.items || []
+    const data = await response.json()
+    const items = data.items || []
 
-  const result: WatchingItem[] = items.map((item: Record<string, unknown>) => ({
-    id: item.id as number,
-    title: item.title as string,
-    type: item.type as string,
-    subtype: (item.subtype || '') as string,
-    year: (item.year || 0) as number,
-    posters: item.posters as Poster,
-    total: (item.total || 0) as number,
-    watched: (item.watched || 0) as number,
-    new: (item.new || 0) as number
-  }))
+    const result: WatchingItem[] = items.map((item: Record<string, unknown>) => ({
+      id: item.id as number,
+      title: item.title as string,
+      type: item.type as string,
+      subtype: (item.subtype || '') as string,
+      year: (item.year || 0) as number,
+      posters: item.posters as Poster,
+      total: (item.total || 0) as number,
+      watched: (item.watched || 0) as number,
+      new: (item.new || 0) as number
+    }))
 
-  setCache(cacheKey, result)
-  return result
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse> {
@@ -825,29 +875,31 @@ export async function getDeviceInfo(): Promise<DeviceInfo> {
   const cached = getCached<DeviceInfo>(cacheKey)
   if (cached) return cached
 
-  const response = await authFetch(`${BASE_URL}/v1/device/info`)
+  return withInflight(cacheKey, async () => {
+    const response = await authFetch(`${BASE_URL}/v1/device/info`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to fetch device info', response.status)
-  }
-
-  const data = await response.json()
-  const device = data.device
-
-  const result: DeviceInfo = {
-    id: device.id,
-    settings: {
-      support4k: device.settings?.support4k?.value ?? 0,
-      supportHevc: device.settings?.supportHevc?.value ?? 0,
-      supportHdr: device.settings?.supportHdr?.value ?? 0,
-      supportSsl: device.settings?.supportSsl?.value ?? 0,
-      mixedPlaylist: device.settings?.mixedPlaylist?.value ?? 0,
-      serverLocation: device.settings?.serverLocation?.value || [],
-      streamingType: device.settings?.streamingType?.value || []
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch device info', response.status)
     }
-  }
-  setCache(cacheKey, result)
-  return result
+
+    const data = await response.json()
+    const device = data.device
+
+    const result: DeviceInfo = {
+      id: device.id,
+      settings: {
+        support4k: device.settings?.support4k?.value ?? 0,
+        supportHevc: device.settings?.supportHevc?.value ?? 0,
+        supportHdr: device.settings?.supportHdr?.value ?? 0,
+        supportSsl: device.settings?.supportSsl?.value ?? 0,
+        mixedPlaylist: device.settings?.mixedPlaylist?.value ?? 0,
+        serverLocation: device.settings?.serverLocation?.value || [],
+        streamingType: device.settings?.streamingType?.value || []
+      }
+    }
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export interface UpdateSettingsParams {
@@ -889,19 +941,21 @@ function getChromeHardwareLabel(): string {
 }
 
 export async function registerDevice(): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/device/notify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title: isTizen() ? 'KinoWatch Samsung' : 'Kinopub TV',
-      hardware: getChromeHardwareLabel(),
-      software: isTizen() ? 'Tizen TV (KinoWatch)' : 'Web OS TV (Kinopub TV)'
+  return withInflight('device:register', async () => {
+    const response = await authFetch(`${BASE_URL}/v1/device/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: isTizen() ? 'KinoWatch Samsung' : 'Kinopub TV',
+        hardware: getChromeHardwareLabel(),
+        software: isTizen() ? 'Tizen TV (KinoWatch)' : 'Web OS TV (Kinopub TV)'
+      })
     })
-  })
 
-  if (!response.ok && import.meta.env.DEV) {
-    console.warn('Failed to register device:', response.status)
-  }
+    if (!response.ok && import.meta.env.DEV) {
+      console.warn('Failed to register device:', response.status)
+    }
+  })
 }
 
 export interface UserSubscription {
@@ -1248,26 +1302,28 @@ export async function getBookmarkFolders(): Promise<BookmarkFolder[]> {
   const cached = getCached<BookmarkFolder[]>(cacheKey)
   if (cached) return cached
 
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks`)
+  return withInflight(cacheKey, async () => {
+    const response = await authFetch(`${BASE_URL}/v1/bookmarks`)
 
-  if (!response.ok) {
-    if (import.meta.env.DEV) console.error('Bookmarks API error:', response.status)
-    throw new ApiError('Failed to fetch bookmarks', response.status)
-  }
+    if (!response.ok) {
+      if (import.meta.env.DEV) console.error('Bookmarks API error:', response.status)
+      throw new ApiError('Failed to fetch bookmarks', response.status)
+    }
 
-  const data = await response.json()
-  if (import.meta.env.DEV) console.log('Bookmarks API response:', data)
+    const data = await response.json()
+    if (import.meta.env.DEV) console.log('Bookmarks API response:', data)
 
-  const items = data.items || []
-  if (!Array.isArray(items)) {
-    if (import.meta.env.DEV) console.error('Bookmark items not an array:', items)
-    return []
-  }
+    const items = data.items || []
+    if (!Array.isArray(items)) {
+      if (import.meta.env.DEV) console.error('Bookmark items not an array:', items)
+      return []
+    }
 
-  const result: BookmarkFolder[] = items.map(mapToBookmarkFolder)
+    const result: BookmarkFolder[] = items.map(mapToBookmarkFolder)
 
-  setCache(cacheKey, result)
-  return result
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export async function getBookmarkItems(
@@ -1279,30 +1335,32 @@ export async function getBookmarkItems(
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return cached
 
-  const searchParams = new URLSearchParams()
-  searchParams.set('page', page.toString())
-  searchParams.set('perpage', perpage.toString())
+  return withInflight(cacheKey, async () => {
+    const searchParams = new URLSearchParams()
+    searchParams.set('page', page.toString())
+    searchParams.set('perpage', perpage.toString())
 
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks/${folderId}?${searchParams}`)
+    const response = await authFetch(`${BASE_URL}/v1/bookmarks/${folderId}?${searchParams}`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to fetch bookmark items', response.status)
-  }
-
-  const data = await response.json()
-  const items: MovieItem[] = (data.items || []).map(mapToMovieItem)
-  const result: ItemsResponse = {
-    items,
-    pagination: {
-      current: data.pagination?.current ?? page,
-      total: data.pagination?.total ?? 1,
-      totalItems: data.pagination?.total_items ?? items.length,
-      perpage: data.pagination?.perpage ?? perpage
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch bookmark items', response.status)
     }
-  }
 
-  setCache(cacheKey, result)
-  return result
+    const data = await response.json()
+    const items: MovieItem[] = (data.items || []).map(mapToMovieItem)
+    const result: ItemsResponse = {
+      items,
+      pagination: {
+        current: data.pagination?.current ?? page,
+        total: data.pagination?.total ?? 1,
+        totalItems: data.pagination?.total_items ?? items.length,
+        perpage: data.pagination?.perpage ?? perpage
+      }
+    }
+
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export async function createBookmarkFolder(title: string): Promise<BookmarkFolder> {
@@ -1394,18 +1452,20 @@ export async function getSimilarItems(id: number): Promise<MovieItem[]> {
   const cached = getCached<MovieItem[]>(cacheKey)
   if (cached) return cached
 
-  const response = await authFetch(`${BASE_URL}/v1/items/similar?id=${id}`)
+  return withInflight(cacheKey, async () => {
+    const response = await authFetch(`${BASE_URL}/v1/items/similar?id=${id}`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to fetch similar items', response.status)
-  }
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch similar items', response.status)
+    }
 
-  const data = await response.json()
+    const data = await response.json()
 
-  const result: MovieItem[] = (data.items || []).map(mapToMovieItem)
+    const result: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
-  setCache(cacheKey, result)
-  return result
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export interface Collection {
@@ -1426,35 +1486,37 @@ export async function getCollections(page = 1, perpage = 40): Promise<Collection
   const cached = getCached<CollectionsResponse>(cacheKey)
   if (cached) return cached
 
-  const searchParams = new URLSearchParams()
-  searchParams.set('page', page.toString())
-  searchParams.set('perpage', perpage.toString())
+  return withInflight(cacheKey, async () => {
+    const searchParams = new URLSearchParams()
+    searchParams.set('page', page.toString())
+    searchParams.set('perpage', perpage.toString())
 
-  const response = await authFetch(`${BASE_URL}/v1/collections?${searchParams}`)
+    const response = await authFetch(`${BASE_URL}/v1/collections?${searchParams}`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to fetch collections', response.status)
-  }
-
-  const data = await response.json()
-
-  const result: CollectionsResponse = {
-    items: (data.items || []).map((item: Record<string, unknown>) => ({
-      id: item.id as number,
-      title: item.title as string,
-      count: (item.count || item.total || item.items_count || 0) as number,
-      posters: item.posters as Poster
-    })),
-    pagination: {
-      current: data.pagination?.current ?? page,
-      total: data.pagination?.total ?? 0,
-      totalItems: data.pagination?.total_items ?? 0,
-      perpage: data.pagination?.perpage ?? perpage
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch collections', response.status)
     }
-  }
 
-  setCache(cacheKey, result)
-  return result
+    const data = await response.json()
+
+    const result: CollectionsResponse = {
+      items: (data.items || []).map((item: Record<string, unknown>) => ({
+        id: item.id as number,
+        title: item.title as string,
+        count: (item.count || item.total || item.items_count || 0) as number,
+        posters: item.posters as Poster
+      })),
+      pagination: {
+        current: data.pagination?.current ?? page,
+        total: data.pagination?.total ?? 0,
+        totalItems: data.pagination?.total_items ?? 0,
+        perpage: data.pagination?.perpage ?? perpage
+      }
+    }
+
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export async function getCollectionItems(id: number): Promise<MovieItem[]> {
@@ -1497,62 +1559,64 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
   const cached = getCached<HistoryResponse>(cacheKey)
   if (cached) return cached
 
-  const searchParams = new URLSearchParams()
-  searchParams.set('page', page.toString())
-  searchParams.set('perpage', Math.min(50, Math.max(1, perpage)).toString())
+  return withInflight(cacheKey, async () => {
+    const searchParams = new URLSearchParams()
+    searchParams.set('page', page.toString())
+    searchParams.set('perpage', Math.min(50, Math.max(1, perpage)).toString())
 
-  const response = await authFetch(`${BASE_URL}/v1/history?${searchParams}`)
+    const response = await authFetch(`${BASE_URL}/v1/history?${searchParams}`)
 
-  if (!response.ok) {
-    if (import.meta.env.DEV) console.error('History API error:', response.status)
-    throw new ApiError('Failed to fetch history', response.status)
-  }
-
-  const data = await response.json()
-  if (import.meta.env.DEV) console.log('History API response:', data)
-
-  const items = data.items || data.history || []
-  if (!Array.isArray(items)) {
-    if (import.meta.env.DEV) console.error('History items not an array:', items)
-    return {
-      items: [],
-      pagination: { current: page, total: 0, totalItems: 0, perpage }
-    }
-  }
-
-  const mapped: HistoryItem[] = items.map((entry: Record<string, unknown>) => {
-    const item = (entry.item || entry) as Record<string, unknown>
-    const media = entry.media as Record<string, unknown> | undefined
-
-    const historyItem: HistoryItem = {
-      ...mapToMovieItem(item),
-      watchedAt: (entry.last_seen || entry.time || entry.watched_at || item.watched_at || 0) as number
+    if (!response.ok) {
+      if (import.meta.env.DEV) console.error('History API error:', response.status)
+      throw new ApiError('Failed to fetch history', response.status)
     }
 
-    if (media && media.snumber !== undefined) {
-      historyItem.episodeInfo = {
-        season: media.snumber as number,
-        episode: media.number as number,
-        title: (media.title || '') as string,
-        thumbnail: media.thumbnail as string | undefined
+    const data = await response.json()
+    if (import.meta.env.DEV) console.log('History API response:', data)
+
+    const items = data.items || data.history || []
+    if (!Array.isArray(items)) {
+      if (import.meta.env.DEV) console.error('History items not an array:', items)
+      return {
+        items: [],
+        pagination: { current: page, total: 0, totalItems: 0, perpage }
       }
     }
 
-    return historyItem
-  })
+    const mapped: HistoryItem[] = items.map((entry: Record<string, unknown>) => {
+      const item = (entry.item || entry) as Record<string, unknown>
+      const media = entry.media as Record<string, unknown> | undefined
 
-  const result: HistoryResponse = {
-    items: mapped,
-    pagination: {
-      current: data.pagination?.current ?? page,
-      total: data.pagination?.total ?? 1,
-      totalItems: data.pagination?.total_items ?? mapped.length,
-      perpage: data.pagination?.perpage ?? perpage
+      const historyItem: HistoryItem = {
+        ...mapToMovieItem(item),
+        watchedAt: (entry.last_seen || entry.time || entry.watched_at || item.watched_at || 0) as number
+      }
+
+      if (media && media.snumber !== undefined) {
+        historyItem.episodeInfo = {
+          season: media.snumber as number,
+          episode: media.number as number,
+          title: (media.title || '') as string,
+          thumbnail: media.thumbnail as string | undefined
+        }
+      }
+
+      return historyItem
+    })
+
+    const result: HistoryResponse = {
+      items: mapped,
+      pagination: {
+        current: data.pagination?.current ?? page,
+        total: data.pagination?.total ?? 1,
+        totalItems: data.pagination?.total_items ?? mapped.length,
+        perpage: data.pagination?.perpage ?? perpage
+      }
     }
-  }
 
-  setCache(cacheKey, result)
-  return result
+    setCache(cacheKey, result)
+    return result
+  })
 }
 
 export async function clearHistoryForItem(itemId: number): Promise<void> {

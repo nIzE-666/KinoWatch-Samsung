@@ -121,6 +121,7 @@ export function CategoryScreen({
   const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
+  const requestIdRef = useRef(0)
   const prevCategoryIdRef = useRef<string>(categoryId)
   const categoryIdRef = useRef(categoryId)
   categoryIdRef.current = categoryId
@@ -205,6 +206,7 @@ export function CategoryScreen({
   }, [showFilters, categoryId])
 
   const loadItems = useCallback(async (page: number, append: boolean = false) => {
+    const requestId = ++requestIdRef.current
     if (page > 1) {
       setLoadingMore(true)
     } else {
@@ -214,10 +216,13 @@ export function CategoryScreen({
     try {
       if (categoryId === 'watching') {
         const watchingItems = await getWatching({ enrich: false })
+        if (requestIdRef.current !== requestId) return
         setItems(watchingItems)
         setHasMore(false)
         void getWatching({ concurrency: 3 }).then(enrichedItems => {
-          if (categoryIdRef.current === 'watching') setItems(enrichedItems)
+          if (requestIdRef.current === requestId && categoryIdRef.current === 'watching') {
+            setItems(enrichedItems)
+          }
         }).catch(err => {
           if (import.meta.env.DEV) console.error('Failed to enrich continue watching:', err)
         })
@@ -240,6 +245,7 @@ export function CategoryScreen({
             ...(conditions.length > 0 && { conditions })
           }
           const response = await getItems(filterParams)
+          if (requestIdRef.current !== requestId) return
           if (append) {
             setItems(prev => [...prev, ...response.items])
           } else {
@@ -249,10 +255,13 @@ export function CategoryScreen({
         }
       }
     } catch (err) {
+      if (requestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load category:', err)
     } finally {
-      setLoading(false)
-      setLoadingMore(false)
+      if (requestIdRef.current === requestId) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished])
 
@@ -278,13 +287,18 @@ export function CategoryScreen({
       setFilterDropdownOpen(false)
     } else {
       setFocusedIndex(0)
-      setFocusArea('grid')
     }
     setHasMore(true)
     loadItems(1, false)
     // initialFilters / initialGenreId are only applied when the category changes;
     // otherwise filters stay in local state and are reported via onFiltersChange.
   }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
+
+  useEffect(() => {
+    return () => {
+      requestIdRef.current += 1
+    }
+  }, [])
 
   const loadMore = useCallback(() => {
     if (!loadingMore && hasMore) {
@@ -386,6 +400,13 @@ export function CategoryScreen({
         },
         onRight: () => setFilterFocusIndex(prev => Math.min(filterCount - 1, prev + 1)),
         onDown: () => setFocusArea('grid'),
+        onBack: () => {
+          if (items.length > 0) {
+            setFocusArea('grid')
+          } else {
+            onNavigateToMenu()
+          }
+        },
         onEnter: openDropdown
       }
     }
@@ -417,6 +438,7 @@ export function CategoryScreen({
 
     return {
       ...gridHandlers,
+      onBack: onNavigateToMenu,
       onDown: () => {
         gridHandlers.onDown?.()
         if (currentRow >= totalRows - 2 && hasMore) {
@@ -446,7 +468,7 @@ export function CategoryScreen({
     }
   }, [dropdownFocusIndex, filterDropdownOpen])
 
-  if (loading) {
+  if (loading && !showFilters) {
     return (
       <div class="category-screen">
         <h1 class="category-title">{title}</h1>
@@ -550,7 +572,7 @@ export function CategoryScreen({
   return (
     <GridScreen
       title={title}
-      loading={false}
+      loading={loading}
       items={items}
       focusedIndex={focusedIndex}
       itemsPerRow={itemsPerRow}

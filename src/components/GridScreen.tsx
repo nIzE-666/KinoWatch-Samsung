@@ -37,7 +37,7 @@ export function GridScreen<T>({
   cardWidth,
   scrollToFocused = true
 }: GridScreenProps<T>) {
-  if (loading) {
+  if (loading && !header) {
     return (
       <div class="category-screen">
         <h1 class="category-title">{title}</h1>
@@ -56,18 +56,24 @@ export function GridScreen<T>({
         {header}
       </div>
       <div class="category-scroll" ref={containerRef}>
-        <VirtualGrid
-          items={items}
-          focusedIndex={focusedIndex}
-          itemsPerRow={itemsPerRow}
-          renderItem={renderItem}
-          getItemKey={getItemKey}
-          emptyMessage={emptyMessage}
-          cardWidth={cardWidth}
-          scrollContainerRef={containerRef as RefObject<HTMLElement> | undefined}
-          scrollToFocused={scrollToFocused}
-        />
-        {footer}
+        {loading ? (
+          <LoadingState />
+        ) : (
+          <>
+            <VirtualGrid
+              items={items}
+              focusedIndex={focusedIndex}
+              itemsPerRow={itemsPerRow}
+              renderItem={renderItem}
+              getItemKey={getItemKey}
+              emptyMessage={emptyMessage}
+              cardWidth={cardWidth}
+              scrollContainerRef={containerRef as RefObject<HTMLElement> | undefined}
+              scrollToFocused={scrollToFocused}
+            />
+            {footer}
+          </>
+        )}
       </div>
     </div>
   )

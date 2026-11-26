@@ -31,6 +31,12 @@ vi.mock('../src/storage', () => ({
 }))
 
 vi.mock('../src/api/kinopub', () => ({
+  ApiError: class ApiError extends Error {
+    constructor(message: string, public status: number) {
+      super(message)
+      this.name = 'ApiError'
+    }
+  },
   refreshAccessToken: vi.fn(),
   getItem: vi.fn(),
   getMediaLinks: vi.fn(() => Promise.resolve({ files: [], subtitles: [] })),
@@ -172,12 +178,43 @@ describe('App Navigation', () => {
         refresh: 'invalid-refresh',
         expiresAt: Date.now() - 1000
       })
-      vi.mocked(kinopub.refreshAccessToken).mockRejectedValue(new Error('Invalid refresh token'))
+      vi.mocked(kinopub.refreshAccessToken).mockRejectedValue(new kinopub.ApiError('Invalid refresh token', 401))
 
       renderApp()
 
       await waitFor(() => {
         expect(storage.clearTokens).toHaveBeenCalled()
+      })
+    })
+
+    it('preserves tokens and shows retry screen on network error during startup refresh', async () => {
+      vi.mocked(storage.isAuthenticated).mockReturnValue(true)
+      vi.mocked(storage.getTokens).mockReturnValue({
+        access: 'old-token',
+        refresh: 'valid-refresh',
+        expiresAt: Date.now() - 1000
+      })
+      vi.mocked(kinopub.refreshAccessToken)
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce({
+          accessToken: 'new-token',
+          refreshToken: 'new-refresh',
+          expiresIn: 3600
+        })
+
+      renderApp()
+
+      await waitFor(() => {
+        expect(document.querySelector('.startup-error-screen')).not.toBeNull()
+      })
+      expect(storage.clearTokens).not.toHaveBeenCalled()
+
+      // Press OK to retry startup token refresh.
+      fireEvent.keyDown(document, { keyCode: 13 })
+
+      await waitFor(() => {
+        expect(storage.saveTokens).toHaveBeenCalled()
+        expect(document.querySelector('.startup-error-screen')).toBeNull()
       })
     })
   })
@@ -589,6 +626,44 @@ describe('App Navigation', () => {
         expect(alert.textContent).toContain('Network down')
         expect(document.querySelector('.player-preparing-overlay')).toBeNull()
       })
+    })
+
+    it('cancels playback preparation on Back and ignores late handlePlay response', async () => {
+      vi.mocked(storage.getReturnTo).mockReturnValueOnce({
+        itemId: 77,
+        seriesId: null,
+        selectedMenuId: 'home',
+        screenFocus: {}
+      })
+      let resolvePlayItem!: (value: typeof itemFixture) => void
+      vi.mocked(kinopub.getItem)
+        .mockResolvedValueOnce(itemFixture)
+        .mockImplementationOnce(() => new Promise(resolve => { resolvePlayItem = resolve }))
+
+      renderApp()
+
+      await waitFor(() => {
+        expect(document.querySelector('.item-button-primary')).not.toBeNull()
+      })
+
+      fireEvent.click(document.querySelector('.item-button-primary')!)
+
+      await waitFor(() => {
+        expect(document.querySelector('.player-preparing-overlay')).not.toBeNull()
+      })
+
+      // Press Tizen Back during preparation.
+      fireEvent.keyDown(document, { keyCode: 10009 })
+
+      await waitFor(() => {
+        expect(document.querySelector('.player-preparing-overlay')).toBeNull()
+      })
+
+      // Late resolution must not open error toast or player.
+      resolvePlayItem(itemFixture)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(document.querySelector('.item-screen')).not.toBeNull()
     })
   })
 

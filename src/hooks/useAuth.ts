@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
-import { requestDeviceCode, pollForToken, registerDevice, DeviceCodeResponse } from '../api/kinopub'
+import { requestDeviceCode, pollForToken, DeviceCodeResponse } from '../api/kinopub'
 import { saveTokens, clearTokens, isAuthenticated as checkAuth } from '../storage'
 
 export interface AuthState {
@@ -88,9 +88,6 @@ export function useAuth(): UseAuthResult {
             access: result.accessToken,
             refresh: result.refreshToken,
             expiresAt: Date.now() + result.expiresIn * 1000
-          })
-          registerDevice().catch(err => {
-            if (import.meta.env.DEV) console.error('registerDevice failed:', err)
           })
           setDeviceCode(null)
           setPollInterval(null)

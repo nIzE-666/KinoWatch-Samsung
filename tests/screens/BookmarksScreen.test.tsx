@@ -163,4 +163,63 @@ describe('BookmarksScreen', () => {
       })
     })
   })
+
+  describe('create dialog and race protection', () => {
+    it('focuses input on Enter in create folder dialog instead of closing it', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      vi.mocked(kinopub.getBookmarkFolders).mockResolvedValue([])
+
+      renderWithI18n(<BookmarksScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.bookmarks-folder-create')).not.toBeNull()
+      })
+
+      // Open create dialog via Enter on the create row.
+      fireEvent.keyDown(document, { keyCode: 13 })
+
+      await waitFor(() => {
+        expect(document.querySelector('.bookmarks-dialog-input')).not.toBeNull()
+      })
+
+      const input = document.querySelector('.bookmarks-dialog-input') as HTMLInputElement
+      const focusSpy = vi.spyOn(input, 'focus')
+      fireEvent.keyDown(document, { keyCode: 13 })
+
+      expect(focusSpy).toHaveBeenCalled()
+      expect(document.querySelector('.bookmarks-dialog')).not.toBeNull()
+    })
+
+    it('ignores late getBookmarkItems response after pressing Back to folders', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      let resolveItems!: (value: { items: typeof mockItem[]; pagination: { current: number; total: number; totalItems: number; perpage: number } }) => void
+      vi.mocked(kinopub.getBookmarkFolders).mockResolvedValue([mockFolder])
+      vi.mocked(kinopub.getBookmarkItems).mockImplementationOnce(() => new Promise(resolve => { resolveItems = resolve }))
+
+      renderWithI18n(<BookmarksScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(screen.getByText('Test Folder')).toBeDefined()
+      })
+
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(document.querySelector('.spinner')).not.toBeNull()
+      })
+
+      // Cancel loading by pressing Back.
+      fireEvent.keyDown(document, { keyCode: 461 })
+      await waitFor(() => {
+        expect(document.querySelector('.bookmarks-folders')).not.toBeNull()
+      })
+
+      // Late resolution must not jump back into items view.
+      resolveItems({
+        items: [mockItem],
+        pagination: { current: 1, total: 1, totalItems: 1, perpage: 50 }
+      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(document.querySelector('.bookmarks-folders')).not.toBeNull()
+    })
+  })
 })

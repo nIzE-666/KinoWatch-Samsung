@@ -502,6 +502,41 @@ describe('ItemScreen', () => {
         expect(kinopub.isItemInWatchlist).toHaveBeenCalledWith(2)
       })
     })
+
+    it('moves focus to genres instead of hidden qualitySelect when pressing Up on series Play button', async () => {
+      vi.mocked(kinopub.getItem).mockResolvedValue({
+        ...mockSeriesDetails,
+        seasons: [{
+          number: 1,
+          episodes: [{
+            id: 1,
+            number: 1,
+            title: 'Episode 1',
+            files: [
+              { quality: '2160p', url: { hls: '4k.m3u8' } },
+              { quality: '1080p', url: { hls: '1080.m3u8' } }
+            ],
+            audios: [],
+            subtitles: [],
+            watched: 0
+          }]
+        }]
+      })
+
+      renderWithI18n(<ItemScreen {...mockProps} itemId={2} />)
+
+      await waitFor(() => {
+        expect(screen.getByText(/Start watching · S1E1/)).toBeDefined()
+      })
+
+      fireEvent.keyDown(document, { keyCode: 38 })
+
+      await waitFor(() => {
+        expect(document.querySelector('.item-dropdown-quality')).toBeNull()
+        const focusedGenre = document.querySelector('.item-chip.focused')
+        expect(focusedGenre?.textContent).toBe('Action')
+      })
+    })
   })
 
   describe('similar items', () => {
@@ -538,6 +573,18 @@ describe('ItemScreen', () => {
       await waitFor(() => {
         expect(screen.getByText('API Error')).toBeDefined()
       })
+    })
+
+    it('keeps Back and Left active while loading or on error without preview', async () => {
+      vi.mocked(kinopub.getItem).mockImplementation(() => new Promise(() => {}))
+
+      renderWithI18n(<ItemScreen {...mockProps} />)
+
+      fireEvent.keyDown(document, { keyCode: 461 })
+      expect(mockProps.onBack).toHaveBeenCalledTimes(1)
+
+      fireEvent.keyDown(document, { keyCode: 37 })
+      expect(mockProps.onNavigateToMenu).toHaveBeenCalledTimes(1)
     })
   })
 

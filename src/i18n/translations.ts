@@ -130,6 +130,8 @@ export interface Translations {
   errorLoading: string
   errorNoItems: string
   retry: string
+  cancel: string
+  startupNetworkError: string
   noSeasonsAvailable: string
   newEpisodesCount: string
 
@@ -345,6 +347,8 @@ const en: Translations = {
   errorLoading: 'Failed to load',
   errorNoItems: 'No items found',
   retry: 'Retry',
+  cancel: 'Cancel',
+  startupNetworkError: 'Network error. Check your connection and try again.',
   noSeasonsAvailable: 'No seasons available',
   newEpisodesCount: 'new',
 
@@ -549,6 +553,8 @@ const ru: Translations = {
   errorLoading: 'Ошибка загрузки',
   errorNoItems: 'Ничего не найдено',
   retry: 'Повторить',
+  cancel: 'Отмена',
+  startupNetworkError: 'Нет подключения к сети. Проверьте соединение и повторите попытку.',
   noSeasonsAvailable: 'Сезоны недоступны',
   newEpisodesCount: 'новых',
 
@@ -753,6 +759,8 @@ const de: Translations = {
   errorLoading: 'Laden fehlgeschlagen',
   errorNoItems: 'Keine Einträge gefunden',
   retry: 'Erneut versuchen',
+  cancel: 'Abbrechen',
+  startupNetworkError: 'Netzwerkfehler. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.',
   noSeasonsAvailable: 'Keine Staffeln verfügbar',
   newEpisodesCount: 'neu',
 
@@ -957,6 +965,8 @@ const uk: Translations = {
   errorLoading: 'Помилка завантаження',
   errorNoItems: 'Нічого не знайдено',
   retry: 'Повторити',
+  cancel: 'Скасувати',
+  startupNetworkError: 'Немає підключення до мережі. Перевірте зʼєднання та спробуйте ще раз.',
   noSeasonsAvailable: 'Сезони недоступні',
   newEpisodesCount: 'нових',
 

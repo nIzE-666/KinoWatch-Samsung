@@ -248,4 +248,52 @@ describe('CategoryScreen', () => {
       })
     })
   })
+
+  describe('soft loading and Back navigation', () => {
+    it('keeps filter bar mounted while reloading after a filter change and navigates Back cleanly', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      const onNavigateToMenu = vi.fn()
+      let resolveSecond!: (value: { items: typeof mockItem[]; pagination: { current: number; total: number; totalItems: number; perpage: number } }) => void
+      vi.mocked(kinopub.getGenres).mockResolvedValue([{ id: 10, title: 'Action', type: 'movie' }])
+      vi.mocked(kinopub.getItems)
+        .mockResolvedValueOnce({
+          items: [mockItem],
+          pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 }
+        })
+        .mockImplementationOnce(() => new Promise(resolve => { resolveSecond = resolve }))
+
+      renderWithI18n(<CategoryScreen {...mockProps} onNavigateToMenu={onNavigateToMenu} />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.category-filters')).not.toBeNull()
+        expect(screen.getByText('Test Movie')).toBeDefined()
+      })
+
+      // Move up into filters, open genre dropdown, select Action.
+      fireEvent.keyDown(document, { keyCode: 38 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+      fireEvent.keyDown(document, { keyCode: 40 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+
+      await waitFor(() => {
+        expect(document.querySelector('.category-filters')).not.toBeNull()
+        expect(document.querySelector('.spinner')).not.toBeNull()
+      })
+
+      resolveSecond({
+        items: [{ ...mockItem, id: 2, title: 'Action Hit' }],
+        pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 }
+      })
+
+      await waitFor(() => {
+        expect(screen.getByText('Action Hit')).toBeDefined()
+      })
+
+      // Back from filter bar returns to grid; Back from grid navigates to menu.
+      fireEvent.keyDown(document, { keyCode: 461 })
+      expect(onNavigateToMenu).not.toHaveBeenCalled()
+      fireEvent.keyDown(document, { keyCode: 461 })
+      expect(onNavigateToMenu).toHaveBeenCalledTimes(1)
+    })
+  })
 })

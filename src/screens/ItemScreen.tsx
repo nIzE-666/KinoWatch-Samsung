@@ -574,6 +574,13 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   }, isActive && !!item && !showFolderDialog && focusArea !== 'qualitySelect' && focusArea !== 'versionSelect')
 
   const handlers = useMemo(() => {
+    if (!item && !preview) {
+      return {
+        onBack,
+        onLeft: onNavigateToMenu
+      }
+    }
+
     const hasSeries = item?.seasons && item.seasons.length > 0
     const hasVersions = movieVersions.length > 1
     const hasSimilar = similarItems.length > 0
@@ -737,7 +744,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     return {
       onBack,
       onUp: () => {
-        if (focusArea === 'play' && availableQualities.length > 1) {
+        if (focusArea === 'play' && !hasSeries && availableQualities.length > 1) {
           const currentIdx = availableQualities.indexOf(selectedQuality || '')
           dispatch({ type: 'SET_DROPDOWN_FOCUS_INDEX', index: Math.max(0, currentIdx) })
           dispatch({ type: 'SET_FOCUS_AREA', area: 'qualitySelect' })
@@ -796,7 +803,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     }
   }, [item, preview, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, showFolderDialog, folders, folderFocusIndex, onPlayTrailer, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
 
-  useKeyboardNavigation(handlers, isActive && !!(item || preview))
+  useKeyboardNavigation(handlers, isActive)
 
   const shell: ItemDetailsType | null = item || (preview
     ? {

@@ -104,6 +104,7 @@ export function SearchScreen({
   /** Pointer hover must not auto-scroll — near the edge it cascades endlessly. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const searchTimeoutRef = useRef<number | null>(null)
+  const requestIdRef = useRef(0)
   const skipDebounceRef = useRef(resolved.query.trim().length >= 2)
   const resultsContainerRef = useRef<HTMLDivElement>(null)
   const queryInputRef = useRef<HTMLInputElement>(null)
@@ -182,9 +183,11 @@ export function SearchScreen({
   }, [])
 
   const performSearch = useCallback(async (searchQuery: string, type: string | null, field: SearchField) => {
+    const requestId = ++requestIdRef.current
     if (!searchQuery.trim()) {
       setResults([])
       setHasSearched(false)
+      setLoading(false)
       return
     }
 
@@ -197,16 +200,20 @@ export function SearchScreen({
         type: type || undefined,
         field
       })
+      if (requestIdRef.current !== requestId) return
       setResults(response.items)
       setResultIndex(prev => {
         if (response.items.length === 0) return 0
         return Math.min(prev, response.items.length - 1)
       })
     } catch (err) {
+      if (requestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Search failed:', err)
       setResults([])
     } finally {
-      setLoading(false)
+      if (requestIdRef.current === requestId) {
+        setLoading(false)
+      }
     }
   }, [])
 
@@ -222,6 +229,8 @@ export function SearchScreen({
         performSearch(query, selectedType, searchField)
       }, delay)
     } else {
+      requestIdRef.current += 1
+      setLoading(false)
       setResults([])
       setHasSearched(false)
     }
@@ -232,6 +241,12 @@ export function SearchScreen({
       }
     }
   }, [query, selectedType, searchField, performSearch])
+
+  useEffect(() => {
+    return () => {
+      requestIdRef.current += 1
+    }
+  }, [])
 
   const isQueryInputFocused = useCallback(() => {
     return document.activeElement === queryInputRef.current

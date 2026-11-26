@@ -248,7 +248,8 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       },
       onUp: () => setFocusedRow(prev => Math.max(0, prev - 1)),
       onDown: () => setFocusedRow(prev => Math.min(currentColLength - 1, prev + 1)),
-      onEnter: handleActivateItem
+      onEnter: handleActivateItem,
+      onBack: onNavigateToMenu
     }
   }, [expandedSelect, focusedCol, focusedRow, columns, onNavigateToMenu, handleSelectOption, handleActivateItem])
 
