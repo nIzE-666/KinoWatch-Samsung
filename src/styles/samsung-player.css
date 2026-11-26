@@ -59,3 +59,48 @@ html.avplay-active {
 .samsung-message { position: absolute; top: 35%; left: 15%; right: 15%; padding: 30px; background: #222; border-radius: 12px; font-size: 28px; }
 .samsung-help { font-size: 20px; color: #ddd; }
 .samsung-player .player-panel { z-index: 30; }
+
+.samsung-player .player-top {
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.samsung-clock {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  margin-left: 32px;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.7);
+}
+
+.samsung-clock-now {
+  font-size: 32px;
+  font-weight: 600;
+  color: #ffffff;
+  line-height: 1.1;
+}
+
+.samsung-clock-ends {
+  margin-top: 6px;
+  font-size: 20px;
+  color: rgba(255, 255, 255, 0.85);
+  white-space: nowrap;
+}
+
+.samsung-seek-badge-row {
+  display: flex;
+  justify-content: center;
+  min-height: 0;
+}
+
+.samsung-seek-badge {
+  display: inline-block;
+  padding: 8px 18px;
+  border-radius: 8px;
+  background: rgba(20, 20, 20, 0.9);
+  border: 2px solid #e50914;
+  color: #ffffff;
+  font-size: 24px;
+  font-weight: 600;
+}

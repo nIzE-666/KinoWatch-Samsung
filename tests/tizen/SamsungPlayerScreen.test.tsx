@@ -25,6 +25,7 @@ describe('Samsung player recovery and remote controls', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
     vi.useFakeTimers({ shouldAdvanceTime: true })
     state = 'NONE'
     api = {
@@ -237,5 +238,48 @@ describe('Samsung player recovery and remote controls', () => {
     key(13)
     await waitFor(() => expect(api.open).toHaveBeenCalledTimes(2))
     Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  })
+
+  it('shows local clock, estimated end time, and seek delta badge during buffered seek', async () => {
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    act(() => listener.oncurrentplaytime(20000))
+
+    expect(document.querySelector('.samsung-clock-now')?.textContent).toMatch(/^\d{2}:\d{2}$/)
+    expect(document.querySelector('.samsung-clock-ends')?.textContent).toMatch(/Ends at \d{2}:\d{2}/)
+
+    key(39) // +10s
+    key(39) // +20s
+    expect(document.querySelector('.samsung-seek-badge')?.textContent).toBe('+20 sec')
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(document.querySelector('.samsung-seek-badge')).toBeNull()
+  })
+
+  it('saves selected subtitle preference and auto-applies it on next episode load', async () => {
+    vi.mocked(api.getTotalTrackInfo).mockReturnValue([
+      { type: 'TEXT', index: 4, extra_info: JSON.stringify({ track_lang: 'rus' }) }
+    ])
+    const { unmount } = render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series E1"
+      itemId={321} mediaId={77} onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    // Open subtitles panel, move down from Off to Track 1 (rus), press Enter.
+    key(51)
+    key(40)
+    key(13)
+    expect(api.setSelectTrack).toHaveBeenCalledWith('TEXT', 4)
+
+    unmount()
+    vi.mocked(api.setSelectTrack).mockClear()
+
+    // Re-mount next episode for same series -> saved subtitle auto-applied.
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series E2"
+      itemId={321} mediaId={78} onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.setSelectTrack).toHaveBeenCalledWith('TEXT', 4))
   })
 })

@@ -1,12 +1,12 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks'
 import type { PlayerProps } from './PlayerScreen'
-import { getMediaLinks, type VideoFile } from '../api/kinopub'
+import { getMediaLinks, type Subtitle, type VideoFile } from '../api/kinopub'
 import { SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
 import { streamCandidates } from '../tizen/streamCandidates'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import { loadSubtitleCues, subtitleAt, type SubtitleCue } from '../tizen/subtitleCues'
 import { getAvailableQualities, getStreamUrl, withHlsAudioIndex } from '../platform/media'
-import { getAudioTrackName, saveAudioPreference } from '../storage'
+import { findSubtitleIndex, getAudioTrackName, getSavedSubtitlePreference, saveAudioPreference, saveSubtitlePreference } from '../storage'
 import { sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
@@ -35,6 +35,24 @@ function formatTime(seconds: number): string {
   const minutes = Math.floor(value % 3600 / 60)
   const rest = String(value % 60).padStart(2, '0')
   return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`
+}
+
+function formatClockTime(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+function formatSeekDelta(delta: number, secondShort: string): string {
+  const sign = delta > 0 ? '+' : '\u2212'
+  return `${sign}${Math.abs(delta)} ${secondShort}`
+}
+
+function nativeTrackLang(track: AVPlayTrack): string {
+  try {
+    const info = JSON.parse(track.extra_info) as { track_lang?: string; language?: string }
+    return String(info.track_lang || info.language || '').trim()
+  } catch {
+    return ''
+  }
 }
 
 function trackLabel(track: AVPlayTrack): string {
@@ -71,8 +89,11 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const cueShift = useRef(0)
   const subtitleAbort = useRef<AbortController | null>(null)
   const nativeSubtitle = useRef<number | null>(null)
+  const subtitleRestoredForEpisode = useRef(false)
+  const applySubtitleRef = useRef<(index: number, persist: boolean, extList?: Subtitle[], nativeList?: AVPlayTrack[]) => Promise<void>>(async () => {})
   const lastDisplayedSecond = useRef(-1)
   const pendingSeek = useRef<number | null>(null)
+  const seekOriginRef = useRef<number | null>(null)
   const seekTimer = useRef(0)
   const seekInFlight = useRef(false)
   const lastBufferBusy = useRef(true)
@@ -82,6 +103,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
   const [currentTime, setCurrentTime] = useState(props.startTime || 0)
   const [duration, setDuration] = useState(0)
+  const [seekDelta, setSeekDelta] = useState<number | null>(null)
+  const [clockNow, setClockNow] = useState(() => Date.now())
   const [isPlaying, setIsPlaying] = useState(false)
   const [buffering, setBuffering] = useState(true)
   const [bufferPercent, setBufferPercent] = useState(0)
@@ -109,7 +132,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     window.clearTimeout(seekTimer.current)
     seekTimer.current = 0
     pendingSeek.current = null
+    seekOriginRef.current = null
     seekInFlight.current = false
+    setSeekDelta(null)
   }, [])
 
   const flush = useCallback(() => latest.current.onTimeUpdate?.(time.current), [])
@@ -186,6 +211,20 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           }
           if (nativeSubtitle.current !== null) player.selectSubtitle(nativeSubtitle.current)
         } catch (trackError) { reportError(trackError) }
+        if (!subtitleRestoredForEpisode.current) {
+          subtitleRestoredForEpisode.current = true
+          if (latest.current.itemId) {
+            const savedSub = getSavedSubtitlePreference(latest.current.itemId)
+            if (savedSub && savedSub !== 'off') {
+              const sortedExt = sortSubtitleTracks((latest.current.subtitles || []).filter(sub => !!sub.url))
+              const textTracks = media.tracks.filter(track => track.type === 'TEXT')
+              const matchedIdx = findSubtitleIndex(sortedExt, textTracks, savedSub)
+              if (matchedIdx >= 0) {
+                void applySubtitleRef.current(matchedIdx, false, sortedExt, textTracks)
+              }
+            }
+          }
+        }
         return
       } catch (loadError) {
         if (sequence !== loadSequence.current) return
@@ -258,6 +297,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     selectedQuality.current = props.initialQuality || ''
     cues.current = []
     nativeSubtitle.current = null
+    subtitleRestoredForEpisode.current = false
     clearPendingSeek()
     lastBufferBusy.current = true
     lastBufferPercent.current = 0
@@ -363,6 +403,13 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     return () => window.clearTimeout(timer)
   }, [visible, panel, toolbar, isPlaying, error, buffering])
 
+  useEffect(() => {
+    if (!visible && !error && !notice) return
+    setClockNow(Date.now())
+    const timer = window.setInterval(() => setClockNow(Date.now()), 15000)
+    return () => window.clearInterval(timer)
+  }, [visible, error, notice])
+
   const commitPendingSeek = () => {
     if (seekInFlight.current || loading.current) return
     const target = pendingSeek.current
@@ -381,6 +428,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           return
         }
         pendingSeek.current = null
+        seekOriginRef.current = null
+        setSeekDelta(null)
         setCurrentTime(time.current)
         if (performed) flush()
       },
@@ -388,6 +437,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         seekInFlight.current = false
         if (pendingSeek.current === target) {
           pendingSeek.current = null
+          seekOriginRef.current = null
+          setSeekDelta(null)
           setCurrentTime(time.current)
         }
         reportError(seekError)
@@ -398,11 +449,15 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const seek = (offset: number) => {
     setVisible(true)
     if (live) { setNotice(t.playerLiveSeekUnavailable); return }
+    if (pendingSeek.current === null) {
+      seekOriginRef.current = time.current
+    }
     const base = pendingSeek.current ?? time.current
     const maxTime = durationRef.current > 0 ? Math.max(0, durationRef.current - 1) : Number.POSITIVE_INFINITY
     const target = Math.max(0, Math.min(base + offset, maxTime))
     pendingSeek.current = target
     setCurrentTime(target)
+    setSeekDelta(Math.round(target - (seekOriginRef.current ?? time.current)))
     window.clearTimeout(seekTimer.current)
     seekTimer.current = window.setTimeout(() => {
       seekTimer.current = 0
@@ -457,19 +512,31 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       if (props.itemId && audios[index]) saveAudioPreference(props.itemId, audios[index])
     } catch (audioError) { reportError(audioError) }
   }
-  const chooseSubtitle = async (index: number) => {
+  const applySubtitleTrack = async (
+    index: number,
+    persist: boolean,
+    extList: Subtitle[] = externalSubs,
+    nativeList: AVPlayTrack[] = nativeSubs
+  ) => {
     subtitleAbort.current?.abort()
     cues.current = []
     setSubtitle('')
     nativeSubtitle.current = null
+    if (persist) subtitleRestoredForEpisode.current = true
     try {
       session.current?.selectSubtitle(null)
-      if (index < 0) { setSubtitleIndex(-1); return }
-      const external = externalSubs[index]
+      if (index < 0) {
+        setSubtitleIndex(-1)
+        if (persist && latest.current.itemId) {
+          saveSubtitlePreference(latest.current.itemId, 'off')
+        }
+        return
+      }
+      const external = extList[index]
       if (external) {
         const abort = new AbortController()
         subtitleAbort.current = abort
-        setNotice(t.playerLoadingSubtitles)
+        setNotice(tRef.current.playerLoadingSubtitles)
         const timer = window.setTimeout(() => abort.abort(), 15000)
         try {
           const loaded = await loadSubtitleCues(external.url, abort.signal)
@@ -478,13 +545,30 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           cueShift.current = external.shift || 0
           setSubtitleIndex(index)
           setNotice(null)
+          if (persist && latest.current.itemId) {
+            saveSubtitlePreference(latest.current.itemId, {
+              lang: external.lang,
+              forced: Boolean(external.forced),
+              embed: false
+            })
+          }
         } finally { window.clearTimeout(timer) }
       } else {
-        const track = nativeSubs[index - externalSubs.length]
+        const track = nativeList[index - extList.length]
         if (!track) return
         session.current?.selectSubtitle(track.index)
         nativeSubtitle.current = track.index
         setSubtitleIndex(index)
+        if (persist && latest.current.itemId) {
+          const lang = nativeTrackLang(track)
+          if (lang) {
+            saveSubtitlePreference(latest.current.itemId, {
+              lang,
+              forced: false,
+              embed: true
+            })
+          }
+        }
       }
     } catch (subError) {
       if (subtitleAbort.current?.signal.aborted) return
@@ -492,6 +576,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       reportError(subError)
     }
   }
+  applySubtitleRef.current = applySubtitleTrack
+  const chooseSubtitle = (index: number) => applySubtitleTrack(index, true)
 
   const episodeChoices: EpisodeChoice[] = (props.seasonsSummary || []).reduce<EpisodeChoice[]>((list, season) => {
     for (const episode of season.episodes) list.push({
@@ -600,15 +686,32 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     document.querySelector('.samsung-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
   }, [panel, choiceIndex])
 
+  const nowDate = new Date(clockNow)
+  const currentClockText = formatClockTime(nowDate)
+  const endsAtText = !live && duration > 0
+    ? t.playerEndsAt.replace('{time}', formatClockTime(new Date(clockNow + Math.max(0, duration - currentTime) * 1000)))
+    : null
+
   return <div class="player-screen samsung-player">
     <object class="samsung-video" type="application/avplayer" aria-label="Samsung AVPlay" />
     {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />{t.loading} {bufferPercent}%</div>}
     {subtitle && <div class="samsung-subtitle">{subtitle}</div>}
     {(visible || error || notice) && <div class="player-overlay">
-      <div class="player-top"><h1 class="player-title">{props.title}</h1></div>
+      <div class="player-top">
+        <h1 class="player-title">{props.title}</h1>
+        <div class="samsung-clock">
+          <span class="samsung-clock-now">{currentClockText}</span>
+          {endsAtText && <span class="samsung-clock-ends">{endsAtText}</span>}
+        </div>
+      </div>
       {error && <div class="samsung-message" role="alert">{error}<br />{t.playerRetryOrBack}</div>}
       {notice && !error && <div class="samsung-message" role="status">{notice}</div>}
       <div class="player-bottom">
+        {seekDelta !== null && seekDelta !== 0 && (
+          <div class="samsung-seek-badge-row">
+            <span class="samsung-seek-badge">{formatSeekDelta(seekDelta, t.secondShort)}</span>
+          </div>
+        )}
         <div class="player-progress-bar"><div class="player-progress-current" style={{ width: `${duration > 0 ? Math.min(100, currentTime / duration * 100) : 0}%` }} /></div>
         <div class="player-time"><span>{formatTime(currentTime)}</span><span>{live ? 'LIVE' : formatTime(duration)}</span></div>
         <div class="samsung-controls">{buttons.map((button, index) => <button type="button" class={toolbar && index === safeButtonIndex ? 'focused' : ''} onClick={button.apply} key={button.label}>{button.label}</button>)}</div>

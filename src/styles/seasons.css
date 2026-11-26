@@ -221,6 +221,20 @@
   opacity: 0.6;
 }
 
+.episode-progress-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.episode-progress-fill {
+  height: 100%;
+  background: #e50914;
+}
+
 .episode-info {
   padding: 12px 4px;
 }

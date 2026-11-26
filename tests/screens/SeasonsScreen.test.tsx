@@ -207,6 +207,33 @@ describe('SeasonsScreen', () => {
       await press(38)
       expect(focusedTitle()).toBe('S1E3')
     })
+
+    it('focuses the current continue episode automatically after loading', async () => {
+      const ep = (id: number, number: number, title: string, watched: number, time = 0) => ({
+        id,
+        number,
+        title,
+        files: [{ quality: '1080p', url: { hls: 'test.m3u8' } }],
+        audios: [],
+        subtitles: [],
+        watched,
+        watching: { status: watched ? 1 : (time > 0 ? 0 : -1), time }
+      })
+      vi.mocked(kinopub.getItem).mockResolvedValue({
+        ...mockSeriesDetails,
+        seasons: [
+          { number: 1, episodes: [ep(1, 1, 'S1E1', 1), ep(2, 2, 'S1E2', 1)] },
+          { number: 2, episodes: [ep(3, 1, 'S2E1', 1), ep(4, 2, 'S2E2', 0, 320), ep(5, 3, 'S2E3', 0)] },
+          { number: 3, episodes: [ep(6, 1, 'S3E1', 0)] }
+        ]
+      })
+
+      renderWithI18n(<SeasonsScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.episode-card.focused .episode-title')?.textContent).toBe('S2E2')
+      })
+    })
   })
 
   describe('error handling', () => {

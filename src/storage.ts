@@ -378,3 +378,111 @@ export function findAudioIndex(
   })
   return byName >= 0 ? byName : 0
 }
+
+const SUBTITLE_PREF_PREFIX = 'kpuppy_subtitle_'
+const SUBTITLE_PREF_INDEX_KEY = 'kpuppy_subtitle_index'
+export const SUBTITLE_PREF_LIMIT = 100
+
+export type SavedSubtitlePreference =
+  | 'off'
+  | {
+      lang: string
+      forced: boolean
+      embed: boolean
+    }
+
+function readSubtitlePrefIndex(): number[] {
+  const data = readStorage(SUBTITLE_PREF_INDEX_KEY)
+  if (!data) return []
+  try {
+    const parsed = JSON.parse(data)
+    return Array.isArray(parsed) ? parsed.filter((id): id is number => typeof id === 'number') : []
+  } catch {
+    return []
+  }
+}
+
+export function getSavedSubtitlePreference(itemId: number): SavedSubtitlePreference | null {
+  const data = readStorage(`${SUBTITLE_PREF_PREFIX}${itemId}`)
+  if (!data) return null
+  try {
+    const parsed = JSON.parse(data) as SavedSubtitlePreference
+    if (parsed === 'off') return 'off'
+    if (parsed && typeof parsed === 'object' && typeof parsed.lang === 'string') {
+      return {
+        lang: parsed.lang,
+        forced: Boolean(parsed.forced),
+        embed: Boolean(parsed.embed)
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function saveSubtitlePreference(itemId: number, pref: SavedSubtitlePreference): void {
+  if (itemId <= 0) return
+  writeStorage(`${SUBTITLE_PREF_PREFIX}${itemId}`, JSON.stringify(pref))
+  const index = readSubtitlePrefIndex().filter(id => id !== itemId)
+  index.push(itemId)
+  if (index.length > SUBTITLE_PREF_LIMIT) {
+    const evicted = index.splice(0, index.length - SUBTITLE_PREF_LIMIT)
+    for (const oldId of evicted) {
+      removeStorage(`${SUBTITLE_PREF_PREFIX}${oldId}`)
+    }
+  }
+  writeStorage(SUBTITLE_PREF_INDEX_KEY, JSON.stringify(index))
+}
+
+function normalizeSubtitleLang(lang?: string): string {
+  return (lang || '').trim().toLowerCase()
+}
+
+function extractNativeTrackLang(track: { extra_info?: string; lang?: string }): string {
+  if (track.lang) return normalizeSubtitleLang(track.lang)
+  if (!track.extra_info) return ''
+  try {
+    const info = JSON.parse(track.extra_info) as { track_lang?: string; language?: string }
+    return normalizeSubtitleLang(info.track_lang || info.language)
+  } catch {
+    return ''
+  }
+}
+
+export function findSubtitleIndex(
+  externalSubs: Array<{ lang?: string; forced?: boolean; embed?: boolean }>,
+  nativeSubs: Array<{ extra_info?: string; lang?: string }>,
+  saved: SavedSubtitlePreference | null
+): number {
+  if (!saved || saved === 'off') return -1
+  const targetLang = normalizeSubtitleLang(saved.lang)
+  if (!targetLang) return -1
+
+  const findExternal = (): number => {
+    const exact = externalSubs.findIndex(
+      sub => normalizeSubtitleLang(sub.lang) === targetLang && Boolean(sub.forced) === saved.forced
+    )
+    if (exact >= 0) return exact
+    if (!saved.forced) {
+      const byLang = externalSubs.findIndex(sub => normalizeSubtitleLang(sub.lang) === targetLang)
+      if (byLang >= 0) return byLang
+    }
+    return -1
+  }
+
+  const findNative = (): number => {
+    const idx = nativeSubs.findIndex(track => extractNativeTrackLang(track) === targetLang)
+    return idx >= 0 ? externalSubs.length + idx : -1
+  }
+
+  if (saved.embed) {
+    const nativeIdx = findNative()
+    if (nativeIdx >= 0) return nativeIdx
+    return findExternal()
+  }
+
+  const extIdx = findExternal()
+  if (extIdx >= 0) return extIdx
+  return findNative()
+}

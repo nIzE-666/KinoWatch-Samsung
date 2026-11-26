@@ -85,6 +85,7 @@ export interface Translations {
   synopsis: string
   hourShort: string
   minuteShort: string
+  secondShort: string
   typeMovie: string
   typeSeries: string
   typeDocumentary: string
@@ -171,6 +172,7 @@ export interface Translations {
   playerNoOptions: string
   playerRetryOrBack: string
   playerRemoteHelp: string
+  playerEndsAt: string
   playbackStartFailed: string
 
   // Bookmarks
@@ -306,6 +308,7 @@ const en: Translations = {
   synopsis: 'Synopsis',
   hourShort: 'h',
   minuteShort: 'min',
+  secondShort: 'sec',
   typeMovie: 'Movie',
   typeSeries: 'Series',
   typeDocumentary: 'Documentary',
@@ -384,6 +387,7 @@ const en: Translations = {
   playerNoOptions: 'No options available',
   playerRetryOrBack: 'Press OK to retry or Back to exit.',
   playerRemoteHelp: '← / → · 10 sec   ↑ · settings   OK · pause   Back · exit',
+  playerEndsAt: 'Ends at {time}',
   playbackStartFailed: 'Failed to start playback',
 
   addToBookmarks: 'Add to Bookmarks',
@@ -512,6 +516,7 @@ const ru: Translations = {
   synopsis: 'Описание',
   hourShort: 'ч',
   minuteShort: 'мин',
+  secondShort: 'сек',
   typeMovie: 'Фильм',
   typeSeries: 'Сериал',
   typeDocumentary: 'Документальный фильм',
@@ -590,6 +595,7 @@ const ru: Translations = {
   playerNoOptions: 'Нет доступных вариантов',
   playerRetryOrBack: 'Нажмите OK для повтора или «Назад» для выхода.',
   playerRemoteHelp: '← / → · 10 сек.   ↑ · настройки   OK · пауза   Назад · выход',
+  playerEndsAt: 'Закончится в {time}',
   playbackStartFailed: 'Не удалось запустить воспроизведение',
 
   addToBookmarks: 'Добавить в закладки',
@@ -718,6 +724,7 @@ const de: Translations = {
   synopsis: 'Handlung',
   hourShort: 'Std.',
   minuteShort: 'Min.',
+  secondShort: 'Sek.',
   typeMovie: 'Film',
   typeSeries: 'Serie',
   typeDocumentary: 'Dokumentarfilm',
@@ -796,6 +803,7 @@ const de: Translations = {
   playerNoOptions: 'Keine Optionen verfügbar',
   playerRetryOrBack: 'Drücken Sie OK zum Wiederholen oder Zurück zum Beenden.',
   playerRemoteHelp: '← / → · 10 Sek.   ↑ · Einstellungen   OK · Pause   Zurück · Beenden',
+  playerEndsAt: 'Endet um {time}',
   playbackStartFailed: 'Wiedergabe konnte nicht gestartet werden',
 
   addToBookmarks: 'Zu Lesezeichen hinzufügen',
@@ -924,6 +932,7 @@ const uk: Translations = {
   synopsis: 'Опис',
   hourShort: 'год',
   minuteShort: 'хв',
+  secondShort: 'сек',
   typeMovie: 'Фільм',
   typeSeries: 'Серіал',
   typeDocumentary: 'Документальний фільм',
@@ -1002,6 +1011,7 @@ const uk: Translations = {
   playerNoOptions: 'Немає доступних варіантів',
   playerRetryOrBack: 'Натисніть OK для повтору або «Назад» для виходу.',
   playerRemoteHelp: '← / → · 10 сек.   ↑ · налаштування   OK · пауза   Назад · вихід',
+  playerEndsAt: 'Закінчиться о {time}',
   playbackStartFailed: 'Не вдалося запустити відтворення',
 
   addToBookmarks: 'Додати до закладок',

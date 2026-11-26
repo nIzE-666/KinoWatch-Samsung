@@ -6,6 +6,7 @@ import { VirtualGrid } from '../components/VirtualGrid'
 import { useKeyboardNavigation, useScrollToFocused, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { useI18n } from '../i18n'
+import { getContinueAction } from '../utils/episodes'
 import '../styles/seasons.css'
 import '../styles/category.css'
 
@@ -41,18 +42,39 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const rowColMemory = useRef<Record<number, number>>({ 0: 0 })
 
   useEffect(() => {
+    let cancelled = false
     async function loadItem() {
       try {
         setLoading(true)
         const data = await getItem(itemId)
+        if (cancelled) return
         setItem(data)
+        const action = getContinueAction(data.seasons)
+        let targetRow = 0
+        let targetCol = 0
+        if (data.seasons && action && (action.kind === 'start' || action.kind === 'continue')) {
+          const sIdx = data.seasons.findIndex(s => s.number === action.season)
+          if (sIdx >= 0) {
+            const eIdx = data.seasons[sIdx].episodes.findIndex(e => e.number === action.episode)
+            if (eIdx >= 0) {
+              targetRow = sIdx
+              targetCol = eIdx
+            }
+          }
+        }
+        setFocusedRow(targetRow)
+        setFocusedCol(targetCol)
+        rowColMemory.current = { [targetRow]: targetCol }
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load item:', err)
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
     loadItem()
+    return () => {
+      cancelled = true
+    }
   }, [itemId])
 
   const seasons = item?.seasons || []

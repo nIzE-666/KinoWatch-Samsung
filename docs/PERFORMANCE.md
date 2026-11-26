@@ -73,6 +73,47 @@ re-test):
   gzip **176.80 kB**. Real-TV profiling on UE43TU7090UXRU pending next device
   session.
 
+Samsung fork optimization & resilience pass (**2026-11-26**, local PC verification
+before TV re-test):
+- Remote focus, auth resilience & catalog races: prevented series cards from
+  entering hidden `qualitySelect` on Up and kept `Back`/`Left` active during
+  `ItemScreen` loading/error without preview; added `playRequestIdRef` so `Back`
+  cancels `playerPreparing` and discards late `handlePlay` results; preserved
+  OAuth tokens on startup network/timeout/5xx errors with a retry/exit screen
+  (clearing tokens only on explicit 400/401 `ApiError`); removed duplicate
+  `registerDevice()` call in `useAuth`; added 60s clock-skew proactive refresh,
+  `AbortController` timeout cancellation, single 401 refresh+retry, and
+  `withInflight` deduplication across 7 additional Kinopub endpoints; added
+  request-generation guards (`SearchScreen`, `CategoryScreen`, `BookmarksScreen`,
+  `CollectionsScreen`, `HistoryScreen`), soft grid loading preserving filter bar
+  and focus in `CategoryScreen`, fixed `BookmarksScreen` create-folder Enter
+  input focus + localized `Cancel`, and added `Back -> menu` on
+  `CategoryScreen`, `SettingsScreen`, and `UserScreen`.
+- Navigation rendering, DOM & RAM (ARMv7 / Chrome 69): wrapped `MovieCard`,
+  `MovieRow`, `EpisodeCard`, `EpisodeRow`, and `CollectionCard` in
+  `preact/compat` `memo` with stable index/row callbacks across all home and
+  catalog screens; limited `VirtualGrid` row-height measurement to
+  `measuredRowHeight === 0` (removing forced layouts on focus/scroll ticks);
+  used direct O(1) `container.children[focusedIndex]` lookup in
+  `useScrollToFocused` for `:scope > *`; released the decoded banner
+  `HTMLImageElement` after `drawBannerCover` and zeroed canvas backing store
+  (`0x0`) on unmount while preserving all 4 webOS banner stages; switched
+  `CollectionCard` collage tiles to `small`-first posters and `<PosterImage>`.
+- AVPlay prefetch & lifecycle + UX: `ItemScreen` now prefetches `getMediaLinks`
+  for the active continue episode instead of always S1E1; `SamsungPlayerScreen`
+  prefetches `nextEpisodeMediaId` once within 90s of episode end and uses
+  official `avplay.suspend()` / `restore()` on `visibilitychange` (with safe
+  stream reinit on Play if `restore()` fails); `SeasonsScreen` auto-focuses the
+  current continue episode; `EpisodeCard` is localized via `useI18n()` with an
+  unwatched progress bar; added LRU-capped (100) per-series subtitle
+  persistence/auto-apply, top-bar local clock + estimated finish time, and
+  buffered seek delta badge.
+- Automated baseline (PC): **721 passing tests** across **56 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings), production bundle **607 748 bytes (607.75 kB)**,
+  gzip **183.03 kB** (`0` `aspect-ratio:`, `0` flexbox `gap:`). Real-TV
+  profiling on UE43TU7090UXRU pending next device session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
@@ -136,6 +177,16 @@ errors; as of **2026-11-25** both ESLint (`npm run lint`) and Stylelint
 add new lint debt.
 
 ## 4. Implemented optimizations
+
+### KinoWatch Tizen pass (2026-11-26)
+
+| Area | Current design | Expected effect |
+| --- | --- | --- |
+| Card & shelf memoization | `MovieCard`, `MovieRow`, `EpisodeCard`, `EpisodeRow`, `CollectionCard` wrapped in `preact/compat` `memo` with stable index/row callbacks across `MainScreen` and catalog screens | D-pad step re-renders only the 2 cards whose focus changes; unfocused home shelves skip reconciliation |
+| Layout & DOM lookups | `VirtualGrid` measures row height only when `measuredRowHeight === 0`; `useScrollToFocused` uses `container.children[focusedIndex]` for `:scope > *` | Removes per-key/per-scroll forced `getBoundingClientRect()` and `querySelectorAll(':scope > *')` walks |
+| Banner & collage memory | `useDecodedImage.releaseImage()` drops source `HTMLImageElement` after `drawBannerCover` while keeping all 4 pipeline stages; canvas resets to `0x0` on unmount; `CollectionCard` uses `small`-first collage tiles via `PosterImage` | Reclaims decoded full-size poster memory on ARMv7 TVs and lazy-loads collection thumbnails cleanly |
+| Network & token resilience | 60s clock-skew proactive refresh, `AbortController` timeout aborts, single 401 refresh+retry, `withInflight` on 7 additional endpoints, startup network retry screen without clearing tokens, active/next-episode `getMediaLinks` prefetch | Prevents dead TCP sockets, duplicate inflight API bursts, spurious logouts on TV boot without Wi-Fi, and shortens episode startup/auto-advance latency |
+| AVPlay lifecycle | `SamsungAVPlayer.suspend()` / `restore()` wired to `visibilitychange` with safe stream reinit on failed restore | Releases hardware decoder cleanly when TV switches apps/Home and recovers gracefully on return |
 
 ### KinoWatch Tizen pass (2026-11-25)
 
@@ -220,9 +271,11 @@ based on likely TV impact.
 1. **Focus and search state are lifted into `App`.** *(Partially implemented 2026-11-25)*
    `screenFocus` is now stored in a `useRef` to avoid `App`/`SideMenu`
    re-renders on D-pad movement; search state remains lifted.
-2. **Search and category loading can replace the existing grid.** Prefer soft
-   loading, retained results, and request-generation guards so stale responses
-   cannot overwrite newer filters.
+2. ~~**Search and category loading can replace the existing grid.**~~ *(Implemented 2026-11-26)*
+   `CategoryScreen` now keeps the filter header and focus mounted during filter
+   reloads while showing a grid spinner, and `SearchScreen`, `CategoryScreen`,
+   `BookmarksScreen`, `CollectionsScreen`, and `HistoryScreen` use
+   request-generation guards so stale responses cannot overwrite newer state.
 3. **All home rows and cards stay mounted.** Measure DOM count, image requests,
    and focus-navigation cost before adding vertical/horizontal windowing.
 4. ~~**Tokens are parsed from localStorage in API paths.**~~ *(Implemented 2026-11-25)*
@@ -234,9 +287,11 @@ based on likely TV impact.
 6. **hls.js runs on the main thread with 40-second buffers.** Measure buffering,
    memory, and dropped frames on weak TVs before changing buffer sizes. Network
    stability may be more important than lower memory use.
-7. **The decoded source for the item banner may remain alive after canvas
-   draw.** Releasing it could save memory, but must not weaken the reliable
-   banner pipeline described above.
+7. ~~**The decoded source for the item banner may remain alive after canvas
+   draw.**~~ *(Implemented 2026-11-26)*
+   `ItemScreen` now calls `releaseImage()` right after `drawBannerCover` (keeping
+   all 4 stages and `<canvas>` intact) and zeroes `canvas.width`/`height` on
+   unmount. Verify on a real TV with several large posters.
 8. **The `<video>` poster can use large artwork.** Confirm whether it causes the
    same compositor/memory class of problem before using a smaller thumbnail or
    omitting it.

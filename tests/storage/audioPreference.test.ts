@@ -1,5 +1,15 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { getAudioTrackName, saveAudioPreference, getSavedAudioPreference, findAudioIndex, AUDIO_PREF_LIMIT } from '../../src/storage'
+import {
+  getAudioTrackName,
+  saveAudioPreference,
+  getSavedAudioPreference,
+  findAudioIndex,
+  AUDIO_PREF_LIMIT,
+  saveSubtitlePreference,
+  getSavedSubtitlePreference,
+  findSubtitleIndex,
+  SUBTITLE_PREF_LIMIT
+} from '../../src/storage'
 
 describe('audio preference', () => {
   beforeEach(() => {
@@ -90,5 +100,42 @@ describe('audio preference', () => {
     expect(getSavedAudioPreference(5)).toBeNull()
     expect(getSavedAudioPreference(6)?.id).toBe(6)
     expect(getSavedAudioPreference(AUDIO_PREF_LIMIT + 5)?.id).toBe(AUDIO_PREF_LIMIT + 5)
+  })
+})
+
+describe('subtitle preference', () => {
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  it('saves and restores off or track preferences with LRU pruning', () => {
+    saveSubtitlePreference(10, { lang: 'rus', forced: true, embed: false })
+    expect(getSavedSubtitlePreference(10)).toEqual({ lang: 'rus', forced: true, embed: false })
+
+    saveSubtitlePreference(10, 'off')
+    expect(getSavedSubtitlePreference(10)).toBe('off')
+
+    for (let id = 1; id <= SUBTITLE_PREF_LIMIT + 3; id++) {
+      saveSubtitlePreference(id, { lang: 'eng', forced: false, embed: false })
+    }
+    expect(getSavedSubtitlePreference(1)).toBeNull()
+    expect(getSavedSubtitlePreference(3)).toBeNull()
+    expect(getSavedSubtitlePreference(4)).toEqual({ lang: 'eng', forced: false, embed: false })
+  })
+
+  it('matches external and native subtitle tracks accurately', () => {
+    const ext = [
+      { lang: 'rus', forced: false, embed: false },
+      { lang: 'rus', forced: true, embed: false },
+      { lang: 'eng', forced: false, embed: false }
+    ]
+    const native = [
+      { extra_info: JSON.stringify({ track_lang: 'deu' }) }
+    ]
+
+    expect(findSubtitleIndex(ext, native, 'off')).toBe(-1)
+    expect(findSubtitleIndex(ext, native, { lang: 'rus', forced: true, embed: false })).toBe(1)
+    expect(findSubtitleIndex(ext, native, { lang: 'deu', forced: false, embed: true })).toBe(3)
+    expect(findSubtitleIndex(ext, native, { lang: 'fra', forced: false, embed: false })).toBe(-1)
   })
 })
