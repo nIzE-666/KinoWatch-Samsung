@@ -630,7 +630,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       return {
         onBack: () => dispatch({ type: 'CLOSE_FOLDER_DIALOG' }),
         onUp: () => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index: Math.max(0, folderFocusIndex - 1) }),
-        onDown: () => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index: Math.min(folders.length - 1, folderFocusIndex + 1) }),
+        onDown: () => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index: Math.min(Math.max(0, folders.length - 1), folderFocusIndex + 1) }),
         onEnter: () => { void handleToggleFolder() }
       }
     }

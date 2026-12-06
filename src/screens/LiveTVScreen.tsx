@@ -70,7 +70,12 @@ export function LiveTVScreen({ onNavigateToMenu, onPlayChannel, isActive, initia
     onBack: onNavigateToMenu
   }), [channels, focusedIndex, onNavigateToMenu, handlePlayChannel, setFocusedIndexFromKeys])
 
-  useKeyboardNavigation(handlers, isActive && !loading)
+  const loadingHandlers = useMemo(() => ({
+    onLeft: onNavigateToMenu,
+    onBack: onNavigateToMenu
+  }), [onNavigateToMenu])
+
+  useKeyboardNavigation(loading ? loadingHandlers : handlers, isActive)
 
   useScrollToFocused({
     containerRef,

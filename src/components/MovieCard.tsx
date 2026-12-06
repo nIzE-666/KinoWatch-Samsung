@@ -105,7 +105,7 @@ export const MovieCard = memo(function MovieCard({
           </div>
         )}
       </div>
-      <div class="movie-card-info">
+      <div class="movie-card-caption">
         <h3 class="movie-card-title">{title}</h3>
       </div>
     </div>

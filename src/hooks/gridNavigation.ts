@@ -21,30 +21,42 @@ export function createGridNavigationHandlers({
   onTopEdge,
   onBottomEdge
 }: GridNavigationOptions): KeyboardHandlers {
+  const safePerRow = Math.max(1, itemsPerRow)
   return {
     onLeft: () => {
-      if (focusedIndex % itemsPerRow === 0) {
+      if (itemCount <= 0 || focusedIndex <= 0 || focusedIndex % safePerRow === 0) {
         onLeftEdge?.()
       } else {
         setFocusedIndex(Math.max(0, focusedIndex - 1))
       }
     },
-    onRight: () => setFocusedIndex(Math.min(itemCount - 1, focusedIndex + 1)),
+    onRight: () => {
+      if (itemCount <= 0) return
+      setFocusedIndex(Math.min(itemCount - 1, focusedIndex + 1))
+    },
     onUp: () => {
-      if (focusedIndex < itemsPerRow && onTopEdge) {
+      if (itemCount <= 0) {
+        onTopEdge?.()
+        return
+      }
+      if (focusedIndex < safePerRow && onTopEdge) {
         onTopEdge()
       } else {
-        setFocusedIndex(Math.max(0, focusedIndex - itemsPerRow))
+        setFocusedIndex(Math.max(0, focusedIndex - safePerRow))
       }
     },
     onDown: () => {
-      const newIndex = focusedIndex + itemsPerRow
+      if (itemCount <= 0) return
+      const newIndex = focusedIndex + safePerRow
       if (newIndex < itemCount) {
         setFocusedIndex(newIndex)
       } else {
         onBottomEdge?.()
       }
     },
-    onEnter: () => onSelect?.(focusedIndex)
+    onEnter: () => {
+      if (itemCount <= 0 || focusedIndex < 0 || focusedIndex >= itemCount) return
+      onSelect?.(focusedIndex)
+    }
   }
 }

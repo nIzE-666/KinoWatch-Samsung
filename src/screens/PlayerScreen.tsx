@@ -672,7 +672,7 @@ export function PlayerScreen({
     if (controls.activePanel === 'none') return
     const list = panelListRef.current
     if (!list) return
-    const selected = list.querySelector('.player-panel-item.selected') as HTMLElement | null
+    const selected = list.querySelector('.player-panel-item.quality-focused, .player-panel-item.selected') as HTMLElement | null
     if (!selected) return
 
     const listRect = list.getBoundingClientRect()
@@ -682,7 +682,7 @@ export function PlayerScreen({
     } else if (itemRect.bottom > listRect.bottom) {
       list.scrollTop += itemRect.bottom - listRect.bottom
     }
-  }, [controls.activePanel, controls.selectedSubtitleIndex, controls.selectedAudioIndex, controls.selectedQuality, episodesFocus])
+  }, [controls.activePanel, controls.selectedSubtitleIndex, controls.selectedAudioIndex, controls.selectedQuality, qualityHighlight, episodesFocus])
 
   const handleSurfaceClick = useCallback((event: JSX.TargetedMouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null
@@ -1051,24 +1051,22 @@ export function PlayerScreen({
 
       if (controls.activePanel !== 'none') {
         if (controls.activePanel === 'quality') {
-          const currentIndex = Math.max(0, availableQualities.indexOf((preferHttp ? qualityHighlight : controls.selectedQuality) || ''))
+          const currentIndex = Math.max(0, availableQualities.indexOf((qualityHighlight || controls.selectedQuality) || ''))
           switch (e.keyCode) {
             case KEY_CODES.UP:
               if (currentIndex > 0) {
-                if (preferHttp) setQualityHighlight(availableQualities[currentIndex - 1])
-                else selectQuality(availableQualities[currentIndex - 1])
+                setQualityHighlight(availableQualities[currentIndex - 1])
               }
               e.preventDefault()
               break
             case KEY_CODES.DOWN:
               if (currentIndex < availableQualities.length - 1) {
-                if (preferHttp) setQualityHighlight(availableQualities[currentIndex + 1])
-                else selectQuality(availableQualities[currentIndex + 1])
+                setQualityHighlight(availableQualities[currentIndex + 1])
               }
               e.preventDefault()
               break
             case KEY_CODES.ENTER:
-              if (preferHttp && qualityHighlight) selectQuality(qualityHighlight)
+              if (qualityHighlight) selectQuality(qualityHighlight)
               setControls(prev => ({ ...prev, activePanel: 'none' }))
               e.preventDefault()
               break
@@ -1613,8 +1611,11 @@ export function PlayerScreen({
                   <button
                     type="button"
                     key={q}
-                    class={`player-panel-item ${q === (preferHttp ? qualityHighlight : controls.selectedQuality) ? 'selected' : ''}`}
-                    onMouseEnter={() => showControls()}
+                    class={`player-panel-item ${q === controls.selectedQuality ? 'selected' : ''} ${q === qualityHighlight ? 'quality-focused' : ''}`}
+                    onMouseEnter={() => {
+                      setQualityHighlight(q)
+                      showControls()
+                    }}
                     onClick={(event) => {
                       event.stopPropagation()
                       selectQuality(q)

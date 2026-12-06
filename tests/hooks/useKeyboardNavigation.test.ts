@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook } from '@testing-library/preact'
-import { useKeyboardNavigation, KEY_CODES } from '../../src/hooks/useKeyboardNavigation'
+import { useKeyboardNavigation, KEY_CODES, createGridNavigationHandlers } from '../../src/hooks'
 
 function fireKeyDown(keyCode: number) {
   const event = new KeyboardEvent('keydown', { keyCode, bubbles: true })
@@ -122,5 +122,30 @@ describe('useKeyboardNavigation', () => {
 
     fireKeyDown(KEY_CODES.UP)
     expect(onUp).not.toHaveBeenCalled()
+  })
+})
+
+describe('createGridNavigationHandlers', () => {
+  it('guards against focusedIndex = -1 when itemCount is 0 and calls onLeftEdge immediately', () => {
+    const setFocusedIndex = vi.fn()
+    const onLeftEdge = vi.fn()
+    const onSelect = vi.fn()
+    const handlers = createGridNavigationHandlers({
+      itemCount: 0,
+      itemsPerRow: 4,
+      focusedIndex: 2,
+      setFocusedIndex,
+      onSelect,
+      onLeftEdge
+    })
+
+    handlers.onRight?.()
+    handlers.onDown?.()
+    handlers.onEnter?.()
+    expect(setFocusedIndex).not.toHaveBeenCalled()
+    expect(onSelect).not.toHaveBeenCalled()
+
+    handlers.onLeft?.()
+    expect(onLeftEdge).toHaveBeenCalledTimes(1)
   })
 })

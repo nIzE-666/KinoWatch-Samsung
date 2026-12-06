@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, cleanup } from '@testing-library/preact'
+import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/preact'
 import { h } from 'preact'
 import { UserScreen } from '../../src/screens/UserScreen'
 import { I18nProvider } from '../../src/i18n/context'
@@ -177,6 +177,42 @@ describe('UserScreen', () => {
         const button = document.querySelector('.user-logout-button.focused')
         expect(button).toBeDefined()
       })
+    })
+
+    it('blocks Enter while loading and confirms logout with default focus on Cancel', async () => {
+      let resolveUser!: (u: typeof mockUser) => void
+      vi.mocked(kinopub.getUser).mockImplementationOnce(() => new Promise(r => { resolveUser = r }))
+
+      renderWithI18n(<UserScreen {...mockProps} />)
+
+      // Enter while loading must not log out or open confirm dialog.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(mockProps.onLogout).not.toHaveBeenCalled()
+      expect(document.querySelector('.user-dialog')).toBeNull()
+
+      resolveUser(mockUser)
+      await waitFor(() => {
+        expect(document.querySelector('.user-logout-button')).not.toBeNull()
+      })
+
+      // Enter opens confirmation modal focused on Cancel (index 0).
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(document.querySelector('.user-dialog')).not.toBeNull()
+      })
+      const buttons = document.querySelectorAll('.user-dialog-button')
+      expect(buttons[0].classList.contains('focused')).toBe(true)
+
+      // Pressing Enter immediately cancels without logging out.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(mockProps.onLogout).not.toHaveBeenCalled()
+      expect(document.querySelector('.user-dialog')).toBeNull()
+
+      // Open again, move Right to Logout, press Enter -> calls onLogout.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(mockProps.onLogout).toHaveBeenCalledTimes(1)
     })
   })
 

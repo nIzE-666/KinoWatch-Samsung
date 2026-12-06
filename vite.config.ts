@@ -20,7 +20,7 @@ export default defineConfig({
       copyFileSync('licenses/APACHE-2.0.txt', 'dist/licenses/APACHE-2.0.txt')
       const htmlPath = 'dist/index.html'
       const html = readFileSync(htmlPath, 'utf-8')
-        .replace(' type="module"', '').replace(' crossorigin', '')
+        .replace(/\s+type="module"/g, '').replace(/\s+crossorigin/g, '')
         .replace('<script src="./assets/', '<script defer src="./assets/')
       writeFileSync(htmlPath, html)
     }

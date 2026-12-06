@@ -524,6 +524,16 @@
   background: #f6121d;
 }
 
+.player-panel-item.quality-focused {
+  border: 2px solid #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.player-panel-item.selected.quality-focused {
+  background: #e50914;
+  border-color: #ffffff;
+}
+
 .player-panel-episodes {
   min-width: 340px;
   max-width: 480px;

@@ -28,6 +28,8 @@ vi.mock('../src/storage', () => ({
   getLocalPlaybackProgress: vi.fn(() => 0),
   getSavedAudioPreference: vi.fn(() => null),
   findAudioIndex: vi.fn(() => 0),
+  writeStorage: vi.fn(),
+  removeStorage: vi.fn(),
 }))
 
 vi.mock('../src/api/kinopub', () => {
@@ -690,6 +692,39 @@ describe('App Navigation', () => {
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(screen.queryByRole('alert')).toBeNull()
       expect(document.querySelector('.item-screen')).not.toBeNull()
+    })
+
+    it('blocks non-Back keys while playerPreparing overlay is visible', async () => {
+      vi.mocked(storage.getReturnTo).mockReturnValueOnce({
+        itemId: 77,
+        seriesId: null,
+        selectedMenuId: 'home',
+        screenFocus: {}
+      })
+      vi.mocked(kinopub.getItem)
+        .mockResolvedValueOnce(itemFixture)
+        .mockImplementationOnce(() => new Promise(() => {}))
+
+      renderApp()
+
+      await waitFor(() => {
+        expect(document.querySelector('.item-button-primary')).not.toBeNull()
+      })
+
+      fireEvent.click(document.querySelector('.item-button-primary')!)
+
+      await waitFor(() => {
+        expect(document.querySelector('.player-preparing-overlay')).not.toBeNull()
+      })
+
+      const leakedListener = vi.fn()
+      document.addEventListener('keydown', leakedListener)
+      fireEvent.keyDown(document, { keyCode: 37 }) // Left must be blocked
+      fireEvent.keyDown(document, { keyCode: 13 }) // Enter must be blocked
+      document.removeEventListener('keydown', leakedListener)
+
+      expect(leakedListener).not.toHaveBeenCalled()
+      expect(document.querySelector('.side-menu.expanded')).toBeNull()
     })
   })
 

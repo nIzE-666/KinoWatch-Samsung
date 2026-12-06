@@ -166,6 +166,25 @@ describe('PlayerScreen', () => {
       renderWithI18n(<PlayerScreen {...mockProps} files={files} initialQuality="1080p" />)
       expect(screen.getByText('1080p')).toBeDefined()
     })
+
+    it('highlights quality with .quality-focused on Up/Down and applies only on OK even when preferHttp is false', () => {
+      const files = [
+        { quality: '1080p', url: { hls: 'https://example.com/1080.m3u8' } },
+        { quality: '720p', url: { hls: 'https://example.com/720.m3u8' } }
+      ]
+      renderWithI18n(<PlayerScreen {...mockProps} url="https://example.com/1080.m3u8" files={files} initialQuality="1080p" />)
+
+      const video = document.querySelector('.player-video') as HTMLVideoElement
+      fireEvent.keyDown(document, { keyCode: 403 }) // RED opens quality panel
+      fireEvent.keyDown(document, { keyCode: 40 }) // DOWN highlights 720p without reloading
+
+      expect(video.src).toBe('https://example.com/1080.m3u8')
+      const focusedItem = document.querySelector('.player-panel-item.quality-focused')
+      expect(focusedItem?.textContent).toBe('720p')
+
+      fireEvent.keyDown(document, { keyCode: 13 }) // ENTER applies 720p
+      expect(video.src).toBe('https://example.com/720.m3u8')
+    })
   })
 
   describe('audio tracks', () => {

@@ -52,25 +52,38 @@ export function useDecodedImage(url: string | null): DecodedImageState {
     let img: HTMLImageElement | null = null
     let retryTimer = 0
 
+    const detachCurrent = () => {
+      if (img) {
+        img.onload = null
+        img.onerror = null
+        img = null
+      }
+    }
+
     const finish = (image: HTMLImageElement | null) => {
       if (disposed) return
       disposed = true
+      window.clearTimeout(safetyTimer)
+      window.clearTimeout(retryTimer)
+      detachCurrent()
       setState({ image, ready: true, hasImage: Boolean(image) })
     }
 
     const start = () => {
-      img = new Image()
-      img.onload = () => {
-        const loaded = img
-        if (disposed || !loaded) return
-        if (typeof loaded.decode === 'function') {
-          loaded.decode().then(() => finish(loaded)).catch(() => finish(loaded))
+      detachCurrent()
+      const currentImg = new Image()
+      img = currentImg
+      currentImg.onload = () => {
+        if (disposed || img !== currentImg) return
+        if (typeof currentImg.decode === 'function') {
+          currentImg.decode().then(() => finish(currentImg)).catch(() => finish(currentImg))
         } else {
-          finish(loaded)
+          finish(currentImg)
         }
       }
-      img.onerror = () => {
-        if (disposed) return
+      currentImg.onerror = () => {
+        if (disposed || img !== currentImg) return
+        detachCurrent()
         if (retries >= MAX_RETRIES) {
           finish(null)
           return
@@ -78,7 +91,7 @@ export function useDecodedImage(url: string | null): DecodedImageState {
         retries += 1
         retryTimer = window.setTimeout(start, RETRY_DELAY_MS)
       }
-      img.src = url
+      currentImg.src = url
     }
 
     start()
@@ -89,10 +102,7 @@ export function useDecodedImage(url: string | null): DecodedImageState {
       disposed = true
       window.clearTimeout(safetyTimer)
       window.clearTimeout(retryTimer)
-      if (img) {
-        img.onload = null
-        img.onerror = null
-      }
+      detachCurrent()
     }
   }, [url])
 

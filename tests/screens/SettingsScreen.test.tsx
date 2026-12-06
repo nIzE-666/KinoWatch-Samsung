@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, cleanup } from '@testing-library/preact'
+import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/preact'
 import { h } from 'preact'
 import { SettingsScreen } from '../../src/screens/SettingsScreen'
 import { I18nProvider } from '../../src/i18n/context'
@@ -131,6 +131,18 @@ describe('SettingsScreen', () => {
         const settingsScreen = document.querySelector('.settings-screen')
         expect(settingsScreen).toBeDefined()
       })
+    })
+
+    it('keeps Left and Back active to reach menu while loading', () => {
+      vi.mocked(kinopub.getDeviceInfo).mockImplementationOnce(() => new Promise(() => {}))
+
+      renderWithI18n(
+        <SettingsScreen onNavigateToMenu={mockNavigateToMenu} isActive={true} />
+      )
+
+      fireEvent.keyDown(document, { keyCode: 37 }) // Left
+      fireEvent.keyDown(document, { keyCode: 10009 }) // Tizen Back
+      expect(mockNavigateToMenu).toHaveBeenCalledTimes(2)
     })
   })
 })

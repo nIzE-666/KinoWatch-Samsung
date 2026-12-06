@@ -266,7 +266,8 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       onRed: () => { void sortCollectionsAz() },
       onGreen: () => { void shuffleCollections() },
       onYellow: jumpByPage,
-      onBlue: jumpToTop
+      onBlue: jumpToTop,
+      onBack: onNavigateToMenu
     }
   }, [
     collections,

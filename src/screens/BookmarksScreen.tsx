@@ -242,6 +242,12 @@ export function BookmarksScreen({
     }
   }, [selectedFolder, items, focusedIndex, actionLoading])
 
+  useEffect(() => {
+    if (showCreateDialog && dialogFocusIndex !== 0) {
+      folderInputRef.current?.blur()
+    }
+  }, [showCreateDialog, dialogFocusIndex])
+
   const foldersHandlers = useMemo(() => {
     if (showCreateDialog) {
       return {
@@ -276,6 +282,7 @@ export function BookmarksScreen({
 
     return {
       onLeft: onNavigateToMenu,
+      onBack: onNavigateToMenu,
       onUp: () => {
         setScrollWithFocus(true)
         setFocusedIndex(prev => Math.max(0, prev - 1))

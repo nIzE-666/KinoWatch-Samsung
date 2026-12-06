@@ -268,5 +268,63 @@ describe('SearchScreen', () => {
       expect(screen.getByText('Newer Result')).toBeDefined()
       expect(screen.queryByText('Stale Result')).toBeNull()
     })
+
+    it('skips hidden Type filter when contentTypes is empty, preserves grid while refreshing, and supports Retry on error', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      type SearchRes = { items: kinopub.MovieItem[]; pagination: kinopub.Pagination }
+      const itemA = {
+        id: 101, title: 'Existing Movie', type: 'movie', year: 2024, plot: '',
+        posters: { small: '', medium: '', big: '' }, rating: 0, imdbRating: 0,
+        kinopoiskRating: 0, ratingPercentage: 0, quality: 0, views: 0
+      }
+
+      let resolveSecond!: (val: SearchRes) => void
+      vi.mocked(kinopub.searchItems)
+        .mockResolvedValueOnce({ items: [itemA], pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 } })
+        .mockImplementationOnce(() => new Promise(r => { resolveSecond = r }))
+
+      renderWithI18n(<SearchScreen {...mockProps} initialQuery="ex" />)
+
+      await waitFor(() => {
+        expect(screen.getByText('Existing Movie')).toBeDefined()
+      })
+
+      // Navigate up to query then right: since contentTypes is empty, must skip hidden Type and focus Field button.
+      fireEvent.keyDown(document, { keyCode: 38 }) // results -> query
+      fireEvent.keyDown(document, { keyCode: 39 }) // query -> field filter
+      await waitFor(() => {
+        const focusedFilter = document.querySelector('.search-filter-button.focused')
+        expect(focusedFilter).not.toBeNull()
+        expect(focusedFilter?.textContent).toContain('Search in')
+      })
+
+      // Trigger a refresh query while results exist: old grid stays mounted with inline spinner.
+      const input = document.querySelector('.search-query-input') as HTMLInputElement
+      fireEvent.input(input, { target: { value: 'existing' } })
+      await waitFor(() => {
+        expect(kinopub.searchItems).toHaveBeenCalledTimes(2)
+        expect(document.querySelector('.search-loading-indicator')).not.toBeNull()
+        expect(screen.getByText('Existing Movie')).toBeDefined()
+      })
+      resolveSecond({ items: [itemA], pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 } })
+
+      // Error state shows Retry button usable via remote Enter.
+      vi.mocked(kinopub.searchItems)
+        .mockRejectedValueOnce(new Error('Network down'))
+        .mockResolvedValueOnce({ items: [itemA], pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 } })
+
+      fireEvent.input(input, { target: { value: 'fail' } })
+      await waitFor(() => {
+        expect(document.querySelector('.search-error')).not.toBeNull()
+      })
+
+      fireEvent.keyDown(document, { keyCode: 40 }) // field -> query
+      fireEvent.keyDown(document, { keyCode: 40 }) // query -> retry button
+      fireEvent.keyDown(document, { keyCode: 13 }) // enter retries search
+      await waitFor(() => {
+        expect(screen.getByText('Existing Movie')).toBeDefined()
+        expect(document.querySelector('.search-error')).toBeNull()
+      })
+    })
   })
 })

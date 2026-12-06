@@ -17,6 +17,8 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
   const [loading, setLoading] = useState(true)
   const [user, setUser] = useState<User | null>(null)
   const [focusedIndex, setFocusedIndex] = useState(0)
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
+  const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
 
   useEffect(() => {
     async function loadUser() {
@@ -32,17 +34,48 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
     loadUser()
   }, [])
 
-  const handlers = useMemo(() => ({
-    onLeft: onNavigateToMenu,
-    onBack: onNavigateToMenu,
-    onUp: () => setFocusedIndex(0),
-    onDown: () => setFocusedIndex(0),
-    onEnter: () => {
-      if (focusedIndex === 0) {
-        onLogout()
+  const openLogoutConfirm = () => {
+    setConfirmFocusIndex(0)
+    setShowLogoutConfirm(true)
+  }
+
+  const handlers = useMemo(() => {
+    if (loading) {
+      return {
+        onLeft: onNavigateToMenu,
+        onBack: onNavigateToMenu
       }
     }
-  }), [focusedIndex, onNavigateToMenu, onLogout])
+
+    if (showLogoutConfirm) {
+      return {
+        onLeft: () => setConfirmFocusIndex(0),
+        onRight: () => setConfirmFocusIndex(1),
+        onBack: () => setShowLogoutConfirm(false),
+        onEnter: () => {
+          if (confirmFocusIndex === 0) {
+            setShowLogoutConfirm(false)
+          } else {
+            setShowLogoutConfirm(false)
+            onLogout()
+          }
+        }
+      }
+    }
+
+    return {
+      onLeft: onNavigateToMenu,
+      onBack: onNavigateToMenu,
+      onUp: () => setFocusedIndex(0),
+      onDown: () => setFocusedIndex(0),
+      onEnter: () => {
+        if (focusedIndex === 0) {
+          setConfirmFocusIndex(0)
+          setShowLogoutConfirm(true)
+        }
+      }
+    }
+  }, [loading, showLogoutConfirm, confirmFocusIndex, focusedIndex, onNavigateToMenu, onLogout])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -103,12 +136,43 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
 
       <div class="user-actions">
         <button
-          class={`user-logout-button ${focusedIndex === 0 ? 'focused' : ''}`}
-          onClick={onLogout}
+          type="button"
+          class={`user-logout-button ${focusedIndex === 0 && !showLogoutConfirm ? 'focused' : ''}`}
+          onClick={openLogoutConfirm}
         >
           {t.logout}
         </button>
       </div>
+
+      {showLogoutConfirm && (
+        <div class="user-dialog-overlay" role="dialog" aria-modal="true">
+          <div class="user-dialog">
+            <h2 class="user-dialog-title">{t.logout}</h2>
+            <p class="user-dialog-message">{t.confirmLogout}</p>
+            <div class="user-dialog-buttons">
+              <button
+                type="button"
+                class={`user-dialog-button ${confirmFocusIndex === 0 ? 'focused' : ''}`}
+                onMouseEnter={() => setConfirmFocusIndex(0)}
+                onClick={() => setShowLogoutConfirm(false)}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 1 ? 'focused' : ''}`}
+                onMouseEnter={() => setConfirmFocusIndex(1)}
+                onClick={() => {
+                  setShowLogoutConfirm(false)
+                  onLogout()
+                }}
+              >
+                {t.logout}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -33,7 +33,7 @@ export function VirtualGrid<T>({
   focusedIndex,
   itemsPerRow,
   itemHeight = 420,
-  renderBuffer = 48,
+  renderBuffer = 24,
   renderItem,
   getItemKey,
   containerClass = 'category-grid',

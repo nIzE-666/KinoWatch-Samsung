@@ -10,11 +10,12 @@ vi.mock('../../src/screens/SamsungPlayerScreen', () => ({
 }))
 
 describe('Samsung MP4 compatibility player', () => {
-  const files = [{ quality: '720p', url: { http: 'https://example.test/720.mp4', hls: 'https://example.test/720.m3u8' } }]
+  const mp4OnlyFiles = [{ quality: '720p', url: { http: 'https://example.test/720.mp4' } }]
+  const hlsAndMp4Files = [{ quality: '720p', url: { http: 'https://example.test/720.mp4', hls: 'https://example.test/720.m3u8' } }]
   const onBack = vi.fn()
   const open = vi.fn()
-  const mount = () => render(<I18nProvider><SamsungPlaybackScreen url={files[0].url.hls}
-    files={files} initialQuality="720p" startTime={78} mediaId={77} title="Test"
+  const mount = () => render(<I18nProvider><SamsungPlaybackScreen url={mp4OnlyFiles[0].url.http}
+    files={mp4OnlyFiles} initialQuality="720p" startTime={78} mediaId={77} title="Test"
     onBack={onBack} /></I18nProvider>)
   beforeEach(() => {
     vi.clearAllMocks()
@@ -26,7 +27,7 @@ describe('Samsung MP4 compatibility player', () => {
   })
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
-  it('uses the media element without entering AVPlay and restores position on metadata', () => {
+  it('uses the media element for MP4-only streams without entering AVPlay and restores position on metadata', () => {
     mount()
     const video = document.querySelector('video')!
     expect(video.src).toBe('https://example.test/720.mp4')
@@ -34,12 +35,26 @@ describe('Samsung MP4 compatibility player', () => {
     expect(video.currentTime).toBe(78)
     expect(open).not.toHaveBeenCalled()
   })
-  it('routes AVC HLS4 to AVPlay before the problematic progressive MP4', () => {
-    render(<I18nProvider><SamsungPlaybackScreen url={files[0].url.hls}
-      files={[{ quality: '720p', url: { ...files[0].url, hls4: 'https://example.test/avc4.m3u8' } }]}
+  it('routes HLS4, HLS2, and classic HLS to AVPlay before falling back to progressive MP4', () => {
+    const { unmount } = render(<I18nProvider><SamsungPlaybackScreen url={hlsAndMp4Files[0].url.hls}
+      files={[{ quality: '720p', url: { ...hlsAndMp4Files[0].url, hls4: 'https://example.test/avc4.m3u8' } }]}
       initialQuality="720p" title="Test" onBack={onBack} /></I18nProvider>)
     expect(document.querySelector('video')).toBeNull()
     expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/avc4.m3u8')
+    unmount()
+
+    const view2 = render(<I18nProvider><SamsungPlaybackScreen url={hlsAndMp4Files[0].url.hls}
+      files={[{ quality: '720p', url: { ...hlsAndMp4Files[0].url, hls2: 'https://example.test/avc2.m3u8' } }]}
+      initialQuality="720p" title="Test" onBack={onBack} /></I18nProvider>)
+    expect(document.querySelector('video')).toBeNull()
+    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/avc2.m3u8')
+    view2.unmount()
+
+    render(<I18nProvider><SamsungPlaybackScreen url={hlsAndMp4Files[0].url.hls}
+      files={hlsAndMp4Files}
+      initialQuality="720p" title="Test" onBack={onBack} /></I18nProvider>)
+    expect(document.querySelector('video')).toBeNull()
+    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/720.m3u8')
   })
   it('refreshes a dropped MP4 and preserves playback time', async () => {
     mount()
@@ -74,8 +89,8 @@ describe('Samsung MP4 compatibility player', () => {
     expect(onBack).toHaveBeenCalledOnce()
   })
   it('keeps MP4 quality navigation pending until OK', () => {
-    render(<I18nProvider><SamsungPlaybackScreen url={files[0].url.hls}
-      files={[{ quality: '1080p', url: { http: 'https://example.test/1080.mp4' } }, ...files]}
+    render(<I18nProvider><SamsungPlaybackScreen url={mp4OnlyFiles[0].url.http}
+      files={[{ quality: '1080p', url: { http: 'https://example.test/1080.mp4' } }, ...mp4OnlyFiles]}
       initialQuality="720p" title="Test" onBack={onBack} /></I18nProvider>)
     const video = document.querySelector('video')!
     Object.defineProperty(video, 'duration', { value: 300 })

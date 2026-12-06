@@ -172,17 +172,19 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     if (item.type === 'action' && item.id === 'applyRecommended') {
       setSaving(true)
       setStatusMessage(null)
-      applyPreferredDeviceDefaults(true)
-        .then(async () => {
+      void (async () => {
+        try {
+          await applyPreferredDeviceDefaults(true)
           const deviceInfo = await getDeviceInfo()
           setDeviceId(deviceInfo.id)
           setSettings(deviceInfo.settings)
           setStatusMessage(t.recommendedSettingsApplied)
-        })
-        .catch(err => {
+        } catch (err) {
           if (import.meta.env.DEV) console.error('applyPreferredDeviceDefaults failed:', err)
-        })
-        .finally(() => setSaving(false))
+        } finally {
+          setSaving(false)
+        }
+      })()
       return
     }
     if (item.type === 'toggle' && item.id === 'showContinueWatching') {
@@ -253,7 +255,12 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
   }, [expandedSelect, focusedCol, focusedRow, columns, onNavigateToMenu, handleSelectOption, handleActivateItem])
 
-  useKeyboardNavigation(handlers, isActive && !loading)
+  const loadingHandlers = useMemo(() => ({
+    onLeft: onNavigateToMenu,
+    onBack: onNavigateToMenu
+  }), [onNavigateToMenu])
+
+  useKeyboardNavigation(loading ? loadingHandlers : handlers, isActive)
 
   const getSelectedOption = (key: string): SelectOption | undefined => {
     const options = getSelectOptions(key)

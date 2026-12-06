@@ -3,7 +3,7 @@ import { searchItems, getContentTypes, MovieItem, ContentType } from '../api/kin
 import { getContentTypesCache, saveContentTypesCache } from '../storage'
 import { MovieCard } from '../components/MovieCard'
 import { useKeyboardNavigation, useScrollToFocused, useGridLayout, createGridNavigationHandlers } from '../hooks'
-import { LoadingState } from '../components/LoadingSpinner'
+import { LoadingState, LoadingSpinner } from '../components/LoadingSpinner'
 import { useI18n } from '../i18n'
 import { MovieSortMode, sortMovieItems } from '../utils/sortMovies'
 import '../styles/search.css'
@@ -48,7 +48,7 @@ interface SearchScreenProps {
   onFocusChange?: (index: number) => void
 }
 
-type FocusArea = 'query' | 'filter' | 'field' | 'results'
+type FocusArea = 'query' | 'filter' | 'field' | 'results' | 'retry'
 type FilterTarget = 'type' | 'field'
 
 const SEARCH_FIELDS: { id: SearchField; labelKey: 'searchFieldAny' | 'searchFieldTitle' | 'searchFieldActor' | 'searchFieldDirector' }[] = [
@@ -98,6 +98,7 @@ export function SearchScreen({
   const [results, setResults] = useState<MovieItem[]>([])
   const [sortMode, setSortMode] = useState<MovieSortMode>('default')
   const [loading, setLoading] = useState(false)
+  const [searchFailed, setSearchFailed] = useState(false)
   const [focusArea, setFocusArea] = useState<FocusArea>(resolved.query.trim().length >= 2 ? 'results' : 'query')
   const [resultIndex, setResultIndex] = useState(initialFocusIndex)
   const [hasSearched, setHasSearched] = useState(false)
@@ -206,12 +207,14 @@ export function SearchScreen({
     if (!searchQuery.trim()) {
       setResults([])
       setHasSearched(false)
+      setSearchFailed(false)
       setLoading(false)
       return
     }
 
     setLoading(true)
     setHasSearched(true)
+    setSearchFailed(false)
     try {
       const response = await searchItems({
         q: searchQuery,
@@ -221,6 +224,7 @@ export function SearchScreen({
       })
       if (requestIdRef.current !== requestId) return
       setResults(response.items)
+      setSearchFailed(false)
       setResultIndex(prev => {
         if (response.items.length === 0) return 0
         return Math.min(prev, response.items.length - 1)
@@ -229,12 +233,22 @@ export function SearchScreen({
       if (requestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Search failed:', err)
       setResults([])
+      setSearchFailed(true)
+      if (focusAreaRef.current === 'results') {
+        setFocusArea('retry')
+      }
     } finally {
       if (requestIdRef.current === requestId) {
         setLoading(false)
       }
     }
   }, [])
+
+  const retrySearch = useCallback(() => {
+    if (query.trim().length >= 2) {
+      void performSearch(query, selectedType, searchField)
+    }
+  }, [query, selectedType, searchField, performSearch])
 
   useEffect(() => {
     if (searchTimeoutRef.current) {
@@ -250,6 +264,7 @@ export function SearchScreen({
     } else {
       requestIdRef.current += 1
       setLoading(false)
+      setSearchFailed(false)
       setResults([])
       setHasSearched(false)
     }
@@ -285,6 +300,15 @@ export function SearchScreen({
     }
   }, [displayedResults.length, setResultsSort])
 
+  const hasTypeFilter = contentTypes.length > 0
+
+  useEffect(() => {
+    if (!hasTypeFilter && focusArea === 'filter') {
+      setFocusArea('field')
+      setActiveFilter('field')
+    }
+  }, [hasTypeFilter, focusArea])
+
   const handlers = useMemo(() => {
     const inFilterBar = focusArea === 'filter' || focusArea === 'field'
 
@@ -310,7 +334,7 @@ export function SearchScreen({
       return {
         onBack: onBack,
         onLeft: () => {
-          if (focusArea === 'field') {
+          if (focusArea === 'field' && hasTypeFilter) {
             setFocusArea('filter')
             setActiveFilter('type')
           } else {
@@ -335,7 +359,25 @@ export function SearchScreen({
       }
     }
 
+    if (focusArea === 'retry') {
+      return {
+        onLeft: onNavigateToMenu,
+        onUp: () => setFocusArea('query'),
+        onEnter: retrySearch,
+        onBack: exitDirectlyOnBack ? onBack : () => setFocusArea('query')
+      }
+    }
+
     if (focusArea === 'query') {
+      const moveToFirstFilter = () => {
+        if (hasTypeFilter) {
+          leaveQueryForNavigation('filter')
+          setActiveFilter('type')
+        } else {
+          leaveQueryForNavigation('field')
+          setActiveFilter('field')
+        }
+      }
       return {
         onBack: () => {
           if (exitDirectlyOnBack) {
@@ -350,16 +392,12 @@ export function SearchScreen({
           onBack()
         },
         onLeft: onNavigateToMenu,
-        onRight: () => {
-          leaveQueryForNavigation('filter')
-          setActiveFilter('type')
-        },
-        onUp: () => {
-          leaveQueryForNavigation('filter')
-          setActiveFilter('type')
-        },
+        onRight: moveToFirstFilter,
+        onUp: moveToFirstFilter,
         onDown: () => {
-          if (displayedResults.length > 0) {
+          if (searchFailed && !loading) {
+            leaveQueryForNavigation('retry')
+          } else if (displayedResults.length > 0) {
             leaveQueryForNavigation('results')
             setResultIndex(0)
           }
@@ -392,7 +430,7 @@ export function SearchScreen({
       onBack: exitDirectlyOnBack ? onBack : () => setFocusArea('query'),
       ...sortColorHandlers
     }
-  }, [focusArea, displayedResults, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
+  }, [focusArea, hasTypeFilter, searchFailed, loading, retrySearch, displayedResults, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -461,10 +499,16 @@ export function SearchScreen({
               if (!value) {
                 setResults([])
                 setHasSearched(false)
+                setSearchFailed(false)
               }
             }}
             onFocus={() => setFocusArea('query')}
           />
+          {loading && (
+            <div class="search-loading-indicator" role="status" aria-label={t.loading}>
+              <LoadingSpinner size="sm" />
+            </div>
+          )}
         </div>
         <div class="search-filters">
           {contentTypes.length > 0 && (
@@ -522,7 +566,7 @@ export function SearchScreen({
             )}
           </div>
         </div>
-        {!loading && displayedResults.length > 0 && (
+        {displayedResults.length > 0 && (
           <div class="collections-toolbar collections-toolbar--inline search-sort">
             <span class="collections-sort-label">{t.sort}</span>
             <button
@@ -546,17 +590,31 @@ export function SearchScreen({
       </div>
 
       <div class="search-results" ref={resultsContainerRef}>
-        {loading && (
+        {loading && displayedResults.length === 0 && (
           <LoadingState />
         )}
 
-        {!loading && hasSearched && results.length === 0 && (
+        {!loading && searchFailed && (
+          <div class="search-error" role="alert">
+            <span class="error-message">{t.errorLoading}</span>
+            <button
+              type="button"
+              class={`error-retry-button ${focusArea === 'retry' ? 'focused' : ''}`}
+              onMouseEnter={() => setFocusArea('retry')}
+              onClick={retrySearch}
+            >
+              {t.retry}
+            </button>
+          </div>
+        )}
+
+        {!loading && !searchFailed && hasSearched && results.length === 0 && (
           <div class="search-empty">
             <span>{t.searchNoResults}</span>
           </div>
         )}
 
-        {!loading && displayedResults.length > 0 && (
+        {displayedResults.length > 0 && (
           <div
             class="search-results-grid"
             style={{ '--card-width': `${cardWidth > 0 ? cardWidth : 240}px` } as Record<string, string>}
@@ -575,7 +633,7 @@ export function SearchScreen({
           </div>
         )}
 
-        {!loading && !hasSearched && (
+        {!loading && !searchFailed && !hasSearched && (
           <div class="search-hint">
             <span>{t.searchHint}</span>
           </div>

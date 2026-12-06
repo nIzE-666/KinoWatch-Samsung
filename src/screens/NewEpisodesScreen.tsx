@@ -68,24 +68,32 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     }
   }, [])
 
-  const handlers = useMemo(() => createGridNavigationHandlers({
-    itemCount: items.length,
-    itemsPerRow,
-    focusedIndex,
-    setFocusedIndex: (index) => {
-      setScrollWithFocus(true)
-      setFocusedIndex(index)
-    },
-    onSelect: (index) => {
-      const item = items[index]
-      if (item) {
-        onSelectItem(item.id, cardMeta.get(item.id) || watchingToMovieItem(item))
-      }
-    },
-    onLeftEdge: onNavigateToMenu
+  const handlers = useMemo(() => ({
+    ...createGridNavigationHandlers({
+      itemCount: items.length,
+      itemsPerRow,
+      focusedIndex,
+      setFocusedIndex: (index) => {
+        setScrollWithFocus(true)
+        setFocusedIndex(index)
+      },
+      onSelect: (index) => {
+        const item = items[index]
+        if (item) {
+          onSelectItem(item.id, cardMeta.get(item.id) || watchingToMovieItem(item))
+        }
+      },
+      onLeftEdge: onNavigateToMenu
+    }),
+    onBack: onNavigateToMenu
   }), [items, focusedIndex, onNavigateToMenu, onSelectItem, itemsPerRow, cardMeta])
 
-  useKeyboardNavigation(handlers, isActive && !loading)
+  const loadingHandlers = useMemo(() => ({
+    onLeft: onNavigateToMenu,
+    onBack: onNavigateToMenu
+  }), [onNavigateToMenu])
+
+  useKeyboardNavigation(loading ? loadingHandlers : handlers, isActive)
 
   const itemsRef = useRef(items)
   itemsRef.current = items

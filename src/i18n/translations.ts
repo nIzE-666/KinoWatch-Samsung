@@ -119,6 +119,7 @@ export interface Translations {
   expires: string
   daysLeft: string
   logout: string
+  confirmLogout: string
 
   // Auth
   authTitle: string
@@ -341,6 +342,7 @@ const en: Translations = {
   expires: 'Expires',
   daysLeft: 'days left',
   logout: 'Logout',
+  confirmLogout: 'Are you sure you want to log out?',
 
   authTitle: 'Sign In',
   authInstructions: 'To sign in, visit:',
@@ -550,6 +552,7 @@ const ru: Translations = {
   expires: 'Истекает',
   daysLeft: 'дней осталось',
   logout: 'Выйти',
+  confirmLogout: 'Выйти из аккаунта?',
 
   authTitle: 'Вход',
   authInstructions: 'Для входа перейдите на:',
@@ -759,6 +762,7 @@ const de: Translations = {
   expires: 'Läuft ab',
   daysLeft: 'Tage übrig',
   logout: 'Abmelden',
+  confirmLogout: 'Möchten Sie sich wirklich abmelden?',
 
   authTitle: 'Anmelden',
   authInstructions: 'Zum Anmelden besuchen Sie:',
@@ -968,6 +972,7 @@ const uk: Translations = {
   expires: 'Закінчується',
   daysLeft: 'днів залишилось',
   logout: 'Вийти',
+  confirmLogout: 'Вийти з акаунта?',
 
   authTitle: 'Вхід',
   authInstructions: 'Для входу перейдіть на:',

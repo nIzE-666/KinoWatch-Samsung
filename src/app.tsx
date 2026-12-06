@@ -23,7 +23,8 @@ import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
 import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, ReturnToState } from './storage'
 import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem } from './api/kinopub'
-import { applyPreferredDeviceDefaultsOnce } from './preferredDefaults'
+import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
+import { invalidateCache } from './api/cache'
 import { saveTokens } from './storage'
 import { launchNativePlayer, getStreamUrl, withHlsAudioIndex, getAvailableQualities } from './webos/player'
 import { platformBack } from './platform/service'
@@ -273,8 +274,33 @@ export function App() {
   }, [])
 
   const handleLogout = useCallback(() => {
+    playRequestIdRef.current += 1
+    playInFlightRef.current = false
+    screenFocusRef.current = {}
     clearTokens()
-    setState(prev => ({ ...prev, authenticated: false, itemId: null, seriesId: null, selectedMenuId: 'home' }))
+    clearReturnTo()
+    clearDeviceDefaultsApplied()
+    invalidateCache()
+    setState(prev => ({
+      ...prev,
+      authenticated: false,
+      selectedMenuId: 'home',
+      itemId: null,
+      itemPreview: null,
+      seriesId: null,
+      focusArea: 'content',
+      menuFocusIndex: 0,
+      returnToItemId: null,
+      returnToSeriesId: null,
+      player: null,
+      playerPreparing: false,
+      playbackError: null,
+      searchState: null,
+      navHistory: [],
+      categoryGenreId: null,
+      categoryFilters: null,
+      bookmarksState: null
+    }))
   }, [])
 
   useEffect(() => {
@@ -691,9 +717,9 @@ export function App() {
           playRequestIdRef.current += 1
           playInFlightRef.current = false
           setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
-          event.preventDefault()
-          event.stopImmediatePropagation()
         }
+        event.preventDefault()
+        event.stopImmediatePropagation()
         return
       }
       if (!stateRef.current.playbackError) return
@@ -851,6 +877,16 @@ export function App() {
 
   const PlaybackScreen = isTizen() && getLocalSettings().playerType === 'native' ? SamsungPlaybackScreen : PlayerScreen
 
+  const playbackErrorToast = state.playbackError ? (
+    <div
+      class="playback-error-toast"
+      role="alert"
+      onClick={() => setState(prev => ({ ...prev, playbackError: null }))}
+    >
+      <div class="playback-error-text">{state.playbackError}</div>
+    </div>
+  ) : null
+
   if (state.player) {
     return (
       <>
@@ -901,6 +937,7 @@ export function App() {
             <LoadingState size="lg" message={t.loading} className="loading-container-fullheight" />
           </div>
         )}
+        {playbackErrorToast}
       </>
     )
   }
@@ -1093,15 +1130,7 @@ export function App() {
           <LoadingState size="lg" message={t.loading} className="loading-container-fullheight" />
         </div>
       )}
-      {state.playbackError && (
-        <div
-          class="playback-error-toast"
-          role="alert"
-          onClick={() => setState(prev => ({ ...prev, playbackError: null }))}
-        >
-          <div class="playback-error-text">{state.playbackError}</div>
-        </div>
-      )}
+      {playbackErrorToast}
       <RemoteDebugOverlay />
     </>
   )

@@ -8,12 +8,23 @@ import { useI18n } from '../i18n'
 import { PlayerScreen, type PlayerProps } from './PlayerScreen'
 import { SamsungPlayerScreen } from './SamsungPlayerScreen'
 
-/** MP4 seek blocks AVPlay on the tested TV. Use the media element for MP4. */
+/** MP4 seek blocks AVPlay on the tested TV. Prefer HLS in AVPlay; use HTML video only for MP4-only streams. */
 export function SamsungPlaybackScreen(props: PlayerProps) {
   const { t } = useI18n()
   const quality = props.initialQuality || getAvailableQualities(props.files)[0]
-  const nativeHls4 = props.files?.find(file => file.quality === quality)?.url.hls4
-  const mp4 = props.files?.find(file => file.quality === quality)?.url.http
+  const selectedFile = props.files?.find(file => file.quality === quality)
+  const nativeHlsUrl = selectedFile?.url.hls4
+    || selectedFile?.url.hls2
+    || selectedFile?.url.hls
+    || (/\.m3u8(?:\?|$)/i.test(props.url) ? props.url : '')
+  const nativeStreamingType = selectedFile?.url.hls4
+    ? 'hls4'
+    : selectedFile?.url.hls2
+      ? 'hls2'
+      : selectedFile?.url.hls
+        ? 'hls'
+        : props.streamingType
+  const mp4 = selectedFile?.url.http
     || (/\.mp4(?:\?|$)/i.test(props.url) ? props.url : '')
   const [restart, setRestart] = useState<Partial<PlayerProps> & { count: number }>({ count: 0 })
   const [buffering, setBuffering] = useState(true)
@@ -29,7 +40,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   }, [props.url, props.mediaId])
 
   useEffect(() => {
-    if (!source || nativeHls4) return
+    if (!source || nativeHlsUrl) return
     const video = document.querySelector('.player-video') as HTMLVideoElement | null
     if (!video) return
     setBuffering(true)
@@ -85,10 +96,10 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       document.removeEventListener('visibilitychange', hidden)
       setScreensaver(true)
     }
-  }, [source, position, restart.count, restart.files, quality, nativeHls4])
+  }, [source, position, restart.count, restart.files, quality, nativeHlsUrl])
 
-  // AVC HLS4 avoids the progressive MP4 range/seek failure observed on this TV.
-  if (nativeHls4) return <SamsungPlayerScreen {...props} url={nativeHls4} streamingType="hls4" />
+  // Prefer HLS (hls4 -> hls2 -> hls -> .m3u8) in AVPlay before HTML MP4 fallback.
+  if (nativeHlsUrl) return <SamsungPlayerScreen {...props} url={nativeHlsUrl} streamingType={nativeStreamingType} />
   if (!source) return <SamsungPlayerScreen {...props} />
   return <>
     <PlayerScreen {...props} {...restart} key={`${props.url}:${restart.count}`}

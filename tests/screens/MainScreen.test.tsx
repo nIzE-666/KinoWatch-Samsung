@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, cleanup } from '@testing-library/preact'
+import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/preact'
 import { h } from 'preact'
 import { MainScreen } from '../../src/screens/MainScreen'
 import { I18nProvider } from '../../src/i18n/context'
@@ -146,7 +146,7 @@ describe('MainScreen', () => {
   })
 
   describe('error handling', () => {
-    it('handles API error gracefully', async () => {
+    it('handles API error gracefully and shows remote-navigable ErrorState with retry', async () => {
       vi.mocked(kinopub.getWatching).mockRejectedValue(new Error('API Error'))
       vi.mocked(kinopub.getItems).mockRejectedValue(new Error('API Error'))
       vi.mocked(kinopub.getFreshItems).mockRejectedValue(new Error('API Error'))
@@ -154,8 +154,53 @@ describe('MainScreen', () => {
       renderWithI18n(<MainScreen {...mockProps} />)
 
       await waitFor(() => {
-        const mainScreen = document.querySelector('.main-screen')
-        expect(mainScreen).toBeDefined()
+        expect(document.querySelector('.main-screen')).not.toBeNull()
+        expect(document.querySelector('.error-retry-button.focused')).not.toBeNull()
+      })
+
+      vi.mocked(kinopub.getWatching).mockResolvedValue([mockMovie])
+      await new Promise(resolve => setTimeout(resolve, 20))
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+
+      await waitFor(() => {
+        expect(document.querySelector('.rows-container')).not.toBeNull()
+      })
+    })
+
+    it('auto-shifts focus off empty shelf 0 and skips empty shelves on Up/Down', async () => {
+      const mockOnFocusChange = vi.fn()
+      const movieA = { ...mockMovie, id: 10, title: 'Popular A' }
+      const movieB = { ...mockMovie, id: 20, title: 'Series B' }
+
+      vi.mocked(kinopub.getWatching).mockResolvedValue([])
+      vi.mocked(kinopub.getItems).mockImplementation(async (params) => {
+        if (params?.type === 'movie') {
+          return { items: [movieA], pagination: { current: 1, total: 1, totalItems: 1, perpage: 20 } }
+        }
+        if (params?.type === 'serial') {
+          return { items: [movieB], pagination: { current: 1, total: 1, totalItems: 1, perpage: 20 } }
+        }
+        return emptyPage
+      })
+      vi.mocked(kinopub.getFreshItems).mockResolvedValue(emptyPage)
+
+      renderWithI18n(<MainScreen {...mockProps} onFocusChange={mockOnFocusChange} />)
+
+      // Row 0 (watching) is empty -> focus auto-shifts to Row 1 (popular-movies).
+      await waitFor(() => {
+        expect(mockOnFocusChange).toHaveBeenLastCalledWith(1, 0)
+      })
+
+      // Row 2 (fresh-movies) is empty -> Down from Row 1 skips Row 2 and lands on Row 3 (popular-series).
+      document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: KEY_CODES.DOWN, bubbles: true }))
+      await waitFor(() => {
+        expect(mockOnFocusChange).toHaveBeenLastCalledWith(3, 0)
+      })
+
+      // Up from Row 3 skips empty Row 2 back to Row 1.
+      document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: KEY_CODES.UP, bubbles: true }))
+      await waitFor(() => {
+        expect(mockOnFocusChange).toHaveBeenLastCalledWith(1, 0)
       })
     })
   })

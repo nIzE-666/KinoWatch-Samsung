@@ -4,6 +4,7 @@ import { getLocalSettings } from '../storage'
 import { MovieRow } from '../components/MovieRow'
 import { useKeyboardNavigation, useScrollToFocused, useWheelScroll } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
+import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
 import { Translations } from '../i18n/translations'
 import '../styles/main.css'
@@ -29,6 +30,7 @@ interface ContentRow {
   items: MovieItem[]
   loading: boolean
   loadingMore: boolean
+  failed?: boolean
   page: number
   hasMore: boolean
 }
@@ -122,15 +124,16 @@ export function MainScreen({
       items: [],
       loading: true,
       loadingMore: false,
+      failed: false,
       page: config.params?.page ?? 0,
       hasMore: !config.isWatching
     }))
   )
+  const [retryToken, setRetryToken] = useState(0)
   const [focusedRow, setFocusedRow] = useState(initialFocusRow)
   const [focusedCol, setFocusedCol] = useState(initialFocusCol)
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
-  const [error] = useState<string | null>(null)
   const rowsContainerRef = useRef<HTMLDivElement>(null)
   const rowsRef = useRef(rows)
   rowsRef.current = rows
@@ -178,7 +181,7 @@ export function MainScreen({
         }
         if (cancelled) return
         setRows(prev => prev.map((row, i) =>
-          i === index ? { ...row, items, loading: false, hasMore, page: config.params?.page ?? 0 } : row
+          i === index ? { ...row, items, loading: false, failed: false, hasMore, page: config.params?.page ?? 0 } : row
         ))
 
         if (watchingEnrichment) {
@@ -195,7 +198,7 @@ export function MainScreen({
         if (import.meta.env.DEV) console.error(`Failed to load ${config.titleKey}:`, err)
         if (cancelled) return
         setRows(prev => prev.map((row, i) =>
-          i === index ? { ...row, loading: false, hasMore: false } : row
+          i === index ? { ...row, loading: false, failed: true, hasMore: false } : row
         ))
       }
     }
@@ -236,7 +239,49 @@ export function MainScreen({
     return () => {
       cancelled = true
     }
+  }, [rowConfigs, retryToken])
+
+  const handleRetry = useCallback(() => {
+    setRows(rowConfigs.map(config => ({
+      ...config,
+      items: [],
+      loading: true,
+      loadingMore: false,
+      failed: false,
+      page: config.params?.page ?? 0,
+      hasMore: !config.isWatching
+    })))
+    setFocusedRow(0)
+    setFocusedCol(0)
+    setRetryToken(prev => prev + 1)
   }, [rowConfigs])
+
+  useEffect(() => {
+    const current = rows[focusedRow]
+    if (!current || current.loading || current.items.length > 0) return
+
+    let targetRow = -1
+    for (let i = focusedRow + 1; i < rows.length; i += 1) {
+      if (rows[i].loading || rows[i].items.length > 0) {
+        targetRow = i
+        break
+      }
+    }
+    if (targetRow < 0) {
+      for (let i = focusedRow - 1; i >= 0; i -= 1) {
+        if (rows[i].loading || rows[i].items.length > 0) {
+          targetRow = i
+          break
+        }
+      }
+    }
+    if (targetRow >= 0 && targetRow !== focusedRow) {
+      const targetLen = rows[targetRow].items.length
+      const rememberedCol = rowColMemory.current[targetRow] ?? 0
+      setFocusedRow(targetRow)
+      setFocusedCol(Math.min(rememberedCol, Math.max(0, targetLen - 1)))
+    }
+  }, [rows, focusedRow])
 
   const loadMoreForRow = useCallback(async (rowIndex: number) => {
     const row = rows[rowIndex]
@@ -317,25 +362,29 @@ export function MainScreen({
         }
       },
       onUp: () => {
-        if (focusedRow > 0) {
-          focusByKeyboard(() => {
-            const newRow = focusedRow - 1
-            const newRowItemCount = rows[newRow]?.items.length || 0
-            const rememberedCol = rowColMemory.current[newRow] ?? 0
-            setFocusedRow(newRow)
-            setFocusedCol(Math.min(rememberedCol, Math.max(0, newRowItemCount - 1)))
-          })
+        for (let newRow = focusedRow - 1; newRow >= 0; newRow -= 1) {
+          if (rows[newRow].loading || rows[newRow].items.length > 0) {
+            focusByKeyboard(() => {
+              const newRowItemCount = rows[newRow]?.items.length || 0
+              const rememberedCol = rowColMemory.current[newRow] ?? 0
+              setFocusedRow(newRow)
+              setFocusedCol(Math.min(rememberedCol, Math.max(0, newRowItemCount - 1)))
+            })
+            break
+          }
         }
       },
       onDown: () => {
-        if (focusedRow < rows.length - 1) {
-          focusByKeyboard(() => {
-            const newRow = focusedRow + 1
-            const newRowItemCount = rows[newRow]?.items.length || 0
-            const rememberedCol = rowColMemory.current[newRow] ?? 0
-            setFocusedRow(newRow)
-            setFocusedCol(Math.min(rememberedCol, Math.max(0, newRowItemCount - 1)))
-          })
+        for (let newRow = focusedRow + 1; newRow < rows.length; newRow += 1) {
+          if (rows[newRow].loading || rows[newRow].items.length > 0) {
+            focusByKeyboard(() => {
+              const newRowItemCount = rows[newRow]?.items.length || 0
+              const rememberedCol = rowColMemory.current[newRow] ?? 0
+              setFocusedRow(newRow)
+              setFocusedCol(Math.min(rememberedCol, Math.max(0, newRowItemCount - 1)))
+            })
+            break
+          }
         }
       },
       onEnter: () => {
@@ -348,22 +397,25 @@ export function MainScreen({
     }
   }, [focusedRow, focusedCol, rows, onBack, onSelectItem, onNavigateToMenu, focusByKeyboard, loadMoreForRow])
 
-  useKeyboardNavigation(handlers, isActive)
-
   const anyReady = rows.some(row => !row.loading)
+  const allDone = rows.every(row => !row.loading)
+  const allEmpty = allDone && rows.every(row => row.items.length === 0)
+  const anyFailed = rows.some(row => row.failed)
+
+  useKeyboardNavigation(handlers, isActive && !allEmpty)
 
   useScrollToFocused({
     containerRef: rowsContainerRef,
     focusedIndex: focusedRow,
     itemSelector: '[data-row]',
-    itemCount: anyReady ? rows.length : 0,
-    enabled: scrollWithFocus && anyReady
+    itemCount: anyReady && !allEmpty ? rows.length : 0,
+    enabled: scrollWithFocus && anyReady && !allEmpty
   })
 
   useWheelScroll({
     containerRef: rowsContainerRef,
     direction: 'vertical',
-    enabled: anyReady
+    enabled: anyReady && !allEmpty
   })
 
   if (!anyReady) {
@@ -374,13 +426,16 @@ export function MainScreen({
     )
   }
 
-  if (error) {
+  if (allEmpty) {
     return (
       <div class="main-screen">
-        <div class="main-error">
-          <span class="main-error-text">{error}</span>
-          <span>Press Back to logout</span>
-        </div>
+        <ErrorState
+          message={anyFailed ? t.errorLoading : t.errorNoItems}
+          onRetry={handleRetry}
+          onBack={onBack}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={isActive}
+        />
       </div>
     )
   }
