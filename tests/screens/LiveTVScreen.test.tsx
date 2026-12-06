@@ -194,20 +194,64 @@ describe('LiveTVScreen', () => {
   })
 
   describe('error handling', () => {
-    it('handles API error gracefully', async () => {
-      vi.mocked(kinopub.getTVChannels).mockRejectedValue(new Error('API Error'))
+    it('shows ErrorState with retry calling getTVChannels({ refresh: true }) on API error', async () => {
+      vi.mocked(kinopub.getTVChannels)
+        .mockRejectedValueOnce(new Error('API Error'))
+        .mockResolvedValueOnce([mockChannel])
 
       renderWithI18n(<LiveTVScreen {...mockProps} />)
 
       await waitFor(() => {
-        const screen = document.querySelector('.livetv-screen')
-        expect(screen).toBeDefined()
+        expect(document.querySelector('.livetv-screen')).not.toBeNull()
+        expect(document.querySelector('.error-retry-button.focused')).not.toBeNull()
+      })
+
+      ;(document.querySelector('.error-retry-button') as HTMLButtonElement).click()
+
+      await waitFor(() => {
+        expect(kinopub.getTVChannels).toHaveBeenCalledWith({ refresh: true })
+        expect(screen.getByText('Test Channel')).toBeDefined()
+      })
+    })
+
+    it('falls back to letter placeholder when channel logo fails to load', async () => {
+      vi.mocked(kinopub.getTVChannels).mockResolvedValue([mockChannel])
+
+      renderWithI18n(<LiveTVScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.livetv-logo')).not.toBeNull()
+      })
+
+      fireEvent.error(document.querySelector('.livetv-logo')!)
+
+      await waitFor(() => {
+        expect(document.querySelector('.livetv-logo')).toBeNull()
+        expect(document.querySelector('.livetv-logo-placeholder')?.textContent).toBe('T')
+      })
+    })
+
+    it('clamps initialFocusIndex to available channels and allows Left/Back while loading', async () => {
+      vi.mocked(kinopub.getTVChannels).mockImplementationOnce(() => new Promise(() => {}))
+      const { unmount } = renderWithI18n(<LiveTVScreen {...mockProps} />)
+      fireEvent.keyDown(document, { keyCode: 37 })
+      fireEvent.keyDown(document, { keyCode: 10009 })
+      expect(mockProps.onNavigateToMenu).toHaveBeenCalledTimes(2)
+      unmount()
+
+      vi.mocked(kinopub.getTVChannels).mockResolvedValueOnce([mockChannel, { ...mockChannel, id: 2, title: 'Second' }])
+      renderWithI18n(<LiveTVScreen {...mockProps} initialFocusIndex={99} />)
+
+      await waitFor(() => {
+        const cards = document.querySelectorAll('.livetv-card')
+        expect(cards).toHaveLength(2)
+        expect(cards[1].classList.contains('focused')).toBe(true)
       })
     })
   })
 
   describe('playback', () => {
-    it('plays channel via in-app player callback', async () => {
+    it('plays channel via in-app player callback with channel list and index', async () => {
       vi.mocked(kinopub.getTVChannels).mockResolvedValue([mockChannel])
 
       renderWithI18n(<LiveTVScreen {...mockProps} />)
@@ -217,7 +261,23 @@ describe('LiveTVScreen', () => {
       })
 
       ;(document.querySelector('.livetv-card') as HTMLElement).click()
-      expect(mockProps.onPlayChannel).toHaveBeenCalledWith(mockChannel.url, mockChannel.title)
+      expect(mockProps.onPlayChannel).toHaveBeenCalledWith(mockChannel, [mockChannel], 0)
+    })
+
+    it('shows notice toast instead of calling onPlayChannel when channel url is missing', async () => {
+      vi.mocked(kinopub.getTVChannels).mockResolvedValue([{ ...mockChannel, url: undefined }])
+
+      renderWithI18n(<LiveTVScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.livetv-card')).not.toBeNull()
+      })
+
+      fireEvent.click(document.querySelector('.livetv-card') as HTMLElement)
+      expect(mockProps.onPlayChannel).not.toHaveBeenCalled()
+      await waitFor(() => {
+        expect(document.querySelector('.livetv-notice')).not.toBeNull()
+      })
     })
   })
 })

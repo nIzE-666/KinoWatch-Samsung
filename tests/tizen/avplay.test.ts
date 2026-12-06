@@ -245,4 +245,43 @@ describe('Samsung AVPlay', () => {
     vi.mocked(api.seekTo).mockImplementationOnce((_ms, success) => success())
     await expect(player.seek(60)).resolves.toBe(true)
   })
+
+  it('applies live load options in IDLE without IS_LIVE property, detects live via GET_LIVE_DURATION, and forwards HTTP errors', async () => {
+    const onHttpError = vi.fn()
+    api.setBufferingParam = vi.fn()
+    api.setTimeoutForBuffering = vi.fn()
+    api.setStreamingProperty = vi.fn()
+    vi.mocked(api.getDuration).mockReturnValue(18000) // sliding live window
+    vi.mocked(api.getStreamingProperty).mockImplementation((prop) => {
+      if (prop === 'IS_LIVE') return '1'
+      if (prop === 'GET_LIVE_DURATION') return '1000|19000'
+      return ''
+    })
+    vi.mocked(api.getTotalTrackInfo).mockImplementation(() => { throw new Error('NoTracks') })
+    vi.mocked(api.setSilentSubtitle).mockImplementation(() => { throw new Error('NoSubs') })
+
+    const player = new SamsungAVPlayer(api, { ...events, onHttpError })
+    const result = player.load('https://example.test/live.m3u8', 0, false, 20000, {
+      isLive: true,
+      hardTimeoutMs: 35000,
+      bufferForPlaySec: 3,
+      bufferForResumeSec: 4,
+      bufferingTimeoutSec: 10,
+      adaptiveInfo: 'STARTBITRATE=AVERAGE'
+    })
+    listener.onevent?.('PLAYER_MSG_HTTP_ERROR_CODE', 'HTTP 403 Forbidden')
+    expect(onHttpError).toHaveBeenCalledWith(403)
+
+    prepare()
+    const media = await result
+    expect(media).toEqual({ duration: 18, tracks: [], live: true })
+    expect(api.setBufferingParam).toHaveBeenCalledWith('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', 3)
+    expect(api.setBufferingParam).toHaveBeenCalledWith('PLAYER_BUFFER_FOR_RESUME', 'PLAYER_BUFFER_SIZE_IN_SECOND', 4)
+    expect(api.setTimeoutForBuffering).toHaveBeenCalledWith(10)
+    expect(api.setStreamingProperty).toHaveBeenCalledWith('ADAPTIVE_INFO', 'STARTBITRATE=AVERAGE')
+    expect(api.setStreamingProperty).not.toHaveBeenCalledWith('IS_LIVE', expect.anything())
+
+    // Must reject seek when this.isLive is true even if getDuration() returns > 0.
+    await expect(player.seek(5)).rejects.toThrow('прямого эфира')
+  })
 })

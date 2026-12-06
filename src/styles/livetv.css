@@ -95,3 +95,30 @@
   color: #808080;
   font-size: 22px;
 }
+
+.livetv-current {
+  margin-top: 8px;
+  font-size: 16px;
+  color: #b3b3b3;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  width: 100%;
+}
+
+.livetv-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  z-index: 1200;
+  padding: 14px 28px;
+  border-radius: var(--radius-md);
+  background: rgba(20, 20, 20, 0.96);
+  border: 2px solid #e50914;
+  color: #ffffff;
+  font-size: 20px;
+  font-weight: 500;
+}

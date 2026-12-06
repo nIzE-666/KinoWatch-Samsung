@@ -34,6 +34,7 @@ import {
   getCountries,
   getContentTypes,
   getTVChannels,
+  refreshTVChannelUrl,
   setOnAuthError,
   isAuthFailure,
   TOKEN_CLOCK_SKEW_MS,
@@ -2611,13 +2612,26 @@ describe('kinopub API', () => {
       expect(result[0].logo).toBeUndefined()
     })
 
-    it('parses channels with stream and logos fields (actual API format)', async () => {
+    it('parses channels with stream, logos, name, currentTitle, and URL normalization', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         json: async () => ({
           channels: [
-            { id: 1, title: 'Match TV', name: 'matchtv', stream: 'http://stream.m3u8', logos: { s: 'http://small.png', m: 'http://medium.png' } },
-            { id: 2, name: 'Sport', stream: 'http://sport.m3u8', logos: { s: 'http://sport-logo.png' } }
+            {
+              id: 1,
+              title: 'Match TV',
+              name: 'matchtv',
+              current: 'Football Live',
+              stream: '  //cdn.example.com/match.m3u8?token=abc  ',
+              logos: { s: 'http://small.png', m: '//cdn.example.com/medium.png' }
+            },
+            {
+              id: 2,
+              name: 'Sport',
+              current: { title: 'Tennis Final' },
+              stream: { hls: 'http://sport.m3u8' },
+              logos: { s: 'http://sport-logo.png' }
+            }
           ]
         })
       })
@@ -2626,10 +2640,60 @@ describe('kinopub API', () => {
 
       expect(result).toHaveLength(2)
       expect(result[0].title).toBe('Match TV')
-      expect(result[0].url).toBe('http://stream.m3u8')
-      expect(result[0].logo).toBe('http://small.png')
+      expect(result[0].name).toBe('matchtv')
+      expect(result[0].currentTitle).toBe('Football Live')
+      expect(result[0].url).toBe('https://cdn.example.com/match.m3u8?token=abc')
+      expect(result[0].logo).toBe('https://cdn.example.com/medium.png')
       expect(result[1].title).toBe('Sport')
+      expect(result[1].currentTitle).toBe('Tennis Final')
       expect(result[1].url).toBe('http://sport.m3u8')
+      expect(result[1].logo).toBe('http://sport-logo.png')
+    })
+
+    it('supports refresh option and refreshTVChannelUrl without wiping catalog cache', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            items: [{ id: 10, title: 'News', stream: 'https://edge.test/old.m3u8' }]
+          })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            items: [{ id: 10, title: 'News', stream: 'https://edge.test/fresh.m3u8' }]
+          })
+        })
+
+      const initial = await getTVChannels()
+      expect(initial[0].url).toBe('https://edge.test/old.m3u8')
+
+      const refreshedUrl = await refreshTVChannelUrl(10)
+      expect(refreshedUrl).toBe('https://edge.test/fresh.m3u8')
+
+      // Subsequent cached call sees the refreshed list without hitting network again.
+      const cached = await getTVChannels()
+      expect(cached[0].url).toBe('https://edge.test/fresh.m3u8')
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+    })
+
+    it('invalidates tv cache when updateDeviceSettings succeeds', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ items: [{ id: 1, title: 'Ch1', stream: 'https://edge.test/v1.m3u8' }] })
+        })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({}) })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ items: [{ id: 1, title: 'Ch1', stream: 'https://edge.test/v2.m3u8' }] })
+        })
+
+      await getTVChannels()
+      await updateDeviceSettings(42, { streamingType: 1 })
+      const updated = await getTVChannels()
+      expect(updated[0].url).toBe('https://edge.test/v2.m3u8')
+      expect(mockFetch).toHaveBeenCalledTimes(3)
     })
 
     it('handles empty results', async () => {

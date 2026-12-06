@@ -28,3 +28,12 @@ export function streamCandidates(primary: string, files: VideoFile[], quality: s
   ].filter((url): url is string => !!url && /^https?:\/\//i.test(url))
   return Array.from(new Set([...hlsCandidates, ...fallbackCandidates]))
 }
+
+/** Validated live stream candidates without firmware-incompatible suffixes. */
+export function liveStreamCandidates(url: string): string[] {
+  const trimmed = (url || '').trim()
+  if (!trimmed) return []
+  const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+  if (!/^https?:\/\//i.test(normalized)) return []
+  return [normalized]
+}

@@ -9,8 +9,22 @@ export function isHlsPlaylistUrl(url: string): boolean {
 }
 
 /**
+ * Determine whether MSE/hls.js can handle a live stream URL.
+ * When `explicitLive` is true, allow any non-MP4 http(s) stream without
+ * requiring an explicit `.m3u8` path suffix.
+ */
+export function canUseLiveMseHls(url: string, explicitLive = false): boolean {
+  const trimmed = (url || '').trim()
+  if (!trimmed || !Hls.isSupported()) return false
+  if (explicitLive) {
+    return /^https?:\/\//i.test(trimmed) && !/\.mp4(?:\?|$)/i.test(trimmed)
+  }
+  return isHlsPlaylistUrl(trimmed)
+}
+
+/**
  * Live TV / trailers have no Kinopub multi-quality `files` list.
- * Native webOS HLS works for many channels; MSE is the fallback when it fails.
+ * Native HLS works for many channels; MSE is used directly or as fallback.
  */
 export function shouldPreferMseHls(url: string, filesLength: number): boolean {
   return filesLength === 0 && isHlsPlaylistUrl(url) && Hls.isSupported()
@@ -64,6 +78,7 @@ export function createLiveHls(): Hls {
     // Keep MediaSource duration infinite so the UI/player don't treat the
     // sliding live window (~20–40s) as a finished VOD that ends at 0:24.
     liveDurationInfinity: true,
+    backBufferLength: 30,
     maxBufferLength: 40,
     maxMaxBufferLength: 80,
     liveSyncDurationCount: 3,
@@ -71,6 +86,32 @@ export function createLiveHls(): Hls {
     manifestLoadingMaxRetry: 6,
     levelLoadingMaxRetry: 6,
     fragLoadingMaxRetry: 6
+  })
+}
+
+/** Live hls.js profile tuned for Samsung Tizen 5.5 (ARMv7 / Chromium 69). */
+export function createTizenLiveHls(): Hls {
+  return new Hls({
+    enableWorker: false,
+    lowLatencyMode: false,
+    startLevel: 0,
+    testBandwidth: false,
+    liveDurationInfinity: true,
+    backBufferLength: 15,
+    maxBufferLength: 15,
+    maxMaxBufferLength: 30,
+    maxBufferSize: 20 * 1000 * 1000,
+    liveSyncDurationCount: 3,
+    liveMaxLatencyDurationCount: 8,
+    manifestLoadingTimeOut: 12000,
+    manifestLoadingMaxRetry: 3,
+    manifestLoadingRetryDelay: 1000,
+    levelLoadingTimeOut: 12000,
+    levelLoadingMaxRetry: 3,
+    levelLoadingRetryDelay: 1000,
+    fragLoadingTimeOut: 15000,
+    fragLoadingMaxRetry: 3,
+    fragLoadingRetryDelay: 1000
   })
 }
 
@@ -94,6 +135,14 @@ function summarizeLevels(hls: Hls): string {
   }).join(' · ')
 }
 
+function safeHostOnly(url: string): string {
+  try {
+    return new URL(url).hostname || 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
 /** Human-readable lines for the TV overlay when live MSE stalls or fails. */
 export function collectLiveHlsDiagnostics(
   hls: Hls | null,
@@ -101,7 +150,7 @@ export function collectLiveHlsDiagnostics(
   options?: { lastError?: string | null; url?: string }
 ): string[] {
   const lines: string[] = [
-    'Native webOS HLS rejected this stream → hls.js (MSE) fallback',
+    'MSE / hls.js live playback diagnostics',
   ]
 
   if (video) {
@@ -128,11 +177,10 @@ export function collectLiveHlsDiagnostics(
 
   const url = options?.url
   if (url) {
-    const short = url.length > 96 ? `${url.slice(0, 96)}…` : url
-    lines.push(`URL: ${short}`)
+    lines.push(`Host: ${safeHostOnly(url)}`)
   }
 
-  lines.push('If PC plays this URL but TV stays black — likely codec/playlist limits on webOS')
+  lines.push('If PC plays this stream but TV stays black — likely codec/playlist limits on this TV')
   return lines
 }
 

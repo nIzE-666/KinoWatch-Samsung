@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { streamCandidates } from '../../src/tizen/streamCandidates'
+import { streamCandidates, liveStreamCandidates } from '../../src/tizen/streamCandidates'
 
 describe('Samsung format fallback', () => {
   it('prefers HLS streams before HTTP MP4 and keeps selected HLS audio', () => {
@@ -49,5 +49,12 @@ describe('Samsung format fallback', () => {
       'https://example.test/avc2.m3u8',
       'https://example.test/avc.mp4'
     ])
+  })
+
+  it('builds validated liveStreamCandidates without appending |COMPONENT=HLS', () => {
+    expect(liveStreamCandidates('  //cdn.test/live.m3u8?token=abc  ')).toEqual(['https://cdn.test/live.m3u8?token=abc'])
+    expect(liveStreamCandidates('https://cdn.test/live.m3u8')).toEqual(['https://cdn.test/live.m3u8'])
+    expect(liveStreamCandidates('file:///local.m3u8')).toEqual([])
+    expect(liveStreamCandidates('')).toEqual([])
   })
 })

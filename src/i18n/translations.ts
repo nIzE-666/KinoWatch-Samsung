@@ -176,6 +176,14 @@ export interface Translations {
   playerEndsAt: string
   playbackStartFailed: string
   exitPlayer: string
+  liveRefresh: string
+  liveChannels: string
+  liveEngine: string
+  liveChannelUnavailable: string
+  liveSwitchingEngine: string
+  liveRemoteHelp: string
+  liveStalled: string
+  liveStreamEnded: string
 
   // Bookmarks
   addToBookmarks: string
@@ -393,6 +401,14 @@ const en: Translations = {
   playerEndsAt: 'Ends at {time}',
   playbackStartFailed: 'Failed to start playback',
   exitPlayer: 'Exit Player',
+  liveRefresh: 'Refresh stream',
+  liveChannels: 'Channels',
+  liveEngine: 'Engine',
+  liveChannelUnavailable: 'Channel stream is unavailable',
+  liveSwitchingEngine: 'Switching player engine to {engine}…',
+  liveRemoteHelp: 'CH+/CH− · channels   OK · channel list   ↑ · controls   Back · exit',
+  liveStalled: 'Live stream stalled. Reconnecting…',
+  liveStreamEnded: 'Live stream interrupted. Reconnecting…',
 
   addToBookmarks: 'Add to Bookmarks',
   removeFromBookmarks: 'Remove from Bookmarks',
@@ -603,6 +619,14 @@ const ru: Translations = {
   playerEndsAt: 'Закончится в {time}',
   playbackStartFailed: 'Не удалось запустить воспроизведение',
   exitPlayer: 'Выйти из плеера',
+  liveRefresh: 'Обновить эфир',
+  liveChannels: 'Каналы',
+  liveEngine: 'Движок',
+  liveChannelUnavailable: 'Поток канала недоступен',
+  liveSwitchingEngine: 'Переключение движка на {engine}…',
+  liveRemoteHelp: 'CH+/CH− · каналы   OK · список   ↑ · управление   Назад · выход',
+  liveStalled: 'Эфир завис. Переподключение…',
+  liveStreamEnded: 'Трансляция прервалась. Переподключение…',
 
   addToBookmarks: 'Добавить в закладки',
   removeFromBookmarks: 'Удалить из закладок',
@@ -813,6 +837,14 @@ const de: Translations = {
   playerEndsAt: 'Endet um {time}',
   playbackStartFailed: 'Wiedergabe konnte nicht gestartet werden',
   exitPlayer: 'Player verlassen',
+  liveRefresh: 'Stream aktualisieren',
+  liveChannels: 'Sender',
+  liveEngine: 'Engine',
+  liveChannelUnavailable: 'Sender-Stream ist nicht verfügbar',
+  liveSwitchingEngine: 'Wechsle Player-Engine zu {engine}…',
+  liveRemoteHelp: 'CH+/CH− · Sender   OK · Senderliste   ↑ · Steuerung   Zurück · Beenden',
+  liveStalled: 'Live-Stream hängt. Verbinde neu…',
+  liveStreamEnded: 'Live-Stream unterbrochen. Verbinde neu…',
 
   addToBookmarks: 'Zu Lesezeichen hinzufügen',
   removeFromBookmarks: 'Aus Lesezeichen entfernen',
@@ -1023,6 +1055,14 @@ const uk: Translations = {
   playerEndsAt: 'Закінчиться о {time}',
   playbackStartFailed: 'Не вдалося запустити відтворення',
   exitPlayer: 'Вийти з плеєра',
+  liveRefresh: 'Оновити ефір',
+  liveChannels: 'Канали',
+  liveEngine: 'Рушій',
+  liveChannelUnavailable: 'Потік каналу недоступний',
+  liveSwitchingEngine: 'Перемикання рушія на {engine}…',
+  liveRemoteHelp: 'CH+/CH− · канали   OK · список   ↑ · керування   Назад · вихід',
+  liveStalled: 'Ефір завис. Перепідключення…',
+  liveStreamEnded: 'Трансляцію перервано. Перепідключення…',
 
   addToBookmarks: 'Додати до закладок',
   removeFromBookmarks: 'Видалити із закладок',

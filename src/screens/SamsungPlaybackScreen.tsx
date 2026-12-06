@@ -7,6 +7,7 @@ import { playerDiagnostic, probeManifest } from '../tizen/diagnostics'
 import { useI18n } from '../i18n'
 import { PlayerScreen, type PlayerProps } from './PlayerScreen'
 import { SamsungPlayerScreen } from './SamsungPlayerScreen'
+import { SamsungLivePlayerScreen } from './SamsungLivePlayerScreen'
 
 /** MP4 seek blocks AVPlay on the tested TV. Prefer HLS in AVPlay; use HTML video only for MP4-only streams. */
 export function SamsungPlaybackScreen(props: PlayerProps) {
@@ -40,7 +41,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   }, [props.url, props.mediaId])
 
   useEffect(() => {
-    if (!source || nativeHlsUrl) return
+    if (props.isLive || !source || nativeHlsUrl) return
     const video = document.querySelector('.player-video') as HTMLVideoElement | null
     if (!video) return
     setBuffering(true)
@@ -97,6 +98,21 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       setScreensaver(true)
     }
   }, [source, position, restart.count, restart.files, quality, nativeHlsUrl])
+
+  if (props.isLive) {
+    return (
+      <SamsungLivePlayerScreen
+        url={props.url}
+        title={props.title}
+        channelId={props.liveChannelId}
+        currentTitle={props.liveCurrentTitle}
+        channels={props.liveChannels}
+        channelIndex={props.liveChannelIndex}
+        onSelectChannel={props.onSelectLiveChannel}
+        onBack={props.onBack}
+      />
+    )
+  }
 
   // Prefer HLS (hls4 -> hls2 -> hls -> .m3u8) in AVPlay before HTML MP4 fallback.
   if (nativeHlsUrl) return <SamsungPlayerScreen {...props} url={nativeHlsUrl} streamingType={nativeStreamingType} />

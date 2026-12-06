@@ -1019,6 +1019,7 @@ export async function updateDeviceSettings(deviceId: number, settings: UpdateSet
   await response.json()
   invalidateCache('device:info')
   invalidateCache('media-links:')
+  invalidateCache('tv')
 }
 
 /** Chrome build from UA — matches official Kinopub TV device cards. */
@@ -1828,12 +1829,56 @@ export async function getContentTypes(): Promise<ContentType[]> {
 export interface TVChannel {
   id: number
   title: string
+  name?: string
+  currentTitle?: string
   url?: string
   logo?: string
 }
 
-export async function getTVChannels(): Promise<TVChannel[]> {
-  return cachedFetch('tv', async () => {
+function normalizeChannelUrl(raw: unknown): string | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
+    const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+    return /^https?:\/\//i.test(normalized) ? normalized : undefined
+  }
+  if (raw && typeof raw === 'object') {
+    const record = raw as Record<string, unknown>
+    return (
+      normalizeChannelUrl(record.hls4) ||
+      normalizeChannelUrl(record.hls2) ||
+      normalizeChannelUrl(record.hls) ||
+      normalizeChannelUrl(record.stream) ||
+      normalizeChannelUrl(record.url) ||
+      normalizeChannelUrl(record.http)
+    )
+  }
+  return undefined
+}
+
+function extractCurrentTitle(raw: unknown): string | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed || undefined
+  }
+  if (raw && typeof raw === 'object') {
+    const record = raw as Record<string, unknown>
+    const value = record.title ?? record.name
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      return trimmed || undefined
+    }
+  }
+  return undefined
+}
+
+export async function getTVChannels(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<TVChannel[]> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    throw createAbortError()
+  }
+
+  const fetchChannels = async (): Promise<TVChannel[]> => {
     const response = await authFetch(`${BASE_URL}/v1/tv`)
 
     if (!response.ok) {
@@ -1843,13 +1888,37 @@ export async function getTVChannels(): Promise<TVChannel[]> {
     const data = await response.json()
 
     return (data.items || data.channels || []).map((item: Record<string, unknown>) => {
-      const logos = item.logos as Record<string, string> | undefined
-      return {
-        id: item.id as number,
-        title: (item.title || item.name || '') as string,
-        url: (item.stream || item.url) as string | undefined,
-        logo: (logos?.s || logos?.m || item.logo) as string | undefined
+      const logos = item.logos as Record<string, unknown> | undefined
+      const rawTitle = typeof item.title === 'string' ? item.title.trim() : ''
+      const rawName = typeof item.name === 'string' ? item.name.trim() : ''
+      const channel: TVChannel = {
+        id: Number(item.id) || 0,
+        title: rawTitle || rawName,
+        url: normalizeChannelUrl(item.stream) || normalizeChannelUrl(item.url),
+        logo: normalizeChannelUrl(logos?.m) || normalizeChannelUrl(logos?.s) || normalizeChannelUrl(item.logo)
       }
+      if (rawName) channel.name = rawName
+      const currentTitle = extractCurrentTitle(item.current)
+      if (currentTitle) channel.currentTitle = currentTitle
+      return channel
     })
-  })
+  }
+
+  const sharedPromise = options?.refresh
+    ? withInflight('tv:refresh', async (isCurrent) => {
+        const result = await fetchChannels()
+        if (isCurrent()) {
+          setCache('tv', result)
+        }
+        return result
+      })
+    : cachedFetch('tv', fetchChannels)
+
+  return raceWithAbortSignal(sharedPromise, signal)
+}
+
+export async function refreshTVChannelUrl(channelId: number, signal?: AbortSignal): Promise<string | null> {
+  const channels = await getTVChannels({ refresh: true, signal })
+  const found = channels.find(channel => channel.id === channelId)
+  return found?.url || null
 }

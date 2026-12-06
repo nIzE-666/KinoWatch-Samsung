@@ -114,6 +114,42 @@ before TV re-test):
   gzip **183.03 kB** (`0` `aspect-ratio:`, `0` flexbox `gap:`). Real-TV
   profiling on UE43TU7090UXRU pending next device session.
 
+Samsung fork Live TV (Tizen 5.5), P0/P1 resilience & upstream port pass
+(**2026-12-06**, local PC verification before TV re-test):
+- Live TV on Tizen 5.5 (`SamsungLivePlayerScreen`): real-TV diagnostics on
+  UE43TU7090UXRU showed `webapis.avplay` rejects live HLS streams with
+  `PLAYER_ERROR_NOT_SUPPORTED_FORMAT`, whereas bundled `hls.light.min.js`
+  started 1080p59.94 live in ~3.35 s (830 decoded frames, 0 errors). Live TV
+  now routes through a dedicated `SamsungLivePlayerScreen` starting on MSE
+  (`createTizenLiveHls()`: `backBufferLength: 15`, `maxBufferLength: 15`,
+  `maxMaxBufferLength: 30`, `maxBufferSize: 20 MB`, `enableWorker: false`) for
+  HLS streams with automatic and manual `MSE <-> AVPlay` fallback, per-channel
+  session engine cache, strict single-HW-decoder teardown serialization, 12 s
+  stall watchdog, bounded exponential reconnect with `refreshTVChannelUrl`,
+  `ChannelUp`/`ChannelDown` zapping with 300 ms debounce, and `LiveTVScreen`
+  error recovery / logo fallback.
+- P0/P1 resilience & cache/memory hygiene: isolated episode progress targets
+  across series transitions (`onTimeUpdate(time, target)`), preserved OAuth
+  tokens on transient network/429/5xx refresh failures with 15 s OAuth
+  timeouts, added `AVPlay.seek()` timeout and `restore()` state validation +
+  background load cancellation, added remote-navigable `ErrorBoundary` /
+  `ErrorState` wrapping playback and auth, replaced substring cache
+  invalidation with key-boundary matching and `invalidationVersion` inflight
+  guards (upstream PR #2), prevented shared `getMediaLinks` inflight aborts,
+  blocked all overlay keys during `playerPreparing`, cleared session state on
+  logout, prioritized HLS AVPlay routing over HTML `<video>` MP4 for VOD,
+  nulled closure-captured `HTMLImageElement` in `useDecodedImage` while
+  keeping all 4 webOS banner stages, and ported upstream PR #3 (OK-confirm
+  quality in `PlayerScreen`), PR #4 (`SearchScreen` grid preservation + Retry),
+  and PR #5 (`VirtualGrid` default `renderBuffer = 24`).
+- Automated baseline (PC): **762 passing tests** across **58 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings), production bundle **640 184 bytes (640.18 kB)**,
+  gzip **191.63 kB** (`0` `aspect-ratio:`, `0` flexbox `gap:`, `0` `:has(`,
+  ES2019 AST-verified `0` `?.`/`??`; `dist/index.html` `0` `crossorigin` and
+  `0` `type="module"`). Real-TV verification on UE43TU7090UXRU pending next
+  device session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
@@ -177,6 +213,16 @@ errors; as of **2026-11-25** both ESLint (`npm run lint`) and Stylelint
 add new lint debt.
 
 ## 4. Implemented optimizations
+
+### KinoWatch Tizen Live TV & resilience pass (2026-12-06)
+
+| Area | Current design | Expected effect |
+| --- | --- | --- |
+| Tizen Live TV engine & buffers | `SamsungLivePlayerScreen` starts HLS live streams directly on MSE (`createTizenLiveHls()` with 15 s back/forward buffer, 30 s max buffer, 20 MB cap, no worker) with bidirectional `MSE <-> AVPlay` fallback, session engine cache, strict HW-decoder serialization, and 300 ms channel-zap debounce | Avoids 1.3–2.9 s wasted AVPlay `NOT_SUPPORTED_FORMAT` startup penalty on UE43TU7090UXRU, bounds live RAM usage on ARMv7, and prevents rapid channel-zapping stream storms |
+| Cache & inflight safety | `src/api/cache.ts` uses `try/finally` with `invalidationVersion` (`isCurrent()`) and key-boundary `invalidateCache`; `getMediaLinks` races caller abort signals outside shared inflight fetches; `getTVChannels({ refresh })` updates only `'tv'` | Prevents stale inflight responses from poisoning fresh caches, avoids prefix-collision evictions (`bookmark:1` vs `bookmark:10`), and stops one caller's abort from breaking shared prefetch |
+| Banner image closure cleanup | `useDecodedImage` nulls closure-held `HTMLImageElement` inside `detachCurrent()` on completion, retry, and `releaseImage()` while keeping all 4 webOS defensive banner stages intact | Releases decoded full-size banner bitmaps immediately after `drawBannerCover` instead of pinning them until unmount |
+| Catalog & player responsiveness | `VirtualGrid` defaults to `renderBuffer = 24` (PR #5); `PlayerScreen` applies quality on OK in all modes (PR #3); `SearchScreen` keeps the grid mounted during reloads with inline indicator (PR #4); `PlayerScreen` bounds fatal live MSE retries with backoff | Eliminates unnecessary stream reloads during quality browsing, reduces offscreen grid DOM, keeps search browsing smooth, and avoids infinite error loops |
+| Playback & auth fault isolation | `onTimeUpdate(time, target)` binds episode identity; `AVPlay.seek()` adds a 15 s timeout and `restore()` validates state; `authFetch`/`ensureFreshTokens` preserve tokens on transient 429/5xx/network errors; `ErrorBoundary`/`ErrorState` support full remote navigation | Prevents cross-episode progress corruption, hung seek promises, spurious logouts on weak TV Wi-Fi, and remote lockouts on crashes |
 
 ### KinoWatch Tizen pass (2026-11-26)
 
@@ -258,9 +304,10 @@ based on likely TV impact.
    `IntersectionObserver` (`rootMargin: '300px 400px'`) with immediate fallback
    when unsupported, and `MainScreen` prioritizes the first 4 shelves.
 
-3. **Quality navigation reloads the stream on every Up/Down step.**
-   Already fixed in Samsung players (apply on OK); still open in legacy webOS
-   `PlayerScreen` if needed.
+3. ~~**Quality navigation reloads the stream on every Up/Down step.**~~ *(Implemented 2026-12-06)*
+   Fixed in Samsung players and ported to `PlayerScreen` (upstream PR #3):
+   Up/Down moves `.quality-focused` highlight and only `OK` triggers a stream
+   reload regardless of `preferHttp`.
 
 4. ~~**Large season screens can mount too many episode images.**~~ *(Mitigated 2026-11-25)*
    `SeasonsScreen` now passes a smaller `renderBuffer` to `VirtualGrid` for
@@ -271,27 +318,34 @@ based on likely TV impact.
 1. **Focus and search state are lifted into `App`.** *(Partially implemented 2026-11-25)*
    `screenFocus` is now stored in a `useRef` to avoid `App`/`SideMenu`
    re-renders on D-pad movement; search state remains lifted.
-2. ~~**Search and category loading can replace the existing grid.**~~ *(Implemented 2026-11-26)*
-   `CategoryScreen` now keeps the filter header and focus mounted during filter
-   reloads while showing a grid spinner, and `SearchScreen`, `CategoryScreen`,
-   `BookmarksScreen`, `CollectionsScreen`, and `HistoryScreen` use
-   request-generation guards so stale responses cannot overwrite newer state.
+2. ~~**Search and category loading can replace the existing grid.**~~ *(Implemented 2026-11-26 / 2026-12-06)*
+   `CategoryScreen` and `SearchScreen` (upstream PR #4) now keep controls and
+   existing results mounted during reloads while displaying a loading indicator
+   and remote-navigable Retry on error, with request-generation guards across
+   `SearchScreen`, `CategoryScreen`, `BookmarksScreen`, `CollectionsScreen`,
+   `HistoryScreen`, and `LiveTVScreen`.
 3. **All home rows and cards stay mounted.** Measure DOM count, image requests,
    and focus-navigation cost before adding vertical/horizontal windowing.
 4. ~~**Tokens are parsed from localStorage in API paths.**~~ *(Implemented 2026-11-25)*
    `getTokens()` and `getLocalSettings()` now cache parsed objects keyed by the
    raw storage string.
-5. ~~**The API cache is unbounded and uses substring invalidation.**~~ *(Partially implemented 2026-11-25)*
-   `src/api/cache.ts` now enforces a 250-entry LRU cap while preserving
-   `withInflight` and `invalidateCache`.
-6. **hls.js runs on the main thread with 40-second buffers.** Measure buffering,
-   memory, and dropped frames on weak TVs before changing buffer sizes. Network
-   stability may be more important than lower memory use.
+5. ~~**The API cache is unbounded and uses substring invalidation.**~~ *(Implemented 2026-11-25 / 2026-12-06)*
+   `src/api/cache.ts` enforces a 250-entry LRU cap, key-boundary
+   `invalidateCache()` matching, and `invalidationVersion` (`isCurrent()`)
+   protection for `withInflight` and `cachedFetch` (upstream PR #2).
+6. **hls.js runs on the main thread with 40-second buffers.** *(Partially mitigated 2026-12-06)*
+   Tizen Live TV (`createTizenLiveHls()`) now caps live buffers at 15 s
+   back/forward (`maxMaxBufferLength: 30`, `maxBufferSize: 20 MB`,
+   `enableWorker: false`) and webOS `createLiveHls()` adds
+   `backBufferLength: 30`. Measure buffering, memory, and dropped frames on
+   real TVs before tuning further.
 7. ~~**The decoded source for the item banner may remain alive after canvas
-   draw.**~~ *(Implemented 2026-11-26)*
-   `ItemScreen` now calls `releaseImage()` right after `drawBannerCover` (keeping
-   all 4 stages and `<canvas>` intact) and zeroes `canvas.width`/`height` on
-   unmount. Verify on a real TV with several large posters.
+   draw.**~~ *(Implemented 2026-11-26 / 2026-12-06)*
+   `ItemScreen` calls `releaseImage()` right after `drawBannerCover` and zeroes
+   `canvas.width`/`height` on unmount, and `useDecodedImage` nulls the
+   closure-captured `HTMLImageElement` reference on finish/retry/release while
+   preserving all 4 stages and `<canvas>` intact. Verify on a real TV with
+   several large posters.
 8. **The `<video>` poster can use large artwork.** Confirm whether it causes the
    same compositor/memory class of problem before using a smaller thumbnail or
    omitting it.

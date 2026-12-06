@@ -104,3 +104,100 @@ html.avplay-active {
   font-size: 24px;
   font-weight: 600;
 }
+
+.player-screen.samsung-live-player.live-engine-mse {
+  background: #000000;
+}
+
+.live-video {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1920px;
+  height: 1080px;
+  background: #000000;
+  object-fit: contain;
+}
+
+.live-video.is-hidden {
+  display: none;
+}
+
+.live-title-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.live-title-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.live-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  margin-right: 16px;
+  border-radius: 6px;
+  background: #e50914;
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  flex-shrink: 0;
+}
+
+.live-badge-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+.live-current-program {
+  margin-top: 10px;
+  font-size: 22px;
+  color: rgba(255, 255, 255, 0.85);
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.7);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-engine-badge {
+  margin-top: 8px;
+  padding: 3px 10px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+}
+
+.live-channels-panel {
+  min-width: 420px;
+  max-width: 560px;
+}
+
+.live-channel-num {
+  margin-right: 12px;
+  color: rgba(255, 255, 255, 0.65);
+  flex-shrink: 0;
+}
+
+.live-channel-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-panel-item.live-channel-active {
+  border-left: 4px solid #e50914;
+}

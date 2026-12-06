@@ -19,8 +19,10 @@ vi.mock('hls.js/dist/hls.light.mjs', () => {
 
 import Hls from 'hls.js/dist/hls.light.mjs'
 import {
+  canUseLiveMseHls,
   collectLiveHlsDiagnostics,
   createLiveHls,
+  createTizenLiveHls,
   isHlsPlaylistUrl,
   isLivePlaybackStalled,
   recoverLiveEdge,
@@ -50,14 +52,43 @@ describe('mseHls', () => {
     expect(shouldPreferMseHls('https://edge/index.m3u8', 0)).toBe(false)
   })
 
-  it('creates an HLS instance tuned for webOS live', () => {
+  it('creates an HLS instance tuned for live with bounded backBufferLength', () => {
     createLiveHls()
     expect(Hls).toHaveBeenCalledWith(expect.objectContaining({
       enableWorker: false,
       lowLatencyMode: false,
       startLevel: 0,
-      liveDurationInfinity: true
+      liveDurationInfinity: true,
+      backBufferLength: 30
     }))
+  })
+
+  it('creates a Tizen 5.5 live HLS profile with compact buffers and finite retries', () => {
+    createTizenLiveHls()
+    expect(Hls).toHaveBeenCalledWith(expect.objectContaining({
+      enableWorker: false,
+      lowLatencyMode: false,
+      startLevel: 0,
+      testBandwidth: false,
+      liveDurationInfinity: true,
+      backBufferLength: 15,
+      maxBufferLength: 15,
+      maxMaxBufferLength: 30,
+      maxBufferSize: 20 * 1000 * 1000,
+      liveSyncDurationCount: 3,
+      liveMaxLatencyDurationCount: 8,
+      manifestLoadingTimeOut: 12000,
+      manifestLoadingMaxRetry: 3
+    }))
+  })
+
+  it('allows any non-MP4 http(s) URL in canUseLiveMseHls when explicitLive is true', () => {
+    expect(canUseLiveMseHls('https://edge.test/channel/42', true)).toBe(true)
+    expect(canUseLiveMseHls('https://edge.test/channel/42.m3u8?token=abc', true)).toBe(true)
+    expect(canUseLiveMseHls('https://edge.test/video.mp4', true)).toBe(false)
+    expect(canUseLiveMseHls('https://edge.test/channel/42', false)).toBe(false)
+    vi.mocked(Hls.isSupported).mockReturnValue(false)
+    expect(canUseLiveMseHls('https://edge.test/channel/42.m3u8', true)).toBe(false)
   })
 
   it('seeks forward into buffer only when playhead is still before it', () => {
@@ -135,13 +166,16 @@ describe('mseHls', () => {
 
     const lines = collectLiveHlsDiagnostics(hls, video, {
       lastError: 'warn mediaError: bufferAppendError',
-      url: 'https://edge/fox/index.m3u8?token=abc'
+      url: 'https://edge.example.test/fox/index.m3u8?token=secret123'
     })
 
-    expect(lines[0]).toMatch(/Native webOS HLS rejected/)
+    expect(lines[0]).not.toMatch(/webOS/i)
+    expect(lines.some(line => /webOS/i.test(line))).toBe(false)
     expect(lines.some(line => line.includes('0×0'))).toBe(true)
     expect(lines.some(line => line.includes('720p'))).toBe(true)
     expect(lines.some(line => line.includes('bufferAppendError'))).toBe(true)
-    expect(lines.some(line => line.includes('fox/index.m3u8'))).toBe(true)
+    expect(lines.some(line => line.includes('Host: edge.example.test'))).toBe(true)
+    // Must never leak URL path or query tokens.
+    expect(lines.some(line => line.includes('secret123') || line.includes('fox/index.m3u8'))).toBe(false)
   })
 })

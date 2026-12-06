@@ -91,6 +91,8 @@ vi.mock('../src/api/kinopub', () => {
   })),
   getNewEpisodes: vi.fn(() => Promise.resolve([])),
   getChannels: vi.fn(() => Promise.resolve([])),
+  getTVChannels: vi.fn(() => Promise.resolve([])),
+  refreshTVChannelUrl: vi.fn(() => Promise.resolve(null)),
   getSimilarItems: vi.fn(() => Promise.resolve([])),
   getGenres: vi.fn(() => Promise.resolve([])),
   getCountries: vi.fn(() => Promise.resolve([])),

@@ -23,6 +23,8 @@ export const KEY_CODES = {
   TIZEN_PLAY_PAUSE: 10252,
   REWIND: 412,
   FAST_FORWARD: 417,
+  CHANNEL_UP: 427,
+  CHANNEL_DOWN: 428,
 } as const
 
 export interface KeyboardHandlers {

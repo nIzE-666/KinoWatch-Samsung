@@ -32,6 +32,18 @@ export interface AVPlayApi {
   setSelectTrack: (type: 'AUDIO' | 'TEXT', index: number) => void
   setSilentSubtitle: (silent: boolean) => void
   getStreamingProperty: (property: string) => string
+  setStreamingProperty?: (property: string, value: string) => void
+  setBufferingParam?: (option: string, unit: string, amount: number) => void
+  setTimeoutForBuffering?: (seconds: number) => void
+}
+export interface AVPlayLoadOptions {
+  isLive?: boolean
+  hardTimeoutMs?: number
+  bufferForPlaySec?: number
+  bufferForResumeSec?: number
+  bufferingTimeoutSec?: number
+  adaptiveInfo?: string
+  userAgent?: string
 }
 export interface PlayerEvents {
   onTime: (seconds: number) => void
@@ -39,6 +51,7 @@ export interface PlayerEvents {
   onPlaying: (playing: boolean) => void
   onEnded: () => void
   onError: (message: string) => void
+  onHttpError?: (status: number) => void
 }
 export interface PreparedMedia { duration: number; tracks: AVPlayTrack[]; live: boolean }
 
@@ -65,14 +78,17 @@ export class SamsungAVPlayer {
   private seeking = false
   private loaded = false
   private suspended = false
+  private isLive = false
 
   constructor(private api: AVPlayApi, private events: PlayerEvents) {}
 
-  load(url: string, startSeconds = 0, paused = false, timeoutMs = 30000): Promise<PreparedMedia> {
-    playerDiagnostic('load', { host: safeHostname(url), kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused })
+  load(url: string, startSeconds = 0, paused = false, timeoutMs = 30000, options?: AVPlayLoadOptions): Promise<PreparedMedia> {
+    playerDiagnostic('load', { host: safeHostname(url), kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused, live: Boolean(options?.isLive) })
     this.close()
+    this.isLive = Boolean(options?.isLive)
     const generation = this.generation
     const current = () => generation === this.generation
+    const hardTimeoutMs = options?.hardTimeoutMs ?? 120000
     return new Promise((resolve, reject) => {
       let settled = false
       let receivedTime = false
@@ -82,7 +98,7 @@ export class SamsungAVPlayer {
       const armTimeout = () => {
         window.clearTimeout(timer)
         // A hard cap still prevents an endless preparation loop.
-        const remaining = Math.max(1, Math.min(timeoutMs, 120000 - (Date.now() - began)))
+        const remaining = Math.max(1, Math.min(timeoutMs, hardTimeoutMs - (Date.now() - began)))
         timer = window.setTimeout(() => fail('PrepareTimeout'), remaining)
       }
       const finish = (error?: Error, media?: PreparedMedia) => {
@@ -110,6 +126,25 @@ export class SamsungAVPlayer {
         this.api.open(url)
         playerDiagnostic('opened', { state: this.api.getState() })
         this.loaded = true
+        if (options && this.api.getState() === 'IDLE') {
+          // Apply optional buffering/adaptive properties strictly in IDLE.
+          // Never call setStreamingProperty('IS_LIVE', ...) or append |COMPONENT=HLS.
+          if (options.bufferForPlaySec !== undefined && typeof this.api.setBufferingParam === 'function') {
+            try { this.api.setBufferingParam('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', options.bufferForPlaySec) } catch { /* optional */ }
+          }
+          if (options.bufferForResumeSec !== undefined && typeof this.api.setBufferingParam === 'function') {
+            try { this.api.setBufferingParam('PLAYER_BUFFER_FOR_RESUME', 'PLAYER_BUFFER_SIZE_IN_SECOND', options.bufferForResumeSec) } catch { /* optional */ }
+          }
+          if (options.bufferingTimeoutSec !== undefined && typeof this.api.setTimeoutForBuffering === 'function') {
+            try { this.api.setTimeoutForBuffering(options.bufferingTimeoutSec) } catch { /* optional */ }
+          }
+          if (options.adaptiveInfo && typeof this.api.setStreamingProperty === 'function') {
+            try { this.api.setStreamingProperty('ADAPTIVE_INFO', options.adaptiveInfo) } catch { /* optional */ }
+          }
+          if (options.userAgent && typeof this.api.setStreamingProperty === 'function') {
+            try { this.api.setStreamingProperty('USER_AGENT', options.userAgent) } catch { /* optional */ }
+          }
+        }
         this.api.setDisplayRect(0, 0, 1920, 1080)
         this.api.setDisplayMethod('PLAYER_DISPLAY_MODE_LETTER_BOX')
         this.api.setListener({
@@ -145,7 +180,11 @@ export class SamsungAVPlayer {
           onevent: (event, data) => {
             if (current() && event === 'PLAYER_MSG_HTTP_ERROR_CODE') {
               const status = String(data).match(/\b[45]\d{2}\b/)
-              if (status) playerDiagnostic('http-error', { status: Number(status[0]) })
+              if (status) {
+                const code = Number(status[0])
+                playerDiagnostic('http-error', { status: code })
+                this.events.onHttpError?.(code)
+              }
             }
           }
         })
@@ -154,11 +193,27 @@ export class SamsungAVPlayer {
         this.api.prepareAsync(() => {
           if (!current()) return
           try {
-            const duration = Math.max(0, this.api.getDuration() / 1000)
+            let rawDuration = 0
+            try { rawDuration = this.api.getDuration() } catch { rawDuration = 0 }
+            const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration / 1000 : 0
             playerDiagnostic('prepared', { duration })
-            let live = duration === 0
-            try { live = this.api.getStreamingProperty('IS_LIVE') === 'TRUE' || live } catch { /* optional */ }
-            const tracks = this.api.getTotalTrackInfo()
+            let isLiveProp = false
+            try {
+              const val = String(this.api.getStreamingProperty('IS_LIVE') || '').trim().toLowerCase()
+              isLiveProp = val === 'true' || val === '1'
+            } catch { /* optional */ }
+            let hasLiveDuration = false
+            try {
+              const liveDur = String(this.api.getStreamingProperty('GET_LIVE_DURATION') || '').trim()
+              hasLiveDuration = /^\d+\|\d+$/.test(liveDur)
+            } catch { /* optional */ }
+            const live = Boolean(options?.isLive) || !Number.isFinite(rawDuration) || duration <= 0 || isLiveProp || hasLiveDuration
+            this.isLive = live
+            let tracks: AVPlayTrack[] = []
+            try {
+              const rawTracks = this.api.getTotalTrackInfo()
+              if (Array.isArray(rawTracks)) tracks = rawTracks
+            } catch { /* optional */ }
             const complete = () => {
               if (!current()) return
               try {
@@ -187,7 +242,7 @@ export class SamsungAVPlayer {
                 } catch (error) { this.seeking = false; fail(error) }
               }
             }
-            this.api.setSilentSubtitle(true)
+            try { this.api.setSilentSubtitle(true) } catch { /* optional */ }
             this.api.play()
             playerDiagnostic('playing', { state: this.api.getState() })
             if (!seekOnFirstTime && !this.seeking) complete()
@@ -256,8 +311,12 @@ export class SamsungAVPlayer {
 
   seek(seconds: number): Promise<boolean> {
     if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.api.getState())) return Promise.resolve(false)
-    const duration = this.api.getDuration() / 1000
-    if (!Number.isFinite(duration) || duration <= 0) return Promise.reject(new Error('Перемотка прямого эфира недоступна'))
+    let rawDuration = 0
+    try { rawDuration = this.api.getDuration() } catch { rawDuration = 0 }
+    const duration = rawDuration / 1000
+    if (this.isLive || !Number.isFinite(duration) || duration <= 0) {
+      return Promise.reject(new Error('Перемотка прямого эфира недоступна'))
+    }
     const generation = this.generation
     const target = Math.max(0, Math.min(seconds, Math.max(0, duration - 1)))
     this.seeking = true
@@ -304,6 +363,7 @@ export class SamsungAVPlayer {
     this.pendingCancel = null
     this.seeking = false
     this.suspended = false
+    this.isLive = false
     if (this.loaded) {
       try { this.api.stop() } catch { /* failed/ended stream */ }
       try { this.api.close() } catch { /* firmware cleanup */ }

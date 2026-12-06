@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks'
 import type { JSX } from 'preact'
-import { Audio, Subtitle, VideoFile } from '../api/kinopub'
+import { Audio, Subtitle, TVChannel, VideoFile } from '../api/kinopub'
+import { isTizen, setScreensaver } from '../platform/tizen'
 import { withHlsAudioIndex, getStreamUrl, getAvailableQualities } from '../platform/media'
 import { saveAudioPreference, getAudioTrackName } from '../storage'
 import { KEY_CODES } from '../hooks'
@@ -91,6 +92,12 @@ export interface PlayerProps {
   mediaId?: number | string
   nextEpisodeMediaId?: number | string
   preferHttp?: boolean
+  isLive?: boolean
+  liveChannelId?: number
+  liveCurrentTitle?: string
+  liveChannels?: TVChannel[]
+  liveChannelIndex?: number
+  onSelectLiveChannel?: (channel: TVChannel, index: number) => void
   previousEpisode?: EpisodeNavigationTarget
   nextEpisode?: EpisodeNavigationTarget
   season?: number
@@ -362,6 +369,10 @@ export function PlayerScreen({
     const hls = createLiveHls()
     hlsRef.current = hls
     let startupSeekDone = false
+    let fatalNetworkRetries = 0
+    let fatalMediaRetries = 0
+    let fatalRetryTimer = 0
+    const MAX_FATAL_RETRIES = 3
     liveStreamRef.current = true
     setIsLiveStream(true)
     hls.attachMedia(video)
@@ -392,6 +403,8 @@ export function PlayerScreen({
       refreshDiag(false)
     }
     const onFragBuffered = () => {
+      fatalNetworkRetries = 0
+      fatalMediaRetries = 0
       if (!startupSeekDone) {
         startupSeekDone = seekIntoBuffered(video) || startupSeekDone
       }
@@ -416,13 +429,23 @@ export function PlayerScreen({
         refreshDiag(false)
         return
       }
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-        hls.startLoad()
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && fatalNetworkRetries < MAX_FATAL_RETRIES) {
+        fatalNetworkRetries += 1
+        const delayMs = fatalNetworkRetries * 1500
+        window.clearTimeout(fatalRetryTimer)
+        fatalRetryTimer = window.setTimeout(() => {
+          if (hlsRef.current === hls) hls.startLoad()
+        }, delayMs)
         refreshDiag(true)
         return
       }
-      if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-        hls.recoverMediaError()
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && fatalMediaRetries < MAX_FATAL_RETRIES) {
+        fatalMediaRetries += 1
+        const delayMs = fatalMediaRetries * 1000
+        window.clearTimeout(fatalRetryTimer)
+        fatalRetryTimer = window.setTimeout(() => {
+          if (hlsRef.current === hls) hls.recoverMediaError()
+        }, delayMs)
         refreshDiag(true)
         return
       }
@@ -446,6 +469,7 @@ export function PlayerScreen({
 
     return () => {
       window.clearTimeout(stallTimer)
+      window.clearTimeout(fatalRetryTimer)
       video.removeEventListener('waiting', onWaiting)
       hls.off(Hls.Events.MANIFEST_PARSED, onParsed)
       hls.off(Hls.Events.LEVEL_LOADED, onLevelLoaded)
@@ -917,15 +941,18 @@ export function PlayerScreen({
     const handlePlay = () => {
       skipCleanupFlushRef.current = false
       setIsPlaying(true)
+      if (isTizen()) setScreensaver(false)
     }
     const handlePause = () => {
       setIsPlaying(false)
+      if (isTizen()) setScreensaver(true)
       if (!skipCleanupFlushRef.current) {
         flushTime(video.currentTime)
       }
     }
     const handleEnded = () => {
       setIsPlaying(false)
+      if (isTizen()) setScreensaver(true)
       flushTime(Number.isFinite(video.duration) ? video.duration : video.currentTime)
       if (onPlayNextEpisode && !endedNavigationRef.current) {
         endedNavigationRef.current = true
@@ -1359,6 +1386,7 @@ export function PlayerScreen({
 
   useEffect(() => {
     return () => {
+      if (isTizen()) setScreensaver(true)
       if (!skipCleanupFlushRef.current) {
         flushTime()
       }

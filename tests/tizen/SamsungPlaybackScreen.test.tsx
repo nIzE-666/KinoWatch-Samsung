@@ -8,6 +8,11 @@ vi.mock('../../src/api/kinopub', () => ({ getMediaLinks: vi.fn() }))
 vi.mock('../../src/screens/SamsungPlayerScreen', () => ({
   SamsungPlayerScreen: ({ url }: { url: string }) => <object data-native-stream={url} />
 }))
+vi.mock('../../src/screens/SamsungLivePlayerScreen', () => ({
+  SamsungLivePlayerScreen: ({ url, title }: { url: string; title: string }) => (
+    <div data-live-player={url}>{title}</div>
+  )
+}))
 
 describe('Samsung MP4 compatibility player', () => {
   const mp4OnlyFiles = [{ quality: '720p', url: { http: 'https://example.test/720.mp4' } }]
@@ -100,5 +105,19 @@ describe('Samsung MP4 compatibility player', () => {
     fireEvent.keyDown(document, { keyCode: 13 })
     expect(video.src).toBe('https://example.test/1080.mp4')
     expect(open).not.toHaveBeenCalled()
+  })
+
+  it('routes isLive streams directly to SamsungLivePlayerScreen', () => {
+    render(<I18nProvider><SamsungPlaybackScreen
+      url="https://edge.test/live.m3u8"
+      title="Match TV"
+      isLive
+      liveChannelId={1}
+      onBack={onBack}
+    /></I18nProvider>)
+    const liveEl = document.querySelector('[data-live-player]')
+    expect(liveEl).not.toBeNull()
+    expect(liveEl?.getAttribute('data-live-player')).toBe('https://edge.test/live.m3u8')
+    expect(liveEl?.textContent).toBe('Match TV')
   })
 })

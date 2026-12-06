@@ -14,6 +14,7 @@ import { SeasonsScreen } from './screens/SeasonsScreen'
 import { NewEpisodesScreen } from './screens/NewEpisodesScreen'
 import { PlayerScreen, type PlaybackProgressTarget } from './screens/PlayerScreen'
 import { SamsungPlaybackScreen } from './screens/SamsungPlaybackScreen'
+import { SamsungLivePlayerScreen } from './screens/SamsungLivePlayerScreen'
 import { isTizen } from './platform/tizen'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { RemoteDebugOverlay } from './components/RemoteDebugOverlay'
@@ -22,7 +23,7 @@ import { ALL_MENU_ITEMS_COUNT, getMenuIdByIndex, getMenuIndexById } from './comp
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
 import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, ReturnToState } from './storage'
-import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem } from './api/kinopub'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
 import { saveTokens } from './storage'
@@ -64,6 +65,11 @@ interface PlayerState {
   seasonsSummary?: SeasonSummary[]
   startTime: number
   initialAudioIndex: number
+  isLive?: boolean
+  liveChannelId?: number
+  liveCurrentTitle?: string
+  liveChannels?: TVChannel[]
+  liveChannelIndex?: number
 }
 
 interface NavHistoryEntry {
@@ -490,7 +496,7 @@ export function App() {
   const handlePlayTrailer = useCallback((url: string, title: string) => {
     const requestId = ++playRequestIdRef.current
     // Show the same preparing spinner as VOD so pointer clicks feel acknowledged
-    // before the player mounts (live TV / trailers have no async prefetch).
+    // before the player mounts (trailers have no async prefetch).
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null, player: null }))
     window.setTimeout(() => {
       if (playRequestIdRef.current !== requestId) return
@@ -510,6 +516,54 @@ export function App() {
         }
       }))
     }, 80)
+  }, [])
+
+  const handlePlayChannel = useCallback((channel: TVChannel, channels: TVChannel[], index: number) => {
+    if (!channel.url) return
+    const requestId = ++playRequestIdRef.current
+    screenFocusRef.current['livetv'] = { row: index, col: 0 }
+    setState(prev => ({ ...prev, playerPreparing: true, playbackError: null, player: null }))
+    window.setTimeout(() => {
+      if (playRequestIdRef.current !== requestId) return
+      setState(prev => ({
+        ...prev,
+        playerPreparing: false,
+        player: {
+          url: channel.url!,
+          title: channel.title,
+          audios: [],
+          subtitles: [],
+          files: [],
+          itemId: 0,
+          video: 1,
+          startTime: 0,
+          initialAudioIndex: 0,
+          isLive: true,
+          liveChannelId: channel.id,
+          liveCurrentTitle: channel.currentTitle,
+          liveChannels: channels,
+          liveChannelIndex: index
+        }
+      }))
+    }, 80)
+  }, [])
+
+  const handleSelectLiveChannel = useCallback((channel: TVChannel, index: number) => {
+    screenFocusRef.current['livetv'] = { row: index, col: 0 }
+    setState(prev => {
+      if (!prev.player || !prev.player.isLive || !channel.url) return prev
+      return {
+        ...prev,
+        player: {
+          ...prev.player,
+          url: channel.url,
+          title: channel.title,
+          liveChannelId: channel.id,
+          liveCurrentTitle: channel.currentTitle,
+          liveChannelIndex: index
+        }
+      }
+    })
   }, [])
 
   const handlePlay = useCallback(async (itemId: number, season?: number, episode?: number, options?: { quality?: string; video?: number }) => {
@@ -888,6 +942,7 @@ export function App() {
   ) : null
 
   if (state.player) {
+    const useTizenLive = isTizen() && Boolean(state.player.isLive)
     return (
       <>
         <ErrorBoundary
@@ -895,42 +950,61 @@ export function App() {
           onRetry={handleClosePlayer}
           retryLabel={t.exitPlayer}
         >
-          <PlaybackScreen
-            url={state.player.url}
-            title={state.player.title}
-            poster={state.player.poster}
-            audios={state.player.audios}
-            subtitles={state.player.subtitles}
-            files={state.player.files}
-            streamingType={state.player.streamingType}
-            initialQuality={state.player.initialQuality}
-            startTime={state.player.startTime}
-            initialAudioIndex={state.player.initialAudioIndex}
-            itemId={state.player.itemId}
-            mediaId={state.player.mediaId}
-            nextEpisodeMediaId={state.player.nextEpisodeMediaId}
-            previousEpisode={state.player.previousEpisode}
-            nextEpisode={state.player.nextEpisode}
-            season={state.player.season}
-            episode={state.player.episode}
-            seasonsSummary={state.player.seasonsSummary}
-            onPlayPreviousEpisode={state.player.previousEpisode ? () => {
-              const player = stateRef.current.player
-              const target = player?.previousEpisode
-              if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
-            } : undefined}
-            onPlayNextEpisode={state.player.nextEpisode ? () => {
-              const player = stateRef.current.player
-              const target = player?.nextEpisode
-              if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
-            } : undefined}
-            onPlayEpisode={state.player.seasonsSummary?.length ? (targetSeason, targetEpisode) => {
-              const player = stateRef.current.player
-              if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: player.initialQuality })
-            } : undefined}
-            onBack={handleClosePlayer}
-            onTimeUpdate={handleTimeUpdate}
-          />
+          {useTizenLive ? (
+            <SamsungLivePlayerScreen
+              url={state.player.url}
+              title={state.player.title}
+              channelId={state.player.liveChannelId}
+              currentTitle={state.player.liveCurrentTitle}
+              channels={state.player.liveChannels}
+              channelIndex={state.player.liveChannelIndex}
+              onSelectChannel={handleSelectLiveChannel}
+              onBack={handleClosePlayer}
+            />
+          ) : (
+            <PlaybackScreen
+              url={state.player.url}
+              title={state.player.title}
+              poster={state.player.poster}
+              audios={state.player.audios}
+              subtitles={state.player.subtitles}
+              files={state.player.files}
+              streamingType={state.player.streamingType}
+              initialQuality={state.player.initialQuality}
+              startTime={state.player.startTime}
+              initialAudioIndex={state.player.initialAudioIndex}
+              itemId={state.player.itemId}
+              mediaId={state.player.mediaId}
+              nextEpisodeMediaId={state.player.nextEpisodeMediaId}
+              isLive={state.player.isLive}
+              liveChannelId={state.player.liveChannelId}
+              liveCurrentTitle={state.player.liveCurrentTitle}
+              liveChannels={state.player.liveChannels}
+              liveChannelIndex={state.player.liveChannelIndex}
+              onSelectLiveChannel={handleSelectLiveChannel}
+              previousEpisode={state.player.previousEpisode}
+              nextEpisode={state.player.nextEpisode}
+              season={state.player.season}
+              episode={state.player.episode}
+              seasonsSummary={state.player.seasonsSummary}
+              onPlayPreviousEpisode={state.player.previousEpisode ? () => {
+                const player = stateRef.current.player
+                const target = player?.previousEpisode
+                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
+              } : undefined}
+              onPlayNextEpisode={state.player.nextEpisode ? () => {
+                const player = stateRef.current.player
+                const target = player?.nextEpisode
+                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
+              } : undefined}
+              onPlayEpisode={state.player.seasonsSummary?.length ? (targetSeason, targetEpisode) => {
+                const player = stateRef.current.player
+                if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: player.initialQuality })
+              } : undefined}
+              onBack={handleClosePlayer}
+              onTimeUpdate={handleTimeUpdate}
+            />
+          )}
         </ErrorBoundary>
         {state.playerPreparing && (
           <div class="player-preparing-overlay" role="status" aria-live="polite">
@@ -1037,7 +1111,7 @@ export function App() {
         return (
           <LiveTVScreen
             onNavigateToMenu={handleNavigateToMenu}
-            onPlayChannel={handlePlayTrailer}
+            onPlayChannel={handlePlayChannel}
             isActive={baseActive}
             initialFocusIndex={livetvFocus.row}
             onFocusChange={(index) => handleFocusChange('livetv', index, 0)}
