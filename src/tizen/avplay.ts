@@ -239,7 +239,11 @@ export class SamsungAVPlayer {
     if (typeof this.api.restore !== 'function') return false
     try {
       this.api.restore()
-      if (this.api.getState() === 'PLAYING') {
+      const state = this.api.getState()
+      if (state !== 'READY' && state !== 'PAUSED' && state !== 'PLAYING') {
+        return false
+      }
+      if (state === 'PLAYING') {
         try { this.api.pause() } catch { /* ignore */ }
       }
       setScreensaver(true)
@@ -253,12 +257,17 @@ export class SamsungAVPlayer {
   seek(seconds: number): Promise<boolean> {
     if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.api.getState())) return Promise.resolve(false)
     const duration = this.api.getDuration() / 1000
-    if (duration <= 0) return Promise.reject(new Error('Перемотка прямого эфира недоступна'))
+    if (!Number.isFinite(duration) || duration <= 0) return Promise.reject(new Error('Перемотка прямого эфира недоступна'))
     const generation = this.generation
     const target = Math.max(0, Math.min(seconds, Math.max(0, duration - 1)))
     this.seeking = true
     return new Promise((resolve, reject) => {
+      let settled = false
+      let timer = 0
       const finish = (error?: unknown) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
         if (generation === this.generation) this.seeking = false
         if (error) reject(playerError(error))
         else {
@@ -266,6 +275,7 @@ export class SamsungAVPlayer {
           resolve(true)
         }
       }
+      timer = window.setTimeout(() => finish('SeekTimeout'), 15000)
       try { this.api.seekTo(Math.round(target * 1000), () => finish(), finish) }
       catch (error) { finish(error) }
     })

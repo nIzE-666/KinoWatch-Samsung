@@ -174,6 +174,7 @@ export interface Translations {
   playerRemoteHelp: string
   playerEndsAt: string
   playbackStartFailed: string
+  exitPlayer: string
 
   // Bookmarks
   addToBookmarks: string
@@ -389,6 +390,7 @@ const en: Translations = {
   playerRemoteHelp: '← / → · 10 sec   ↑ · settings   OK · pause   Back · exit',
   playerEndsAt: 'Ends at {time}',
   playbackStartFailed: 'Failed to start playback',
+  exitPlayer: 'Exit Player',
 
   addToBookmarks: 'Add to Bookmarks',
   removeFromBookmarks: 'Remove from Bookmarks',
@@ -597,6 +599,7 @@ const ru: Translations = {
   playerRemoteHelp: '← / → · 10 сек.   ↑ · настройки   OK · пауза   Назад · выход',
   playerEndsAt: 'Закончится в {time}',
   playbackStartFailed: 'Не удалось запустить воспроизведение',
+  exitPlayer: 'Выйти из плеера',
 
   addToBookmarks: 'Добавить в закладки',
   removeFromBookmarks: 'Удалить из закладок',
@@ -805,6 +808,7 @@ const de: Translations = {
   playerRemoteHelp: '← / → · 10 Sek.   ↑ · Einstellungen   OK · Pause   Zurück · Beenden',
   playerEndsAt: 'Endet um {time}',
   playbackStartFailed: 'Wiedergabe konnte nicht gestartet werden',
+  exitPlayer: 'Player verlassen',
 
   addToBookmarks: 'Zu Lesezeichen hinzufügen',
   removeFromBookmarks: 'Aus Lesezeichen entfernen',
@@ -1013,6 +1017,7 @@ const uk: Translations = {
   playerRemoteHelp: '← / → · 10 сек.   ↑ · налаштування   OK · пауза   Назад · вихід',
   playerEndsAt: 'Закінчиться о {time}',
   playbackStartFailed: 'Не вдалося запустити відтворення',
+  exitPlayer: 'Вийти з плеєра',
 
   addToBookmarks: 'Додати до закладок',
   removeFromBookmarks: 'Видалити із закладок',

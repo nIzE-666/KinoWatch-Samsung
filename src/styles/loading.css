@@ -1,5 +1,15 @@
 
 
+.error-boundary {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-bg);
+}
+
 .error-state {
   display: flex;
   flex-direction: column;
@@ -20,16 +30,20 @@
 }
 
 .error-retry-button {
-  padding: 8px 24px;
+  padding: 10px 28px;
   background: #e50914;
   color: white;
-  border: none;
+  border: 2px solid transparent;
   border-radius: var(--radius-sm);
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 600;
   cursor: pointer;
 }
 
-.error-retry-button:hover {
+.error-retry-button:hover,
+.error-retry-button.focused {
   background: #f40612;
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
 }
 

@@ -35,6 +35,8 @@ import {
   getContentTypes,
   getTVChannels,
   setOnAuthError,
+  isAuthFailure,
+  TOKEN_CLOCK_SKEW_MS,
   ApiError
 } from '../../src/api/kinopub'
 import { invalidateCache } from '../../src/api/cache'
@@ -179,6 +181,28 @@ describe('kinopub API', () => {
       const body = new URLSearchParams(call[1].body)
       expect(body.get('grant_type')).toBe('device_token')
       expect(body.get('code')).toBe('test-device-code')
+    })
+    it('returns null on slow_down and non-JSON 502/503 without losing device code', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          json: async () => ({ error: 'slow_down' })
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 502,
+          json: async () => { throw new SyntaxError('Unexpected token <') }
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          json: async () => { throw new SyntaxError('Unexpected token <') }
+        })
+
+      expect(await pollForToken('device-code')).toBeNull()
+      expect(await pollForToken('device-code')).toBeNull()
+      expect(await pollForToken('device-code')).toBeNull()
     })
   })
 
@@ -515,6 +539,30 @@ describe('kinopub API', () => {
       expect(second).toEqual(first)
       expect(await getMediaLinks(77)).toEqual(first)
       expect(mockFetch).toHaveBeenCalledTimes(2)
+    })
+    it('cancels only the aborted caller while another concurrent caller still resolves', async () => {
+      let resolveFetch!: (value: unknown) => void
+      mockFetch.mockImplementationOnce(() => new Promise(resolve => { resolveFetch = resolve }))
+
+      const abort = new AbortController()
+      const p1 = getMediaLinks(88, { signal: abort.signal })
+      const p2 = getMediaLinks(88)
+
+      abort.abort()
+      await expect(p1).rejects.toMatchObject({ name: 'AbortError' })
+
+      resolveFetch({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          files: [{ quality: '1080p', url: { hls4: 'https://example.com/88.m3u8' } }],
+          subtitles: []
+        })
+      })
+
+      const links = await p2
+      expect(links.files[0].url.hls4).toBe('https://example.com/88.m3u8')
+      expect(mockFetch).toHaveBeenCalledTimes(1)
     })
   })
 
@@ -898,10 +946,9 @@ describe('kinopub API', () => {
     })
 
     it('throws ApiError on failure', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 401
-      })
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status: 401 })
+        .mockResolvedValueOnce({ ok: false, status: 401 })
 
       await expect(getUser()).rejects.toThrow(ApiError)
     })
@@ -1209,8 +1256,45 @@ describe('kinopub API', () => {
       mockFetch
         .mockResolvedValueOnce({ ok: false, status: 401 })
         .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ items: [] }) })
+        .mockResolvedValueOnce({ ok: false, status: 401 })
 
       await expect(getWatching()).rejects.toThrow(ApiError)
+    })
+
+    it('throws ApiError when both watching endpoints fail', async () => {
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status: 500 })
+        .mockResolvedValueOnce({ ok: false, status: 503 })
+
+      await expect(getWatching()).rejects.toThrow(ApiError)
+    })
+
+    it('does not cache partial watching response when one endpoint fails', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [{ id: 1, title: 'Movie 1', type: 'movie', year: 2023, posters: {} }] })
+        })
+        .mockResolvedValueOnce({ ok: false, status: 500 })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [{ id: 1, title: 'Movie 1', type: 'movie', year: 2023, posters: {} }] })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [{ id: 2, title: 'Series 1', type: 'serial', year: 2023, posters: {} }] })
+        })
+
+      const partial = await getWatching({ enrich: false })
+      expect(partial).toHaveLength(1)
+
+      // Second call must hit network again because partial result was not cached.
+      const complete = await getWatching({ enrich: false })
+      expect(complete).toHaveLength(2)
+      expect(mockFetch).toHaveBeenCalledTimes(4)
     })
   })
 
@@ -1237,7 +1321,9 @@ describe('kinopub API', () => {
       }
       localStorage.setItem('kpuppy_tokens', JSON.stringify(tokens))
 
-      mockFetch.mockResolvedValueOnce({ ok: false, status: 401 })
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status: 401 })
+        .mockResolvedValueOnce({ ok: false, status: 401 })
 
       const callback = vi.fn()
       setOnAuthError(callback)
@@ -2668,6 +2754,46 @@ describe('kinopub API', () => {
       expect(d1).toEqual(d2)
       expect(h1).toEqual(h2)
       expect(mockFetch).toHaveBeenCalledTimes(2)
+    })
+
+    it('preserves tokens and skips onAuthError when runtime refresh fails with 5xx, 429, or network error', async () => {
+      const onAuthError = vi.fn()
+      setOnAuthError(onAuthError)
+      const tokens = {
+        access: 'expiring-token',
+        refresh: 'valid-refresh',
+        expiresAt: Date.now() + TOKEN_CLOCK_SKEW_MS - 5000
+      }
+      localStorage.setItem('kpuppy_tokens', JSON.stringify(tokens))
+
+      // 503 during proactive refresh
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 503 })
+      await expect(getBookmarkFolders()).rejects.toThrow(ApiError)
+      expect(onAuthError).not.toHaveBeenCalled()
+
+      // Network error during proactive refresh
+      mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      await expect(getBookmarkFolders()).rejects.toThrow(TypeError)
+      expect(onAuthError).not.toHaveBeenCalled()
+
+      // 429 during 401 retry refresh
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'stale-token',
+        refresh: 'valid-refresh',
+        expiresAt: Date.now() + 3600_000
+      }))
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status: 401 })
+        .mockResolvedValueOnce({ ok: false, status: 429 })
+      await expect(getBookmarkFolders()).rejects.toThrow(ApiError)
+      expect(onAuthError).not.toHaveBeenCalled()
+
+      expect(isAuthFailure(new ApiError('bad', 400))).toBe(true)
+      expect(isAuthFailure(new ApiError('unauth', 401))).toBe(true)
+      expect(isAuthFailure(new ApiError('rate', 429))).toBe(false)
+      expect(isAuthFailure(new ApiError('err', 503))).toBe(false)
+      expect(isAuthFailure(new TypeError('offline'))).toBe(false)
+      setOnAuthError(null)
     })
   })
 })

@@ -30,13 +30,17 @@ vi.mock('../src/storage', () => ({
   findAudioIndex: vi.fn(() => 0),
 }))
 
-vi.mock('../src/api/kinopub', () => ({
-  ApiError: class ApiError extends Error {
+vi.mock('../src/api/kinopub', () => {
+  class MockApiError extends Error {
     constructor(message: string, public status: number) {
       super(message)
       this.name = 'ApiError'
     }
-  },
+  }
+  return {
+  ApiError: MockApiError,
+  TOKEN_CLOCK_SKEW_MS: 60_000,
+  isAuthFailure: (err: unknown) => err instanceof MockApiError && (err.status === 400 || err.status === 401),
   refreshAccessToken: vi.fn(),
   getItem: vi.fn(),
   getMediaLinks: vi.fn(() => Promise.resolve({ files: [], subtitles: [] })),
@@ -99,7 +103,8 @@ vi.mock('../src/api/kinopub', () => ({
     interval: 5
   })),
   pollForToken: vi.fn(() => Promise.resolve(null)),
-}))
+  }
+})
 
 vi.mock('../src/webos/player', () => ({
   launchNativePlayer: vi.fn(),
@@ -215,6 +220,27 @@ describe('App Navigation', () => {
       await waitFor(() => {
         expect(storage.saveTokens).toHaveBeenCalled()
         expect(document.querySelector('.startup-error-screen')).toBeNull()
+      })
+    })
+
+    it('proactively refreshes tokens within TOKEN_CLOCK_SKEW_MS on startup', async () => {
+      vi.mocked(storage.isAuthenticated).mockReturnValue(true)
+      vi.mocked(storage.getTokens).mockReturnValue({
+        access: 'expiring-token',
+        refresh: 'refresh-token',
+        expiresAt: Date.now() + 30_000
+      })
+      vi.mocked(kinopub.refreshAccessToken).mockResolvedValue({
+        accessToken: 'fresh-token',
+        refreshToken: 'fresh-refresh',
+        expiresIn: 3600
+      })
+
+      renderApp()
+
+      await waitFor(() => {
+        expect(kinopub.refreshAccessToken).toHaveBeenCalledWith('refresh-token')
+        expect(storage.saveTokens).toHaveBeenCalled()
       })
     })
   })

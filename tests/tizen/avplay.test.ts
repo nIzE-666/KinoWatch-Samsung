@@ -218,4 +218,31 @@ describe('Samsung AVPlay', () => {
     player.suspend()
     expect(player.restore()).toBe(false)
   })
+
+  it('returns false from restore when post-restore AVPlay state is IDLE or NONE', async () => {
+    api.suspend = vi.fn()
+    api.restore = vi.fn(() => { state = 'IDLE' })
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/a.m3u8')
+    prepare(); await result
+
+    player.suspend()
+    expect(player.restore()).toBe(false)
+  })
+
+  it('times out hung seekTo calls and clears seeking state', async () => {
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/a.m3u8')
+    prepare(); await result
+
+    vi.mocked(api.seekTo).mockImplementationOnce(() => {})
+    const hungSeek = player.seek(45)
+    const caught = hungSeek.catch(err => err.message)
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(await caught).toBe('AVPlay: SeekTimeout')
+
+    // Subsequent seek must be allowed because seeking flag was cleared.
+    vi.mocked(api.seekTo).mockImplementationOnce((_ms, success) => success())
+    await expect(player.seek(60)).resolves.toBe(true)
+  })
 })

@@ -282,4 +282,58 @@ describe('Samsung player recovery and remote controls', () => {
     /></I18nProvider>)
     await waitFor(() => expect(api.setSelectTrack).toHaveBeenCalledWith('TEXT', 4))
   })
+
+  it('cancels active load on document.hidden and reloads on Play when visible again', async () => {
+    let firstPrepare = true
+    vi.mocked(api.prepareAsync).mockImplementation(success => {
+      if (firstPrepare) {
+        firstPrepare = false
+        return // hang initial preparation
+      }
+      state = 'READY'
+      success()
+    })
+    mount()
+    await waitFor(() => expect(api.open).toHaveBeenCalledTimes(1))
+
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    expect(api.close).toHaveBeenCalled()
+
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+
+    key(13) // OK reloads since restoreFailed was flagged
+    await waitFor(() => expect(api.open).toHaveBeenCalledTimes(2))
+    expect(state).toBe('PLAYING')
+  })
+
+  it('attributes cleanup flush to the previous episode target and avoids duplicate flush on episode switch', async () => {
+    const onPlayNextEpisode = vi.fn()
+    const { rerender } = render(<I18nProvider><SamsungPlayerScreen
+      url="https://example.test/e1.m3u8" files={files} initialQuality="720p" title="Series E1"
+      itemId={500} mediaId={11} season={1} episode={1}
+      onPlayNextEpisode={onPlayNextEpisode}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    act(() => listener.oncurrentplaytime(95000))
+    onTimeUpdate.mockClear()
+
+    // Trigger end of E1 -> flushes once for E1, then parent switches props to E2.
+    act(() => listener.onstreamcompleted())
+    expect(onTimeUpdate).toHaveBeenCalledTimes(1)
+    expect(onTimeUpdate).toHaveBeenCalledWith(95, { itemId: 500, video: 1, season: 1 })
+    expect(onPlayNextEpisode).toHaveBeenCalledOnce()
+
+    rerender(<I18nProvider><SamsungPlayerScreen
+      url="https://example.test/e2.m3u8" files={files} initialQuality="720p" title="Series E2"
+      itemId={500} mediaId={12} season={1} episode={2}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledTimes(2))
+
+    // Cleanup of E1 must NOT flush a duplicate or attribute E1 time to E2.
+    expect(onTimeUpdate).toHaveBeenCalledTimes(1)
+  })
 })

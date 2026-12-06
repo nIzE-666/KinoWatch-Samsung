@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks'
-import type { PlayerProps } from './PlayerScreen'
+import type { PlaybackProgressTarget, PlayerProps } from './PlayerScreen'
 import { getMediaLinks, type Subtitle, type VideoFile } from '../api/kinopub'
 import { SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
 import { streamCandidates } from '../tizen/streamCandidates'
@@ -62,6 +62,11 @@ function trackLabel(track: AVPlayTrack): string {
   } catch { return `Track ${track.index + 1}` }
 }
 
+function buildProgressTarget(itemId?: number, episode?: number, season?: number): PlaybackProgressTarget | undefined {
+  if (!itemId) return undefined
+  return { itemId, video: episode ?? 1, season }
+}
+
 export function SamsungPlayerScreen(props: PlayerProps) {
   const { t } = useI18n()
   const tRef = useRef(t)
@@ -69,6 +74,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const latest = useRef(props)
   latest.current = props
   const session = useRef<SamsungAVPlayer | null>(null)
+  const activeTarget = useRef<PlaybackProgressTarget | undefined>(buildProgressTarget(props.itemId, props.episode, props.season))
+  const skipCleanupFlush = useRef(false)
   const time = useRef(props.startTime || 0)
   const durationRef = useRef(0)
   const liveRef = useRef(false)
@@ -137,7 +144,14 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     setSeekDelta(null)
   }, [])
 
-  const flush = useCallback(() => latest.current.onTimeUpdate?.(time.current), [])
+  const flushWithTarget = useCallback((target?: PlaybackProgressTarget) => {
+    const callback = latest.current.onTimeUpdate
+    if (!callback) return
+    if (target) callback(time.current, target)
+    else callback(time.current)
+  }, [])
+
+  const flush = useCallback(() => flushWithTarget(activeTarget.current), [flushWithTarget])
 
   const leave = useCallback(() => {
     loadSequence.current++
@@ -145,6 +159,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     window.clearTimeout(recoveryTimer.current)
     refreshAbort.current?.abort()
     flush()
+    skipCleanupFlush.current = true
     session.current?.close()
     latest.current.onBack()
   }, [clearPendingSeek, flush])
@@ -275,6 +290,11 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   recoverRef.current = recoverConnection
 
   useEffect(() => {
+    const sessionTarget = buildProgressTarget(props.itemId, props.episode, props.season)
+    activeTarget.current = sessionTarget
+    skipCleanupFlush.current = false
+    const flushSession = () => flushWithTarget(sessionTarget)
+
     const api = window.webapis?.avplay
     if (!api) {
       setError(tRef.current.playerAvplayUnavailable)
@@ -313,6 +333,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     setVisible(true)
     const player = new SamsungAVPlayer(api, {
       onTime: seconds => {
+        skipCleanupFlush.current = false
         time.current = seconds
         const integer = Math.floor(seconds)
         if (lastDisplayedSecond.current !== integer) {
@@ -358,7 +379,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       },
       onPlaying: value => { playing.current = value; setIsPlaying(value) },
       onEnded: () => {
-        flush()
+        flushSession()
+        if (latest.current.onPlayNextEpisode) {
+          skipCleanupFlush.current = true
+        }
         ended.current = true
         setVisible(true)
         latest.current.onPlayNextEpisode?.()
@@ -369,33 +393,49 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     void reload(props.url, props.startTime || 0, false)
     const lifecycle = () => {
       if (document.hidden) {
-        flush()
-        player.suspend()
+        window.clearTimeout(recoveryTimer.current)
+        recoveryTimer.current = 0
+        refreshAbort.current?.abort()
+        flushSession()
+        if (loading.current) {
+          loadSequence.current++
+          player.close()
+          loading.current = false
+          lastBufferBusy.current = false
+          setBuffering(false)
+          restoreFailed.current = true
+        } else {
+          player.suspend()
+        }
       } else {
-        const restored = player.restore()
-        restoreFailed.current = !restored
+        if (!restoreFailed.current) {
+          const restored = player.restore()
+          restoreFailed.current = !restored
+        }
         setVisible(true)
       }
     }
-    const periodic = window.setInterval(() => { if (playing.current) flush() }, 10000)
+    const periodic = window.setInterval(() => { if (playing.current) flushSession() }, 10000)
     document.addEventListener('visibilitychange', lifecycle)
-    window.addEventListener('pagehide', flush)
+    window.addEventListener('pagehide', flushSession)
     return () => {
       loadSequence.current++
       clearPendingSeek()
       window.clearTimeout(recoveryTimer.current)
       refreshAbort.current?.abort()
-      flush()
+      if (!skipCleanupFlush.current) {
+        flushSession()
+      }
       subtitleAbort.current?.abort()
       player.close()
       session.current = null
       window.clearInterval(periodic)
       document.removeEventListener('visibilitychange', lifecycle)
-      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('pagehide', flushSession)
       document.body.classList.remove('avplay-active')
       document.documentElement.classList.remove('avplay-active')
     }
-  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flush, recoverConnection, clearPendingSeek])
+  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flushWithTarget, recoverConnection, clearPendingSeek])
 
   useEffect(() => {
     if (!visible || panel || toolbar || !isPlaying || error || buffering) return
@@ -584,7 +624,11 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       seasonNumber: season.number,
       episodeNumber: episode.number,
       label: `${season.number === 0 ? '' : `S${season.number} `}E${episode.number} ${episode.title || ''}`,
-      apply: () => { flush(); props.onPlayEpisode?.(season.number, episode.number) }
+      apply: () => {
+        flush()
+        skipCleanupFlush.current = true
+        props.onPlayEpisode?.(season.number, episode.number)
+      }
     })
     return list
   }, [])
@@ -624,8 +668,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     { label: `2 · ${t.audio}`, apply: () => openPanel('audio') },
     { label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
     ...(choices.episodes.length ? [{ label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
-    ...(props.onPlayPreviousEpisode ? [{ label: `◀ ${t.previousEpisode}`, apply: () => { flush(); props.onPlayPreviousEpisode?.() } }] : []),
-    ...(props.onPlayNextEpisode ? [{ label: `${t.nextEpisode} ▶`, apply: () => { flush(); props.onPlayNextEpisode?.() } }] : [])
+    ...(props.onPlayPreviousEpisode ? [{ label: `◀ ${t.previousEpisode}`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayPreviousEpisode?.() } }] : []),
+    ...(props.onPlayNextEpisode ? [{ label: `${t.nextEpisode} ▶`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayNextEpisode?.() } }] : [])
   ]
   const safeButtonIndex = Math.min(buttonIndex, Math.max(0, buttons.length - 1))
 

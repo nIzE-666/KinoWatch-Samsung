@@ -12,16 +12,17 @@ import { SettingsScreen } from './screens/SettingsScreen'
 import { UserScreen } from './screens/UserScreen'
 import { SeasonsScreen } from './screens/SeasonsScreen'
 import { NewEpisodesScreen } from './screens/NewEpisodesScreen'
-import { PlayerScreen } from './screens/PlayerScreen'
+import { PlayerScreen, type PlaybackProgressTarget } from './screens/PlayerScreen'
 import { SamsungPlaybackScreen } from './screens/SamsungPlaybackScreen'
 import { isTizen } from './platform/tizen'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { RemoteDebugOverlay } from './components/RemoteDebugOverlay'
 import { LoadingState } from './components/LoadingSpinner'
 import { ALL_MENU_ITEMS_COUNT, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
 import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, ReturnToState } from './storage'
-import { ApiError, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem } from './api/kinopub'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce } from './preferredDefaults'
 import { saveTokens } from './storage'
 import { launchNativePlayer, getStreamUrl, withHlsAudioIndex, getAvailableQualities } from './webos/player'
@@ -197,7 +198,7 @@ export function App() {
       return
     }
 
-    if (Date.now() >= tokens.expiresAt) {
+    if (Date.now() + TOKEN_CLOCK_SKEW_MS >= tokens.expiresAt) {
       try {
         const newTokens = await refreshAccessToken(tokens.refresh)
         saveTokens({
@@ -207,8 +208,7 @@ export function App() {
         })
         setState(prev => ({ ...prev, authenticated: true }))
       } catch (err) {
-        const isAuthError = err instanceof ApiError && (err.status === 400 || err.status === 401)
-        if (isAuthError) {
+        if (isAuthFailure(err)) {
           clearTokens()
           setState(prev => ({ ...prev, authenticated: false }))
         } else {
@@ -442,14 +442,15 @@ export function App() {
     }))
   }, [])
 
-  const handleTimeUpdate = useCallback((time: number) => {
+  const handleTimeUpdate = useCallback((time: number, target?: PlaybackProgressTarget) => {
     const player = stateRef.current.player
-    if (!player || !player.itemId) return
+    const itemId = target ? target.itemId : player?.itemId
+    if (!itemId) return
     markTime({
-      id: player.itemId,
+      id: itemId,
       time: Math.floor(time),
-      video: player.video,
-      season: player.season
+      video: target ? target.video : (player?.video ?? 1),
+      season: target ? target.season : player?.season
     }).catch(err => {
       if (import.meta.env.DEV) console.error('markTime failed:', err)
     })
@@ -841,7 +842,11 @@ export function App() {
   }
 
   if (!state.authenticated) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />
+    return (
+      <ErrorBoundary>
+        <AuthScreen onAuthenticated={handleAuthenticated} />
+      </ErrorBoundary>
+    )
   }
 
   const PlaybackScreen = isTizen() && getLocalSettings().playerType === 'native' ? SamsungPlaybackScreen : PlayerScreen
@@ -849,42 +854,48 @@ export function App() {
   if (state.player) {
     return (
       <>
-        <PlaybackScreen
-          url={state.player.url}
-          title={state.player.title}
-          poster={state.player.poster}
-          audios={state.player.audios}
-          subtitles={state.player.subtitles}
-          files={state.player.files}
-          streamingType={state.player.streamingType}
-          initialQuality={state.player.initialQuality}
-          startTime={state.player.startTime}
-          initialAudioIndex={state.player.initialAudioIndex}
-          itemId={state.player.itemId}
-          mediaId={state.player.mediaId}
-          nextEpisodeMediaId={state.player.nextEpisodeMediaId}
-          previousEpisode={state.player.previousEpisode}
-          nextEpisode={state.player.nextEpisode}
-          season={state.player.season}
-          episode={state.player.episode}
-          seasonsSummary={state.player.seasonsSummary}
-          onPlayPreviousEpisode={state.player.previousEpisode ? () => {
-            const player = stateRef.current.player
-            const target = player?.previousEpisode
-            if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
-          } : undefined}
-          onPlayNextEpisode={state.player.nextEpisode ? () => {
-            const player = stateRef.current.player
-            const target = player?.nextEpisode
-            if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
-          } : undefined}
-          onPlayEpisode={state.player.seasonsSummary?.length ? (targetSeason, targetEpisode) => {
-            const player = stateRef.current.player
-            if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: player.initialQuality })
-          } : undefined}
+        <ErrorBoundary
           onBack={handleClosePlayer}
-          onTimeUpdate={handleTimeUpdate}
-        />
+          onRetry={handleClosePlayer}
+          retryLabel={t.exitPlayer}
+        >
+          <PlaybackScreen
+            url={state.player.url}
+            title={state.player.title}
+            poster={state.player.poster}
+            audios={state.player.audios}
+            subtitles={state.player.subtitles}
+            files={state.player.files}
+            streamingType={state.player.streamingType}
+            initialQuality={state.player.initialQuality}
+            startTime={state.player.startTime}
+            initialAudioIndex={state.player.initialAudioIndex}
+            itemId={state.player.itemId}
+            mediaId={state.player.mediaId}
+            nextEpisodeMediaId={state.player.nextEpisodeMediaId}
+            previousEpisode={state.player.previousEpisode}
+            nextEpisode={state.player.nextEpisode}
+            season={state.player.season}
+            episode={state.player.episode}
+            seasonsSummary={state.player.seasonsSummary}
+            onPlayPreviousEpisode={state.player.previousEpisode ? () => {
+              const player = stateRef.current.player
+              const target = player?.previousEpisode
+              if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
+            } : undefined}
+            onPlayNextEpisode={state.player.nextEpisode ? () => {
+              const player = stateRef.current.player
+              const target = player?.nextEpisode
+              if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
+            } : undefined}
+            onPlayEpisode={state.player.seasonsSummary?.length ? (targetSeason, targetEpisode) => {
+              const player = stateRef.current.player
+              if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: player.initialQuality })
+            } : undefined}
+            onBack={handleClosePlayer}
+            onTimeUpdate={handleTimeUpdate}
+          />
+        </ErrorBoundary>
         {state.playerPreparing && (
           <div class="player-preparing-overlay" role="status" aria-live="polite">
             <LoadingState size="lg" message={t.loading} className="loading-container-fullheight" />
@@ -1065,6 +1076,7 @@ export function App() {
         menuFocusIndex={state.menuFocusIndex}
         isMenuFocused={isMenuFocused}
         onMenuSelect={handleMenuSelect}
+        onNavigateToMenu={handleNavigateToMenu}
       >
         <div class="screen-stack">
           <div

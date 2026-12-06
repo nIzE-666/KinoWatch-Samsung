@@ -70,6 +70,12 @@ function playVideo(video: HTMLVideoElement | null | undefined): void {
   })
 }
 
+export interface PlaybackProgressTarget {
+  itemId: number
+  video: number
+  season?: number
+}
+
 export interface PlayerProps {
   url: string
   title: string
@@ -94,7 +100,7 @@ export interface PlayerProps {
   onPlayNextEpisode?: () => void
   onPlayEpisode?: (season: number, episode: number) => void
   onBack: () => void
-  onTimeUpdate?: (time: number) => void
+  onTimeUpdate?: (time: number, target?: PlaybackProgressTarget) => void
 }
 
 interface ControlsState {
@@ -165,6 +171,7 @@ export function PlayerScreen({
   const startTimeAppliedRef = useRef(false)
   const resumeAfterReloadRef = useRef<number | null>(null)
   const endedNavigationRef = useRef(false)
+  const skipCleanupFlushRef = useRef(false)
   const hlsRef = useRef<Hls | null>(null)
   const mseFallbackTriedRef = useRef(false)
   const liveStreamRef = useRef(false)
@@ -226,8 +233,20 @@ export function PlayerScreen({
     }
   }, [])
 
+  const progressTarget = useMemo<PlaybackProgressTarget | undefined>(
+    () => (itemId > 0 ? { itemId, video: episode ?? 1, season } : undefined),
+    [itemId, episode, season]
+  )
+
+  const reportTime = useCallback((value: number) => {
+    if (!onTimeUpdate) return
+    if (progressTarget) onTimeUpdate(value, progressTarget)
+    else onTimeUpdate(value)
+  }, [onTimeUpdate, progressTarget])
+
   useEffect(() => {
     endedNavigationRef.current = false
+    skipCleanupFlushRef.current = false
     startTimeAppliedRef.current = false
     resumeAfterReloadRef.current = null
     lastTimeRef.current = 0
@@ -271,9 +290,9 @@ export function PlayerScreen({
     const value = Math.floor(time ?? video?.currentTime ?? 0)
     if (value > 0) {
       lastTimeRef.current = value
-      onTimeUpdate?.(value)
+      reportTime(value)
     }
-  }, [onTimeUpdate])
+  }, [reportTime])
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -283,10 +302,10 @@ export function PlayerScreen({
       if (!Number.isFinite(value) || value <= 0) return
       if (Math.abs(value - lastTimeRef.current) < 1) return
       lastTimeRef.current = value
-      onTimeUpdate?.(value)
+      reportTime(value)
     }, PROGRESS_SAVE_INTERVAL_MS)
     return () => window.clearInterval(id)
-  }, [onTimeUpdate])
+  }, [reportTime])
 
   useEffect(() => {
     const flushIfHidden = () => {
@@ -572,8 +591,9 @@ export function PlayerScreen({
 
   const playAdjacentEpisode = useCallback((callback?: () => void) => {
     if (!callback) return
-    videoRef.current?.pause()
     flushTime()
+    skipCleanupFlushRef.current = true
+    videoRef.current?.pause()
     callback()
   }, [flushTime])
 
@@ -860,8 +880,9 @@ export function PlayerScreen({
       setControls(prev => ({ ...prev, activePanel: 'none' }))
       return
     }
-    videoRef.current?.pause()
     flushTime()
+    skipCleanupFlushRef.current = true
+    videoRef.current?.pause()
     onPlayEpisode(seasonNumber, episodeNumber)
   }, [onPlayEpisode, season, episode, flushTime])
 
@@ -893,20 +914,27 @@ export function PlayerScreen({
     const video = videoRef.current
     if (!video) return
 
-    const handlePlay = () => setIsPlaying(true)
+    const handlePlay = () => {
+      skipCleanupFlushRef.current = false
+      setIsPlaying(true)
+    }
     const handlePause = () => {
       setIsPlaying(false)
-      flushTime(video.currentTime)
+      if (!skipCleanupFlushRef.current) {
+        flushTime(video.currentTime)
+      }
     }
     const handleEnded = () => {
       setIsPlaying(false)
       flushTime(Number.isFinite(video.duration) ? video.duration : video.currentTime)
       if (onPlayNextEpisode && !endedNavigationRef.current) {
         endedNavigationRef.current = true
+        skipCleanupFlushRef.current = true
         onPlayNextEpisode()
       }
     }
     const handleTimeUpdate = () => {
+      skipCleanupFlushRef.current = false
       const displayedSecond = Math.floor(video.currentTime)
       if (displayedSecond !== displayedTimeSecondRef.current) {
         displayedTimeSecondRef.current = displayedSecond
@@ -914,7 +942,7 @@ export function PlayerScreen({
       }
       if (onTimeUpdate && Math.abs(video.currentTime - lastTimeRef.current) >= 10) {
         lastTimeRef.current = video.currentTime
-        onTimeUpdate(video.currentTime)
+        reportTime(video.currentTime)
       }
     }
     const handleDurationChange = () => setDuration(Number.isFinite(video.duration) ? video.duration : 0)
@@ -984,7 +1012,7 @@ export function PlayerScreen({
       video.removeEventListener('progress', handleProgress)
       video.removeEventListener('loadedmetadata', handleLoadedMetadata)
     }
-  }, [startTime, onTimeUpdate, onPlayNextEpisode, flushTime, url, canUseMseHls, useMseHls])
+  }, [startTime, onTimeUpdate, reportTime, onPlayNextEpisode, flushTime, url, canUseMseHls, useMseHls])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1259,8 +1287,9 @@ export function PlayerScreen({
           e.preventDefault()
           break
         case KEY_CODES.TIZEN_BACK:
-            case KEY_CODES.BACK:
+        case KEY_CODES.BACK:
           flushTime()
+          skipCleanupFlushRef.current = true
           onBack()
           e.preventDefault()
           break
@@ -1332,7 +1361,9 @@ export function PlayerScreen({
 
   useEffect(() => {
     return () => {
-      flushTime()
+      if (!skipCleanupFlushRef.current) {
+        flushTime()
+      }
     }
   }, [flushTime])
 

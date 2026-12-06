@@ -316,6 +316,109 @@ export class ApiError extends Error {
   }
 }
 
+export function isAuthFailure(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 400 || err.status === 401)
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('Aborted', 'AbortError')
+  }
+  const err = new Error('Aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(createAbortError())
+  }
+
+  let onAbort: (() => void) | null = null
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      promise.catch(() => {})
+      reject(createAbortError())
+    }
+    signal.addEventListener('abort', onAbort)
+  })
+
+  const cleanup = () => {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort)
+      onAbort = null
+    }
+  }
+
+  return Promise.race([promise, abortPromise]).then(
+    value => {
+      cleanup()
+      return value
+    },
+    err => {
+      cleanup()
+      throw err
+    }
+  )
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const externalSignal = options.signal
+  let onExternalAbort: (() => void) | null = null
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      onExternalAbort = () => controller.abort()
+      externalSignal.addEventListener('abort', onExternalAbort)
+    }
+  }
+
+  const cleanupExternalSignal = () => {
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+
+  const fetchOptions: RequestInit = controller
+    ? { ...options, signal: controller.signal }
+    : options
+
+  let timedOut = false
+  return new Promise<Response>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      timedOut = true
+      controller?.abort()
+      cleanupExternalSignal()
+      reject(new ApiError('Request timeout', 408))
+    }, timeoutMs)
+
+    fetch(url, fetchOptions).then(
+      (res) => {
+        window.clearTimeout(timer)
+        cleanupExternalSignal()
+        resolve(res)
+      },
+      (err) => {
+        window.clearTimeout(timer)
+        cleanupExternalSignal()
+        if (timedOut) {
+          reject(new ApiError('Request timeout', 408))
+        } else {
+          reject(err)
+        }
+      }
+    )
+  })
+}
+
 function mapToMovieItem(item: Record<string, unknown>): MovieItem {
   return {
     id: item.id as number,
@@ -346,7 +449,7 @@ function mapToBookmarkFolder(folder: Record<string, unknown>): BookmarkFolder {
 export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
   const body = `grant_type=device_code&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}`
 
-  const response = await fetch(`${BASE_URL}/oauth2/device`, {
+  const response = await fetchWithTimeout(`${BASE_URL}/oauth2/device`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body
@@ -367,8 +470,8 @@ export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
 }
 
 export async function pollForToken(deviceCode: string): Promise<TokenResponse | null> {
-  const body = `grant_type=device_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&code=${deviceCode}`
-  const response = await fetch(`${BASE_URL}/oauth2/device`, {
+  const body = `grant_type=device_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&code=${encodeURIComponent(deviceCode)}`
+  const response = await fetchWithTimeout(`${BASE_URL}/oauth2/device`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded'
@@ -376,26 +479,38 @@ export async function pollForToken(deviceCode: string): Promise<TokenResponse | 
     body
   })
 
-  const data = await response.json()
-
-  if (data.error === 'authorization_pending') {
+  if (response.status >= 500 || response.status === 429) {
     return null
   }
 
-  if (!response.ok || data.error) {
-    throw new ApiError(data.error || 'Failed to get token', response.status)
+  let data: Record<string, unknown> | null = null
+  try {
+    data = await response.json()
+  } catch {
+    if (!response.ok) {
+      throw new ApiError(`Failed to get token: ${response.status}`, response.status)
+    }
+    return null
+  }
+
+  if (data?.error === 'authorization_pending' || data?.error === 'slow_down') {
+    return null
+  }
+
+  if (!response.ok || !data || data.error) {
+    throw new ApiError(String(data?.error || 'Failed to get token'), response.status)
   }
 
   return {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token,
-    expiresIn: data.expires_in
+    accessToken: data.access_token as string,
+    refreshToken: data.refresh_token as string,
+    expiresIn: data.expires_in as number
   }
 }
 
 export async function refreshAccessToken(refreshToken: string): Promise<TokenResponse> {
   const body = `grant_type=refresh_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&refresh_token=${encodeURIComponent(refreshToken)}`
-  const response = await fetch(`${BASE_URL}/oauth2/token`, {
+  const response = await fetchWithTimeout(`${BASE_URL}/oauth2/token`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded'
@@ -415,13 +530,14 @@ export async function refreshAccessToken(refreshToken: string): Promise<TokenRes
   }
 }
 
-const TOKEN_CLOCK_SKEW_MS = 60_000
+export const TOKEN_CLOCK_SKEW_MS = 60_000
 let refreshPromise: Promise<Tokens> | null = null
 
 async function forceRefreshTokens(refreshToken: string): Promise<Tokens> {
   if (!refreshPromise) {
-    refreshPromise = refreshAccessToken(refreshToken)
-      .then(newTokens => {
+    refreshPromise = (async () => {
+      try {
+        const newTokens = await refreshAccessToken(refreshToken)
         if (!newTokens?.accessToken) {
           throw new ApiError('Token refresh failed', 401)
         }
@@ -432,10 +548,10 @@ async function forceRefreshTokens(refreshToken: string): Promise<Tokens> {
         }
         saveTokens(updatedTokens)
         return updatedTokens
-      })
-      .finally(() => {
+      } finally {
         refreshPromise = null
-      })
+      }
+    })()
   }
 
   return await refreshPromise
@@ -454,9 +570,12 @@ async function ensureFreshTokens(): Promise<Tokens> {
 
   try {
     return await forceRefreshTokens(tokens.refresh)
-  } catch {
-    handleAuthError()
-    throw new ApiError('Token refresh failed', 401)
+  } catch (err) {
+    if (isAuthFailure(err)) {
+      handleAuthError()
+      throw new ApiError('Token refresh failed', 401)
+    }
+    throw err
   }
 }
 
@@ -476,62 +595,18 @@ async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 200
   }
   headers['Authorization'] = `Bearer ${accessToken}`
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-  const externalSignal = options.signal
-  let onExternalAbort: (() => void) | null = null
-  if (controller && externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort()
-    } else {
-      onExternalAbort = () => controller.abort()
-      externalSignal.addEventListener('abort', onExternalAbort)
-    }
-  }
-
-  const cleanupExternalSignal = () => {
-    if (externalSignal && onExternalAbort) {
-      externalSignal.removeEventListener('abort', onExternalAbort)
-    }
-  }
-
-  const fetchOptions: RequestInit = controller
-    ? { ...options, headers, signal: controller.signal }
-    : { ...options, headers }
-
-  let timedOut = false
-  const response = await new Promise<Response>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      timedOut = true
-      controller?.abort()
-      cleanupExternalSignal()
-      reject(new ApiError('Request timeout', 408))
-    }, timeoutMs)
-
-    fetch(url, fetchOptions).then(
-      (res) => {
-        window.clearTimeout(timer)
-        cleanupExternalSignal()
-        resolve(res)
-      },
-      (err) => {
-        window.clearTimeout(timer)
-        cleanupExternalSignal()
-        if (timedOut) {
-          reject(new ApiError('Request timeout', 408))
-        } else {
-          reject(err)
-        }
-      }
-    )
-  })
+  const response = await fetchWithTimeout(url, { ...options, headers }, timeoutMs)
 
   if (response.status === 401) {
     if (!isRetry && freshTokens.refresh) {
       try {
         await forceRefreshTokens(freshTokens.refresh)
-      } catch {
-        handleAuthError()
-        throw new ApiError('Not authenticated', 401)
+      } catch (err) {
+        if (isAuthFailure(err)) {
+          handleAuthError()
+          throw new ApiError('Not authenticated', 401)
+        }
+        throw err
       }
       return authFetch(url, options, timeoutMs, true)
     }
@@ -646,27 +721,37 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
 
   const baseKey = 'watching_base_v2'
   let baseItems = getCached<MovieItem[]>(baseKey)
+  let baseComplete = baseItems !== null
   if (!baseItems) {
-    baseItems = await withInflight(baseKey, async () => {
+    baseItems = await withInflight(baseKey, async (isCurrent) => {
       const [moviesRes, serialsRes] = await Promise.all([
         authFetch(`${BASE_URL}/v1/watching/movies?subscribed=1`),
         authFetch(`${BASE_URL}/v1/watching/serials?subscribed=1`)
       ])
 
+      if (!moviesRes.ok && !serialsRes.ok) {
+        throw new ApiError('Failed to fetch watching list', moviesRes.status || serialsRes.status || 500)
+      }
+
       const moviesData = moviesRes.ok ? await moviesRes.json() : { items: [] }
       const serialsData = serialsRes.ok ? await serialsRes.json() : { items: [] }
       const allItems = [...(moviesData.items || []), ...(serialsData.items || [])]
       const result = allItems.map(mapToMovieItem)
-      setCache(baseKey, result)
+      if (moviesRes.ok && serialsRes.ok && isCurrent()) {
+        setCache(baseKey, result)
+      }
       return result
     })
+    baseComplete = getCached<MovieItem[]>(baseKey) !== null
   }
 
   if (options.enrich === false || baseItems.length === 0) return baseItems
 
-  return withInflight(enrichedKey, async () => {
+  return withInflight(enrichedKey, async (isCurrent) => {
     const result = await enrichMovieItemsMeta(baseItems!, options.concurrency)
-    setCache(enrichedKey, result)
+    if (baseComplete && isCurrent()) {
+      setCache(enrichedKey, result)
+    }
     return result
   })
 }
@@ -676,7 +761,7 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
   const cached = getCached<WatchingItem[]>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const response = await authFetch(`${BASE_URL}/v1/watching/serials?subscribed=1`)
 
     if (!response.ok) {
@@ -698,7 +783,9 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
       new: (item.new || 0) as number
     }))
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -720,7 +807,7 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const query = buildItemsQuery(params)
     const response = await authFetch(`${BASE_URL}/v1/items?${query}`)
 
@@ -740,7 +827,9 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
       }
     }
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -755,7 +844,7 @@ async function getItemsShortcut(
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const searchParams = new URLSearchParams()
     if (type) searchParams.set('type', type)
     searchParams.set('page', page.toString())
@@ -779,7 +868,9 @@ async function getItemsShortcut(
       }
     }
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -875,7 +966,7 @@ export async function getDeviceInfo(): Promise<DeviceInfo> {
   const cached = getCached<DeviceInfo>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const response = await authFetch(`${BASE_URL}/v1/device/info`)
 
     if (!response.ok) {
@@ -897,7 +988,9 @@ export async function getDeviceInfo(): Promise<DeviceInfo> {
         streamingType: device.settings?.streamingType?.value || []
       }
     }
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -1031,9 +1124,13 @@ export interface MediaLinks {
 
 /** Full files + subtitles for a media/video id (Kinopub media-links). */
 export async function getMediaLinks(mediaId: number | string, options?: { refresh?: boolean; signal?: AbortSignal }): Promise<MediaLinks> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    throw createAbortError()
+  }
   const cacheKey = createCacheKey('media-links', mediaId)
   const fetchLinks = async (): Promise<MediaLinks> => {
-    const response = await authFetch(`${BASE_URL}/v1/items/media-links?mid=${mediaId}`, { signal: options?.signal })
+    const response = await authFetch(`${BASE_URL}/v1/items/media-links?mid=${mediaId}`)
     if (!response.ok) {
       throw new ApiError('Failed to fetch media links', response.status)
     }
@@ -1043,16 +1140,18 @@ export async function getMediaLinks(mediaId: number | string, options?: { refres
       subtitles: normalizeSubtitles(data.subtitles)
     }
   }
-  if (options?.refresh) {
-    // Refresh only this video's links after a connection failure. Keep the
-    // catalogue and progress caches warm, and share concurrent refreshes.
-    return withInflight(`${cacheKey}:refresh`, async () => {
-      const result = await fetchLinks()
-      setCache(cacheKey, result)
-      return result
-    })
-  }
-  return cachedFetch(cacheKey, fetchLinks)
+  const sharedPromise = options?.refresh
+    ? withInflight(`${cacheKey}:refresh`, async (isCurrent) => {
+        // Refresh only this video's links after a connection failure. Keep the
+        // catalogue and progress caches warm, and share concurrent refreshes.
+        const result = await fetchLinks()
+        if (isCurrent()) {
+          setCache(cacheKey, result)
+        }
+        return result
+      })
+    : cachedFetch(cacheKey, fetchLinks)
+  return raceWithAbortSignal(sharedPromise, signal)
 }
 
 export async function getItem(id: number): Promise<ItemDetails> {
@@ -1060,7 +1159,7 @@ export async function getItem(id: number): Promise<ItemDetails> {
   const cached = getCached<ItemDetails>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const response = await authFetch(`${BASE_URL}/v1/items/${id}?nolinks=1`)
 
     if (!response.ok) {
@@ -1138,8 +1237,10 @@ export async function getItem(id: number): Promise<ItemDetails> {
       trailer: item.trailer
     }
 
-    setCache(cacheKey, result)
-    setCache(createCacheKey('item-meta', id), itemDetailsToMeta(result))
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+      setCache(createCacheKey('item-meta', id), itemDetailsToMeta(result))
+    }
     return result
   })
 }
@@ -1302,7 +1403,7 @@ export async function getBookmarkFolders(): Promise<BookmarkFolder[]> {
   const cached = getCached<BookmarkFolder[]>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const response = await authFetch(`${BASE_URL}/v1/bookmarks`)
 
     if (!response.ok) {
@@ -1321,7 +1422,9 @@ export async function getBookmarkFolders(): Promise<BookmarkFolder[]> {
 
     const result: BookmarkFolder[] = items.map(mapToBookmarkFolder)
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -1335,7 +1438,7 @@ export async function getBookmarkItems(
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const searchParams = new URLSearchParams()
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
@@ -1358,7 +1461,9 @@ export async function getBookmarkItems(
       }
     }
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -1452,7 +1557,7 @@ export async function getSimilarItems(id: number): Promise<MovieItem[]> {
   const cached = getCached<MovieItem[]>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const response = await authFetch(`${BASE_URL}/v1/items/similar?id=${id}`)
 
     if (!response.ok) {
@@ -1463,7 +1568,9 @@ export async function getSimilarItems(id: number): Promise<MovieItem[]> {
 
     const result: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -1486,7 +1593,7 @@ export async function getCollections(page = 1, perpage = 40): Promise<Collection
   const cached = getCached<CollectionsResponse>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const searchParams = new URLSearchParams()
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
@@ -1514,7 +1621,9 @@ export async function getCollections(page = 1, perpage = 40): Promise<Collection
       }
     }
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
@@ -1559,7 +1668,7 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
   const cached = getCached<HistoryResponse>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async () => {
+  return withInflight(cacheKey, async (isCurrent) => {
     const searchParams = new URLSearchParams()
     searchParams.set('page', page.toString())
     searchParams.set('perpage', Math.min(50, Math.max(1, perpage)).toString())
@@ -1614,7 +1723,9 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
       }
     }
 
-    setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, result)
+    }
     return result
   })
 }
