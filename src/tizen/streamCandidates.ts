@@ -11,14 +11,15 @@ export function streamCandidates(primary: string, files: VideoFile[], quality: s
     primary === urls.hls4 ||
     withHlsAudioIndex(urls.hls4, audioIndex) === primary
   )
-  // Always prefer HLS streams (hls4 -> primary HLS -> hls2 -> hls) because
-  // progressive MP4 hangs/crashes on seek in Samsung AVPlay. Keep HTTP MP4 only
-  // as the final fallback.
+  // Always prefer HLS streams (hls4 -> primary HLS -> hls -> hls2) because
+  // progressive MP4 hangs/crashes on seek in Samsung AVPlay and hls2 returns
+  // PLAYER_ERROR_NOT_SUPPORTED_FORMAT on tested Tizen 5.5 TVs. Keep HTTP MP4
+  // only as the final fallback.
   const hlsCandidates = [
     primaryIsHls4 ? primary : urls?.hls4,
     primaryIsHls ? primary : undefined,
-    urls?.hls2,
-    urls?.hls
+    urls?.hls,
+    urls?.hls2
   ]
     .filter((url): url is string => !!url && /^https?:\/\//i.test(url))
     .map(url => withHlsAudioIndex(url, audioIndex))

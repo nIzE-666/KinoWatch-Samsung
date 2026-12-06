@@ -336,4 +336,23 @@ describe('Samsung player recovery and remote controls', () => {
     // Cleanup of E1 must NOT flush a duplicate or attribute E1 time to E2.
     expect(onTimeUpdate).toHaveBeenCalledTimes(1)
   })
+
+  it('keeps VOD playing and shows method-tagged notice when resume seekTo rejects with TypeMismatchError', async () => {
+    vi.mocked(api.getDuration).mockReturnValue(6659808)
+    vi.mocked(api.seekTo).mockImplementationOnce((_ms, _ok, err) => {
+      err({ name: 'TypeMismatchError' })
+    })
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Resume Movie"
+      mediaId={77} startTime={4961} onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    await waitFor(() => {
+      expect(document.querySelector('.samsung-message')?.textContent).toContain('AVPlay(seekTo): TypeMismatchError')
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(state).toBe('PLAYING')
+    expect(api.close).not.toHaveBeenCalled()
+  })
 })

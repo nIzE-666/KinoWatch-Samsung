@@ -239,7 +239,7 @@ describe('Samsung AVPlay', () => {
     const hungSeek = player.seek(45)
     const caught = hungSeek.catch(err => err.message)
     await vi.advanceTimersByTimeAsync(15000)
-    expect(await caught).toBe('AVPlay: SeekTimeout')
+    expect(await caught).toBe('AVPlay(seekTo): SeekTimeout')
 
     // Subsequent seek must be allowed because seeking flag was cleared.
     vi.mocked(api.seekTo).mockImplementationOnce((_ms, success) => success())
@@ -283,5 +283,94 @@ describe('Samsung AVPlay', () => {
 
     // Must reject seek when this.isLive is true even if getDuration() returns > 0.
     await expect(player.seek(5)).rejects.toThrow('прямого эфира')
+  })
+
+  it('extends preparation timeout on PLAYER_MSG_BITRATE_CHANGE and onbufferingstart within hard cap', async () => {
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/vod.m3u8', 0, false, 15000)
+    await vi.advanceTimersByTimeAsync(10000)
+    listener.onevent?.('PLAYER_MSG_BITRATE_CHANGE', 'BITRATE:5014476')
+    await vi.advanceTimersByTimeAsync(10000)
+    listener.onbufferingstart()
+    await vi.advanceTimersByTimeAsync(10000)
+    prepare()
+    expect(await result).toMatchObject({ duration: 120, live: false })
+    expect(api.close).not.toHaveBeenCalled()
+    expect(events.onError).not.toHaveBeenCalled()
+  })
+
+  it('does not misclassify finite VOD as live when GET_LIVE_DURATION would return 0|0 or 0|duration', async () => {
+    vi.mocked(api.getDuration).mockReturnValue(6659808)
+    vi.mocked(api.getStreamingProperty).mockImplementation(prop => {
+      if (prop === 'IS_LIVE') return 'FALSE'
+      if (prop === 'GET_LIVE_DURATION') return '0|6659808'
+      return ''
+    })
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/vod.m3u8', 4961)
+    prepare()
+    listener.oncurrentplaytime(173)
+    const media = await result
+    expect(media).toMatchObject({ duration: 6659.808, live: false })
+    expect(api.getStreamingProperty).not.toHaveBeenCalledWith('GET_LIVE_DURATION')
+    expect(api.seekTo).toHaveBeenCalledWith(4961000, expect.any(Function), expect.any(Function))
+  })
+
+  it('keeps working PLAYING stream alive with warning when resume seekTo rejects with TypeMismatchError', async () => {
+    const onWarning = vi.fn()
+    vi.mocked(api.getDuration).mockReturnValue(6659808)
+    vi.mocked(api.seekTo).mockImplementation((_ms, _ok, err) => {
+      err({ name: 'TypeMismatchError', message: 'Type mismatch' })
+    })
+    const player = new SamsungAVPlayer(api, { ...events, onWarning })
+    const result = player.load('https://example.test/vod.m3u8', 4961)
+    prepare()
+    listener.oncurrentplaytime(173)
+    const media = await result
+    expect(media).toMatchObject({ duration: 6659.808, live: false, warning: 'AVPlay(seekTo): TypeMismatchError' })
+    expect(onWarning).toHaveBeenCalledWith('AVPlay(seekTo): TypeMismatchError')
+    expect(api.close).not.toHaveBeenCalled()
+    expect(events.onError).not.toHaveBeenCalled()
+    expect(state).toBe('PLAYING')
+  })
+
+  it('fails load with method-tagged error when resume seekTo drops AVPlay out of PLAYING', async () => {
+    vi.mocked(api.seekTo).mockImplementation((_ms, _ok, err) => {
+      state = 'NONE'
+      err({ name: 'TypeMismatchError', message: 'Type mismatch' })
+    })
+    const player = new SamsungAVPlayer(api, events)
+    const result = player.load('https://example.test/vod.m3u8', 32).catch(err => err.message)
+    prepare()
+    listener.oncurrentplaytime(173)
+    expect(await result).toBe('AVPlay(seekTo): TypeMismatchError')
+    expect(events.onError).toHaveBeenCalledWith('AVPlay(seekTo): TypeMismatchError')
+    expect(api.close).toHaveBeenCalledOnce()
+  })
+
+  it('tags AVPlay method names in errors and coerces WebIDL integer track indices', async () => {
+    vi.mocked(api.prepareAsync).mockImplementationOnce((_ok, fail) => fail({ name: 'TypeMismatchError' }))
+    const player = new SamsungAVPlayer(api, events)
+    await expect(player.load('https://example.test/a.m3u8')).rejects.toThrow('AVPlay(prepareAsync): TypeMismatchError')
+
+    // String track index from firmware is coerced to integer before calling setSelectTrack.
+    vi.mocked(api.getTotalTrackInfo).mockReturnValue([
+      { type: 'AUDIO', index: '2' as unknown as number, extra_info: '{}' }
+    ])
+    const okLoad = player.load('https://example.test/b.m3u8')
+    prepare()
+    const media = await okLoad
+    expect(media.tracks).toEqual([{ type: 'AUDIO', index: 2, extra_info: '{}' }])
+    player.selectAudio('2' as unknown as number)
+    expect(api.setSelectTrack).toHaveBeenCalledWith('AUDIO', 2)
+
+    expect(() => player.selectAudio(Number.NaN)).toThrow('AVPlay(setSelectTrack): InvalidTrackIndex')
+
+    vi.mocked(api.setSelectTrack).mockImplementationOnce(() => {
+      const err = new Error('Type mismatch')
+      err.name = 'TypeMismatchError'
+      throw err
+    })
+    expect(() => player.selectSubtitle(1)).toThrow('AVPlay(setSelectTrack): TypeMismatchError')
   })
 })

@@ -15,15 +15,15 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   const quality = props.initialQuality || getAvailableQualities(props.files)[0]
   const selectedFile = props.files?.find(file => file.quality === quality)
   const nativeHlsUrl = selectedFile?.url.hls4
-    || selectedFile?.url.hls2
     || selectedFile?.url.hls
+    || selectedFile?.url.hls2
     || (/\.m3u8(?:\?|$)/i.test(props.url) ? props.url : '')
   const nativeStreamingType = selectedFile?.url.hls4
     ? 'hls4'
-    : selectedFile?.url.hls2
-      ? 'hls2'
-      : selectedFile?.url.hls
-        ? 'hls'
+    : selectedFile?.url.hls
+      ? 'hls'
+      : selectedFile?.url.hls2
+        ? 'hls2'
         : props.streamingType
   const mp4 = selectedFile?.url.http
     || (/\.mp4(?:\?|$)/i.test(props.url) ? props.url : '')

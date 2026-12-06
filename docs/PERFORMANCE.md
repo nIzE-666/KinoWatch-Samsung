@@ -147,8 +147,32 @@ Samsung fork Live TV (Tizen 5.5), P0/P1 resilience & upstream port pass
   `flexbox-gap` warnings), production bundle **640 184 bytes (640.18 kB)**,
   gzip **191.63 kB** (`0` `aspect-ratio:`, `0` flexbox `gap:`, `0` `:has(`,
   ES2019 AST-verified `0` `?.`/`??`; `dist/index.html` `0` `crossorigin` and
-  `0` `type="module"`). Real-TV verification on UE43TU7090UXRU pending next
-  device session.
+  `0` `type="module"`).
+- Real-TV verification (`407b81a` on Samsung UE43TU7090UXRU) + VOD AVPlay
+  follow-up fix (**2026-12-06**, PC-verified before VOD re-test):
+  - Live TV (`SamsungLivePlayerScreen`) confirmed on UE43TU7090UXRU: 51/51
+    channels & logos, 1080p59.94 (505 frames), 4K 50fps HEVC (449 frames),
+    720p59.94 (601 frames), `Ch+` zapping, toolbar, 51-item channel drawer,
+    clean `Back` exit (`avplayState: NONE`), 0 JS exceptions.
+  - VOD AVPlay hardening after TV regression (`TypeMismatchError` on resume
+    seek after `PLAYING` + `GET_LIVE_DURATION` VOD quirk): avoided querying
+    `GET_LIVE_DURATION` on finite VOD streams so `"0|0"`/`"0|duration"` cannot
+    misclassify VOD as live; extended preparation inactivity timer on
+    `onevent` (`PLAYER_MSG_BITRATE_CHANGE`), `onbufferingstart`,
+    `prepareAsync` success, and resume-seek start (still capped at 120 s);
+    enforced WebIDL 32-bit integer coercion for `seekTo`, `setSelectTrack`,
+    and buffering params; added method-tagged errors (`AVPlay(seekTo): ...`);
+    kept working `PLAYING` VOD streams alive with a non-fatal warning when
+    firmware rejects resume `seekTo` (closing only if AVPlay exits
+    `PLAYING`/`PAUSED`); prioritized classic `hls` ahead of `hls2` (which
+    returns `PLAYER_ERROR_NOT_SUPPORTED_FORMAT` on UE43TU7090UXRU); added
+    `.focused` alongside `.selected` on Live TV / VOD panel drawer items.
+  - Updated PC baseline: **768 passing tests** across **58 test files**,
+    `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors,
+    production bundle **642 726 bytes (642.73 kB)**, gzip **192.50 kB** (`0`
+    `aspect-ratio:`, `0` flexbox `gap:`, `0` `:has(`, ES2019 AST-verified `0`
+    `?.`/`??`; `dist/index.html` `0` `crossorigin` and `0` `type="module"`).
+    Real-TV VOD re-test on UE43TU7090UXRU pending next device session.
 
 ## 1. Product and platform constraints
 

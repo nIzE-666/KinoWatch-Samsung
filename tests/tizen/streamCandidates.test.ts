@@ -30,8 +30,8 @@ describe('Samsung format fallback', () => {
     }
     expect(streamCandidates('https://example.test/hls4/master-v1a2.m3u8', [{ quality: '1080p', url: urls }], '1080p', 1)).toEqual([
       'https://example.test/hls4/master-v1a2.m3u8',
-      'https://example.test/hls2/master-v1a2.m3u8',
       'https://example.test/hls/master-v1a2.m3u8',
+      'https://example.test/hls2/master-v1a2.m3u8',
       'https://example.test/movie.mp4'
     ])
   })

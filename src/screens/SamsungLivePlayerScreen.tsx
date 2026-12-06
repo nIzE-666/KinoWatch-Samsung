@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks'
 import { refreshTVChannelUrl, type TVChannel } from '../api/kinopub'
 import { setScreensaver } from '../platform/tizen'
-import { SamsungAVPlayer } from '../tizen/avplay'
+import { extractAvplayErrorCode, SamsungAVPlayer } from '../tizen/avplay'
 import { liveStreamCandidates } from '../tizen/streamCandidates'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import {
@@ -45,11 +45,19 @@ const PAUSE_STALE_MS = 10000
 const ZAP_DEBOUNCE_MS = 300
 const OVERLAY_AUTO_HIDE_MS = 4500
 
-const AVPLAY_FORMAT_ERRORS = new Set([
-  'AVPlay: PLAYER_ERROR_NOT_SUPPORTED_FORMAT',
-  'AVPlay: PLAYER_ERROR_NOT_SUPPORTED_FILE',
-  'AVPlay: PLAYER_ERROR_INVALID_OPERATION'
+const AVPLAY_FORMAT_ERROR_CODES = new Set([
+  'PLAYER_ERROR_NOT_SUPPORTED_FORMAT',
+  'PLAYER_ERROR_NOT_SUPPORTED_FILE',
+  'PLAYER_ERROR_INVALID_OPERATION'
 ])
+
+function isAvplayFormatError(message: string): boolean {
+  return AVPLAY_FORMAT_ERROR_CODES.has(extractAvplayErrorCode(message))
+}
+
+function isAvplayInvalidUriError(message: string): boolean {
+  return extractAvplayErrorCode(message) === 'PLAYER_ERROR_INVALID_URI'
+}
 
 const MSE_FORMAT_DETAILS = new Set([
   'manifestIncompatibleCodecsError',
@@ -260,7 +268,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       reconnectingRef.current = true
       const delayMs = RECONNECT_DELAYS_MS[attemptIndex]
       const shouldRefreshUrl = Boolean(opts?.forceRefresh)
-        || message === 'AVPlay: PLAYER_ERROR_INVALID_URI'
+        || isAvplayInvalidUriError(message)
         || reconnectAttemptsRef.current >= 2
 
       setError(null)
@@ -562,8 +570,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       onError: message => {
         if (seq !== sessionSeqRef.current) return
         handleEngineFailure(seq, message, {
-          forceRefresh: HTTP_REFRESH_CODES.has(lastHttpErrorCode) || message === 'AVPlay: PLAYER_ERROR_INVALID_URI',
-          formatError: AVPLAY_FORMAT_ERRORS.has(message)
+          forceRefresh: HTTP_REFRESH_CODES.has(lastHttpErrorCode) || isAvplayInvalidUriError(message),
+          formatError: isAvplayFormatError(message)
         })
       }
     })
@@ -582,8 +590,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       if (seq !== sessionSeqRef.current) return
       const msg = loadErr instanceof Error ? loadErr.message : tRef.current.playerAvplayError
       handleEngineFailure(seq, msg, {
-        forceRefresh: HTTP_REFRESH_CODES.has(lastHttpErrorCode) || msg === 'AVPlay: PLAYER_ERROR_INVALID_URI',
-        formatError: AVPLAY_FORMAT_ERRORS.has(msg)
+        forceRefresh: HTTP_REFRESH_CODES.has(lastHttpErrorCode) || isAvplayInvalidUriError(msg),
+        formatError: isAvplayFormatError(msg)
       })
     }
   }, [teardownAll, handleEngineFailure, markHealthyPlayback])
@@ -673,7 +681,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   // Scroll focused channel item into view in channels panel
   useEffect(() => {
     if (!channelsOpen) return
-    document.querySelector('.samsung-live-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
+    document.querySelector('.samsung-live-player .player-panel-item.focused, .samsung-live-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
   }, [channelsOpen, channelPanelIndex])
 
   const leave = useCallback(() => {
@@ -980,7 +988,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
               <button
                 type="button"
                 key={channel.id}
-                class={`player-panel-item${index === channelPanelIndex ? ' selected' : ''}${index === activeIndex ? ' live-channel-active' : ''}`}
+                class={`player-panel-item${index === channelPanelIndex ? ' selected focused' : ''}${index === activeIndex ? ' live-channel-active' : ''}`}
                 onClick={() => switchToChannel(channel, index, 0)}
               >
                 <span class="live-channel-num">{index + 1}.</span>

@@ -51,9 +51,13 @@ export interface PlayerEvents {
   onPlaying: (playing: boolean) => void
   onEnded: () => void
   onError: (message: string) => void
+  onWarning?: (message: string) => void
   onHttpError?: (status: number) => void
 }
-export interface PreparedMedia { duration: number; tracks: AVPlayTrack[]; live: boolean }
+export interface PreparedMedia { duration: number; tracks: AVPlayTrack[]; live: boolean; warning?: string }
+
+const SEEK_TIMEOUT_MS = 15000
+const MAX_WEBIDL_LONG = 0x7fffffff
 
 /** Extract hostname safely without throwing on malformed or empty URLs. */
 export function safeHostname(url: string): string {
@@ -64,11 +68,50 @@ export function safeHostname(url: string): string {
   }
 }
 
+/** Extract the raw error code from either `AVPlay: CODE` or `AVPlay(method): CODE`. */
+export function extractAvplayErrorCode(message: string): string {
+  const match = message.match(/^AVPlay(?:\([^)]+\))?:\s*([\w_]+)$/)
+  return match ? match[1] : message
+}
+
+function errorCode(error: unknown): string {
+  if (typeof error === 'string' && /^[\w_]{1,80}$/.test(error)) return error
+  if (error instanceof Error) return error.name || 'Error'
+  if (error && typeof error === 'object' && 'name' in error) {
+    const rawName = (error as { name: unknown }).name
+    if (typeof rawName === 'string' && /^[\w_]{1,80}$/.test(rawName.trim())) {
+      return rawName.trim()
+    }
+  }
+  return 'UnknownError'
+}
+
 /** Do not propagate signed media URLs or firmware error payloads into the UI. */
-function playerError(error: unknown): Error {
-  const code = typeof error === 'string' && /^[\w_]{1,80}$/.test(error)
-    ? error : error instanceof Error ? error.name : 'UnknownError'
-  return new Error(`AVPlay: ${code}`)
+function playerError(error: unknown, method?: string): Error {
+  const code = errorCode(error)
+  return new Error(method ? `AVPlay(${method}): ${code}` : `AVPlay: ${code}`)
+}
+
+function toSeekMilliseconds(seconds: number, durationSeconds: number): number | null {
+  if (!Number.isFinite(seconds) || !Number.isFinite(durationSeconds) || durationSeconds <= 1) return null
+  const clampedSeconds = Math.max(0, Math.min(seconds, Math.max(0, durationSeconds - 1)))
+  const ms = Math.max(0, Math.round(clampedSeconds * 1000))
+  if (!Number.isFinite(ms) || ms > MAX_WEBIDL_LONG) return null
+  return Math.trunc(ms)
+}
+
+function toTrackIndex(index: number): number {
+  const numeric = typeof index === 'number' ? index : Number(index)
+  if (!Number.isFinite(numeric) || numeric < 0 || numeric > MAX_WEBIDL_LONG) {
+    throw new Error('AVPlay(setSelectTrack): InvalidTrackIndex')
+  }
+  return Math.trunc(numeric)
+}
+
+function toPositiveInt(value: number): number | null {
+  const numeric = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(numeric) || numeric <= 0 || numeric > MAX_WEBIDL_LONG) return null
+  return Math.max(1, Math.round(numeric))
 }
 
 /** All AVPlay positions are milliseconds; the app uses seconds. */
@@ -82,6 +125,14 @@ export class SamsungAVPlayer {
 
   constructor(private api: AVPlayApi, private events: PlayerEvents) {}
 
+  private safeState(): AVPlayState {
+    try {
+      return this.api.getState()
+    } catch {
+      return 'NONE'
+    }
+  }
+
   load(url: string, startSeconds = 0, paused = false, timeoutMs = 30000, options?: AVPlayLoadOptions): Promise<PreparedMedia> {
     playerDiagnostic('load', { host: safeHostname(url), kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused, live: Boolean(options?.isLive) })
     this.close()
@@ -94,6 +145,7 @@ export class SamsungAVPlayer {
       let receivedTime = false
       let seekOnFirstTime: (() => void) | null = null
       let timer = 0
+      let resumeTimer = 0
       const began = Date.now()
       const armTimeout = () => {
         window.clearTimeout(timer)
@@ -105,62 +157,88 @@ export class SamsungAVPlayer {
         if (settled) return
         settled = true
         window.clearTimeout(timer)
+        window.clearTimeout(resumeTimer)
+        resumeTimer = 0
         this.pendingCancel = null
         if (error) reject(error)
         else resolve(media!)
       }
       this.pendingCancel = () => finish(new Error('Playback cancelled'))
-      const fail = (error: unknown) => {
+      const fail = (error: unknown, method?: string) => {
         if (!current()) return
-        const safe = playerError(error)
-        playerDiagnostic('error', { code: safe.message, state: this.api.getState() })
+        const safe = playerError(error, method)
+        playerDiagnostic('error', { code: safe.message, state: this.safeState() })
         if (!settled) finish(safe)
         this.close()
         this.events.onBuffering(false, 0)
         this.events.onError(safe.message)
       }
       armTimeout()
+      let setupMethod: string | undefined
       try {
-        if (!/^https?:\/\//i.test(url)) throw new Error('InvalidURL')
+        if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('InvalidURL')
         void probeManifest(url)
+        setupMethod = 'open'
         this.api.open(url)
-        playerDiagnostic('opened', { state: this.api.getState() })
+        playerDiagnostic('opened', { state: this.safeState() })
         this.loaded = true
-        if (options && this.api.getState() === 'IDLE') {
+        if (options && this.safeState() === 'IDLE') {
           // Apply optional buffering/adaptive properties strictly in IDLE.
           // Never call setStreamingProperty('IS_LIVE', ...) or append |COMPONENT=HLS.
           if (options.bufferForPlaySec !== undefined && typeof this.api.setBufferingParam === 'function') {
-            try { this.api.setBufferingParam('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', options.bufferForPlaySec) } catch { /* optional */ }
+            const amount = toPositiveInt(options.bufferForPlaySec)
+            if (amount !== null) {
+              try { this.api.setBufferingParam('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', amount) } catch { /* optional */ }
+            }
           }
           if (options.bufferForResumeSec !== undefined && typeof this.api.setBufferingParam === 'function') {
-            try { this.api.setBufferingParam('PLAYER_BUFFER_FOR_RESUME', 'PLAYER_BUFFER_SIZE_IN_SECOND', options.bufferForResumeSec) } catch { /* optional */ }
+            const amount = toPositiveInt(options.bufferForResumeSec)
+            if (amount !== null) {
+              try { this.api.setBufferingParam('PLAYER_BUFFER_FOR_RESUME', 'PLAYER_BUFFER_SIZE_IN_SECOND', amount) } catch { /* optional */ }
+            }
           }
           if (options.bufferingTimeoutSec !== undefined && typeof this.api.setTimeoutForBuffering === 'function') {
-            try { this.api.setTimeoutForBuffering(options.bufferingTimeoutSec) } catch { /* optional */ }
+            const seconds = toPositiveInt(options.bufferingTimeoutSec)
+            if (seconds !== null) {
+              try { this.api.setTimeoutForBuffering(seconds) } catch { /* optional */ }
+            }
           }
           if (options.adaptiveInfo && typeof this.api.setStreamingProperty === 'function') {
-            try { this.api.setStreamingProperty('ADAPTIVE_INFO', options.adaptiveInfo) } catch { /* optional */ }
+            try { this.api.setStreamingProperty('ADAPTIVE_INFO', String(options.adaptiveInfo)) } catch { /* optional */ }
           }
           if (options.userAgent && typeof this.api.setStreamingProperty === 'function') {
-            try { this.api.setStreamingProperty('USER_AGENT', options.userAgent) } catch { /* optional */ }
+            try { this.api.setStreamingProperty('USER_AGENT', String(options.userAgent)) } catch { /* optional */ }
           }
         }
+        setupMethod = 'setDisplayRect'
         this.api.setDisplayRect(0, 0, 1920, 1080)
+        setupMethod = 'setDisplayMethod'
         this.api.setDisplayMethod('PLAYER_DISPLAY_MODE_LETTER_BOX')
+        setupMethod = 'setListener'
         this.api.setListener({
-          onbufferingstart: () => { if (current()) { playerDiagnostic('buffer-start'); this.events.onBuffering(true, 0) } },
+          onbufferingstart: () => { if (current()) {
+            if (!settled) armTimeout()
+            playerDiagnostic('buffer-start')
+            this.events.onBuffering(true, 0)
+          } },
           onbufferingprogress: percent => { if (current()) {
             if (!settled && percent > 0) armTimeout()
             if (percent % 25 === 0 || percent === 99) playerDiagnostic('buffer', { percent })
             this.events.onBuffering(true, percent)
           } },
-          onbufferingcomplete: () => { if (current()) { playerDiagnostic('buffer-done'); this.events.onBuffering(false, 100) } },
+          onbufferingcomplete: () => { if (current()) {
+            if (!settled) armTimeout()
+            playerDiagnostic('buffer-done')
+            this.events.onBuffering(false, 100)
+          } },
           oncurrentplaytime: time => { if (current()) {
-            if (!receivedTime && time > 0) {
+            const ms = Number(time)
+            if (!Number.isFinite(ms)) return
+            if (!receivedTime && ms > 0) {
               receivedTime = true
-              playerDiagnostic('first-time', { resume: time / 1000 })
+              playerDiagnostic('first-time', { resume: ms / 1000 })
             }
-            if (seekOnFirstTime && time > 0) {
+            if (seekOnFirstTime && ms > 0) {
               const seek = seekOnFirstTime
               seekOnFirstTime = null
               seek()
@@ -168,7 +246,7 @@ export class SamsungAVPlayer {
             }
             // Do not replace the saved resume position with startup frames.
             if (!settled && (seekOnFirstTime || this.seeking)) return
-            this.events.onTime(time / 1000)
+            this.events.onTime(ms / 1000)
           } },
           onstreamcompleted: () => {
             if (!current()) return
@@ -176,25 +254,32 @@ export class SamsungAVPlayer {
             setScreensaver(true)
             this.events.onEnded()
           },
-          onerror: fail,
+          onerror: error => fail(error),
           onevent: (event, data) => {
-            if (current() && event === 'PLAYER_MSG_HTTP_ERROR_CODE') {
+            if (!current()) return
+            if (event === 'PLAYER_MSG_HTTP_ERROR_CODE') {
               const status = String(data).match(/\b[45]\d{2}\b/)
               if (status) {
                 const code = Number(status[0])
                 playerDiagnostic('http-error', { status: code })
                 this.events.onHttpError?.(code)
               }
+            } else if (!settled) {
+              // Active firmware events (e.g. PLAYER_MSG_BITRATE_CHANGE) indicate preparation progress.
+              armTimeout()
             }
           }
         })
         this.events.onBuffering(true, 0)
         playerDiagnostic('preparing')
+        setupMethod = 'prepareAsync'
         this.api.prepareAsync(() => {
           if (!current()) return
+          let readyMethod: string | undefined
           try {
+            if (!settled) armTimeout()
             let rawDuration = 0
-            try { rawDuration = this.api.getDuration() } catch { rawDuration = 0 }
+            try { rawDuration = Number(this.api.getDuration()) } catch { rawDuration = 0 }
             const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration / 1000 : 0
             playerDiagnostic('prepared', { duration })
             let isLiveProp = false
@@ -203,52 +288,105 @@ export class SamsungAVPlayer {
               isLiveProp = val === 'true' || val === '1'
             } catch { /* optional */ }
             let hasLiveDuration = false
-            try {
-              const liveDur = String(this.api.getStreamingProperty('GET_LIVE_DURATION') || '').trim()
-              hasLiveDuration = /^\d+\|\d+$/.test(liveDur)
-            } catch { /* optional */ }
+            if (options?.isLive || duration <= 0 || isLiveProp) {
+              try {
+                const liveDur = String(this.api.getStreamingProperty('GET_LIVE_DURATION') || '').trim()
+                const match = liveDur.match(/^(\d+)\|(\d+)$/)
+                if (match) {
+                  const winStart = Number(match[1])
+                  const winEnd = Number(match[2])
+                  hasLiveDuration = Number.isFinite(winStart) && Number.isFinite(winEnd) && winEnd > winStart
+                }
+              } catch { /* optional */ }
+            }
             const live = Boolean(options?.isLive) || !Number.isFinite(rawDuration) || duration <= 0 || isLiveProp || hasLiveDuration
             this.isLive = live
             let tracks: AVPlayTrack[] = []
             try {
               const rawTracks = this.api.getTotalTrackInfo()
-              if (Array.isArray(rawTracks)) tracks = rawTracks
+              if (Array.isArray(rawTracks)) {
+                tracks = rawTracks.reduce<AVPlayTrack[]>((acc, track) => {
+                  const idx = Number(track?.index)
+                  if (track && Number.isFinite(idx) && idx >= 0) {
+                    acc.push({
+                      type: track.type,
+                      index: Math.trunc(idx),
+                      extra_info: typeof track.extra_info === 'string' ? track.extra_info : ''
+                    })
+                  }
+                  return acc
+                }, [])
+              }
             } catch { /* optional */ }
-            const complete = () => {
+            const complete = (warning?: string) => {
               if (!current()) return
+              window.clearTimeout(resumeTimer)
+              resumeTimer = 0
+              let completeMethod: string | undefined
               try {
-                if (paused) this.api.pause()
+                if (paused) {
+                  completeMethod = 'pause'
+                  this.api.pause()
+                }
                 this.events.onPlaying(!paused)
                 setScreensaver(paused)
                 this.events.onBuffering(false, 100)
-                finish(undefined, { duration, tracks, live })
-              } catch (error) { fail(error) }
+                finish(undefined, warning ? { duration, tracks, live, warning } : { duration, tracks, live })
+              } catch (error) { fail(error, completeMethod) }
             }
-            if (startSeconds > 0 && !live) {
-              const target = Math.min(startSeconds, Math.max(0, duration - 1))
+            const targetMs = !live ? toSeekMilliseconds(startSeconds, duration) : null
+            if (targetMs !== null && targetMs > 0) {
+              const target = targetMs / 1000
               // READY seek stalled on the physical 2020 TV. Wait for an
               // actual playback clock before seeking in PLAYING instead.
               seekOnFirstTime = () => {
+                if (!current()) return
                 this.seeking = true
+                if (!settled) armTimeout()
                 playerDiagnostic('resume-seek', { resume: target })
+                let resumeSettled = false
+                const finishResumeOk = () => {
+                  if (resumeSettled || !current()) return
+                  resumeSettled = true
+                  window.clearTimeout(resumeTimer)
+                  resumeTimer = 0
+                  this.seeking = false
+                  this.events.onTime(target)
+                  playerDiagnostic('resume-done', { resume: target })
+                  complete()
+                }
+                const finishResumeErr = (error: unknown) => {
+                  if (resumeSettled || !current()) return
+                  resumeSettled = true
+                  window.clearTimeout(resumeTimer)
+                  resumeTimer = 0
+                  this.seeking = false
+                  const safe = playerError(error, 'seekTo')
+                  const postState = this.safeState()
+                  playerDiagnostic('resume-error', { code: safe.message, state: postState })
+                  if (postState === 'PLAYING' || postState === 'PAUSED') {
+                    // Keep working playback alive when firmware rejects resume seek
+                    // (e.g. TypeMismatchError on progressive MP4 or unseekable HLS).
+                    this.events.onWarning?.(safe.message)
+                    complete(safe.message)
+                    return
+                  }
+                  fail(error, 'seekTo')
+                }
+                resumeTimer = window.setTimeout(() => finishResumeErr('SeekTimeout'), SEEK_TIMEOUT_MS)
                 try {
-                  this.api.seekTo(Math.round(target * 1000), () => {
-                    if (!current()) return
-                    this.seeking = false
-                    this.events.onTime(target)
-                    playerDiagnostic('resume-done', { resume: target })
-                    complete()
-                  }, error => { if (current()) { this.seeking = false; fail(error) } })
-                } catch (error) { this.seeking = false; fail(error) }
+                  this.api.seekTo(targetMs, finishResumeOk, finishResumeErr)
+                } catch (error) { finishResumeErr(error) }
               }
             }
             try { this.api.setSilentSubtitle(true) } catch { /* optional */ }
+            readyMethod = 'play'
             this.api.play()
-            playerDiagnostic('playing', { state: this.api.getState() })
+            playerDiagnostic('playing', { state: this.safeState() })
             if (!seekOnFirstTime && !this.seeking) complete()
-          } catch (error) { fail(error) }
-        }, fail)
-      } catch (error) { fail(error) }
+          } catch (error) { fail(error, readyMethod) }
+        }, error => fail(error, 'prepareAsync'))
+      } catch (error) { fail(error, setupMethod) }
     })
   }
 
@@ -310,15 +448,19 @@ export class SamsungAVPlayer {
   }
 
   seek(seconds: number): Promise<boolean> {
-    if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.api.getState())) return Promise.resolve(false)
+    if (!this.loaded || this.seeking || !['PLAYING', 'PAUSED'].includes(this.safeState())) return Promise.resolve(false)
     let rawDuration = 0
-    try { rawDuration = this.api.getDuration() } catch { rawDuration = 0 }
+    try { rawDuration = Number(this.api.getDuration()) } catch { rawDuration = 0 }
     const duration = rawDuration / 1000
     if (this.isLive || !Number.isFinite(duration) || duration <= 0) {
       return Promise.reject(new Error('Перемотка прямого эфира недоступна'))
     }
+    const targetMs = toSeekMilliseconds(seconds, duration)
+    if (targetMs === null) {
+      return Promise.reject(new Error('AVPlay(seekTo): InvalidSeekTime'))
+    }
     const generation = this.generation
-    const target = Math.max(0, Math.min(seconds, Math.max(0, duration - 1)))
+    const target = targetMs / 1000
     this.seeking = true
     return new Promise((resolve, reject) => {
       let settled = false
@@ -328,32 +470,45 @@ export class SamsungAVPlayer {
         settled = true
         window.clearTimeout(timer)
         if (generation === this.generation) this.seeking = false
-        if (error) reject(playerError(error))
+        if (error) reject(playerError(error, 'seekTo'))
         else {
           if (generation === this.generation) this.events.onTime(target)
           resolve(true)
         }
       }
-      timer = window.setTimeout(() => finish('SeekTimeout'), 15000)
-      try { this.api.seekTo(Math.round(target * 1000), () => finish(), finish) }
+      timer = window.setTimeout(() => finish('SeekTimeout'), SEEK_TIMEOUT_MS)
+      try { this.api.seekTo(targetMs, () => finish(), finish) }
       catch (error) { finish(error) }
     })
   }
 
   selectAudio(index: number): void {
     if (!this.loaded || this.seeking) throw new Error('Дождитесь загрузки видео')
-    const paused = this.api.getState() === 'PAUSED'
+    const trackIndex = toTrackIndex(index)
+    const paused = this.safeState() === 'PAUSED'
     if (paused) this.api.play() // Samsung permits AUDIO selection only while PLAYING.
-    try { this.api.setSelectTrack('AUDIO', index) }
-    finally { if (paused) this.api.pause() }
+    try { this.api.setSelectTrack('AUDIO', trackIndex) }
+    catch (error) { throw playerError(error, 'setSelectTrack') }
+    finally { if (paused) { try { this.api.pause() } catch { /* ignore */ } } }
   }
 
   selectSubtitle(index: number | null): void {
     if (!this.loaded || this.seeking) throw new Error('Дождитесь загрузки видео')
-    this.api.setSilentSubtitle(true)
-    if (index !== null) {
-      this.api.setSelectTrack('TEXT', index)
+    if (index === null) {
+      try { this.api.setSilentSubtitle(true) } catch { /* optional when no text tracks */ }
+      return
+    }
+    const trackIndex = toTrackIndex(index)
+    try { this.api.setSilentSubtitle(true) } catch { /* optional */ }
+    try {
+      this.api.setSelectTrack('TEXT', trackIndex)
+    } catch (error) {
+      throw playerError(error, 'setSelectTrack')
+    }
+    try {
       this.api.setSilentSubtitle(false)
+    } catch (error) {
+      throw playerError(error, 'setSilentSubtitle')
     }
   }
 

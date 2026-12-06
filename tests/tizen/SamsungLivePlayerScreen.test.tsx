@@ -319,8 +319,10 @@ describe('SamsungLivePlayerScreen', () => {
 
     key(KEY_CODES.ENTER) // opens channel list
     expect(document.querySelector('.live-channels-panel')).not.toBeNull()
+    expect(document.querySelector('.live-channels-panel .player-panel-item.focused')?.textContent).toContain('Channel One')
 
     key(KEY_CODES.DOWN) // focus Sports HD (index 1)
+    expect(document.querySelector('.live-channels-panel .player-panel-item.focused')?.textContent).toContain('Sports HD')
     key(KEY_CODES.ENTER) // select
     expect(onSelectChannel).toHaveBeenCalledWith(channels[1], 1)
     expect(document.querySelector('.live-channels-panel')).toBeNull()

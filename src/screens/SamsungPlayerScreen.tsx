@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks'
 import type { PlaybackProgressTarget, PlayerProps } from './PlayerScreen'
 import { getMediaLinks, type Subtitle, type VideoFile } from '../api/kinopub'
-import { SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
+import { extractAvplayErrorCode, SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
 import { streamCandidates } from '../tizen/streamCandidates'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import { loadSubtitleCues, subtitleAt, type SubtitleCue } from '../tizen/subtitleCues'
@@ -23,11 +23,15 @@ const STABLE_PLAYBACK_TICKS_FOR_RESET = 5
 const BUFFER_THROTTLE_MS = 200
 const BUFFER_THROTTLE_STEP = 5
 
-const RECOVERABLE_ERRORS = new Set([
-  'AVPlay: PLAYER_ERROR_CONNECTION_FAILED',
-  'AVPlay: PLAYER_ERROR_INVALID_URI',
-  'AVPlay: PrepareTimeout'
+const RECOVERABLE_ERROR_CODES = new Set([
+  'PLAYER_ERROR_CONNECTION_FAILED',
+  'PLAYER_ERROR_INVALID_URI',
+  'PrepareTimeout'
 ])
+
+function isRecoverableError(message: string): boolean {
+  return RECOVERABLE_ERROR_CODES.has(extractAvplayErrorCode(message))
+}
 
 function formatTime(seconds: number): string {
   const value = Math.max(0, Math.floor(seconds))
@@ -216,7 +220,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setTracks(media.tracks)
         setLive(media.live)
         loading.current = false
-        setNotice(null)
+        setNotice(media.warning ?? null)
+        if (media.warning) setVisible(true)
         // A track unavailable in a different container must not discard a
         // working video or trigger another lengthy stream preparation.
         try {
@@ -250,7 +255,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setIsPlaying(false)
         lastBufferBusy.current = false
         setBuffering(false)
-        if (RECOVERABLE_ERRORS.has(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
+        if (isRecoverableError(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
           recoverRef.current(message, paused)
           return
         }
@@ -267,7 +272,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     stableSeconds.current = 0
     setIsPlaying(false)
     flush()
-    if (RECOVERABLE_ERRORS.has(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
+    if (isRecoverableError(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
       recoveryAttempts.current++
       loading.current = true
       setError(null)
@@ -387,7 +392,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setVisible(true)
         latest.current.onPlayNextEpisode?.()
       },
-      onError: message => recoverConnection(message)
+      onError: message => recoverConnection(message),
+      onWarning: message => { setNotice(message); setVisible(true) }
     })
     session.current = player
     void reload(props.url, props.startTime || 0, false)
@@ -727,7 +733,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   }, [])
 
   useEffect(() => {
-    document.querySelector('.samsung-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
+    document.querySelector('.samsung-player .player-panel-item.focused, .samsung-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
   }, [panel, choiceIndex])
 
   const nowDate = new Date(clockNow)
@@ -763,7 +769,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       </div>
     </div>}
     {panel && <div class="player-panel"><h2 class="player-panel-title">{t[panel === 'quality' ? 'quality' : panel === 'audio' ? 'audio' : panel === 'subtitles' ? 'subtitles' : 'episodes']}</h2>
-      <div class="player-panel-list">{choices[panel].map((choice, index) => <button type="button" key={`${index}-${choice.label}`} class={`player-panel-item ${index === choiceIndex ? 'selected' : ''}`} onClick={() => { choice.apply(); setPanel(null) }}>{choice.label}</button>)}</div>
+      <div class="player-panel-list">{choices[panel].map((choice, index) => <button type="button" key={`${index}-${choice.label}`} class={`player-panel-item${index === choiceIndex ? ' selected focused' : ''}`} onClick={() => { choice.apply(); setPanel(null) }}>{choice.label}</button>)}</div>
     </div>}
   </div>
 }

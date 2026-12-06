@@ -514,13 +514,16 @@
   outline: none;
 }
 
-.player-panel-item.selected {
+.player-panel-item.selected,
+.player-panel-item.focused {
   background: #e50914;
   color: #fff;
 }
 
 .player-panel-item.selected:hover,
-.player-panel-item.selected:focus {
+.player-panel-item.selected:focus,
+.player-panel-item.focused:hover,
+.player-panel-item.focused:focus {
   background: #f6121d;
 }
 
