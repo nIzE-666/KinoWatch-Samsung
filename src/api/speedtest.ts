@@ -1,8 +1,10 @@
 import type { SelectOption } from './kinopub'
 
-export const SPEEDTEST_DEFAULT_CK_SIZE = 4
-export const SPEEDTEST_TIMEOUT_MS = 8000
+export const SPEEDTEST_DEFAULT_CK_SIZE = 2
+export const SPEEDTEST_TIMEOUT_MS = 12000
+export const SPEEDTEST_CONNECT_TIMEOUT_MS = 3500
 export const SPEEDTEST_MAX_DURATION_MS = 4500
+export const SPEEDTEST_MIN_PARTIAL_BYTES = 65536
 
 export type SpeedtestStatus = 'pending' | 'running' | 'done' | 'error' | 'aborted'
 
@@ -26,6 +28,7 @@ export interface SpeedtestResult {
 export interface SpeedtestOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  connectTimeoutMs?: number
   maxDurationMs?: number
   ckSize?: number
   activeStreamUrl?: string
@@ -48,14 +51,14 @@ export const REGION_SPEEDTEST_HOSTS: Record<string, string[]> = {
     'speed.ams-static-03.cdntogo.net'
   ],
   ru: [
-    'speed.msk-static-05.cdntogo.net',
     'speed.msk-static-06.cdntogo.net',
-    'speed.msk-static-07.cdntogo.net'
+    'speed.msk-static-07.cdntogo.net',
+    'speed.msk-static-05.cdntogo.net'
   ],
   msk: [
-    'speed.msk-static-05.cdntogo.net',
     'speed.msk-static-06.cdntogo.net',
-    'speed.msk-static-07.cdntogo.net'
+    'speed.msk-static-07.cdntogo.net',
+    'speed.msk-static-05.cdntogo.net'
   ],
   de: [
     'speed.fra-static-01.cdntogo.net',
@@ -248,6 +251,7 @@ async function probeSpeedtestHost(
   }
 
   const timeoutMs = options.timeoutMs ?? SPEEDTEST_TIMEOUT_MS
+  const connectTimeoutMs = Math.min(timeoutMs, options.connectTimeoutMs ?? SPEEDTEST_CONNECT_TIMEOUT_MS)
   const maxDurationMs = options.maxDurationMs ?? SPEEDTEST_MAX_DURATION_MS
   const ckSize = options.ckSize ?? SPEEDTEST_DEFAULT_CK_SIZE
   const url = buildSpeedtestUrlForHost(host, undefined, ckSize)
@@ -262,12 +266,15 @@ async function probeSpeedtestHost(
   }
 
   let timer = 0
-  if (controller) {
+  const armTimer = (durationMs: number) => {
+    window.clearTimeout(timer)
+    if (!controller) return
     timer = window.setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, timeoutMs)
+    }, Math.max(1, durationMs))
   }
+  armTimer(connectTimeoutMs)
 
   const cleanup = () => {
     window.clearTimeout(timer)
@@ -279,9 +286,29 @@ async function probeSpeedtestHost(
 
   let latencyMs: number | null = null
   let bytesRead = 0
+  let transferStart = 0
+  let transferStartWall = 0
+
+  const buildCompletedResult = (): SpeedtestResult => {
+    const perfElapsed = getNowMs() - transferStart
+    const wallElapsed = Date.now() - transferStartWall
+    const elapsedMs = Math.max(1, perfElapsed, wallElapsed)
+    const speedMbps = Math.round(((bytesRead * 8) / (elapsedMs * 1000)) * 10) / 10
+    return {
+      serverId: server.id,
+      label: server.label,
+      region,
+      host,
+      status: 'done',
+      latencyMs,
+      speedMbps,
+      bytesRead
+    }
+  }
 
   try {
     const startedAt = getNowMs()
+    const startedWallAt = Date.now()
     const response = await fetch(url, {
       method: 'GET',
       cache: 'no-store',
@@ -289,7 +316,10 @@ async function probeSpeedtestHost(
     })
 
     const ttfbAt = getNowMs()
-    latencyMs = Math.max(1, Math.round(ttfbAt - startedAt))
+    const ttfbWallAt = Date.now()
+    const ttfbPerfDelta = ttfbAt - startedAt
+    const ttfbWallDelta = ttfbWallAt - startedWallAt
+    latencyMs = Math.max(1, Math.round(Math.max(ttfbPerfDelta, ttfbWallDelta)))
 
     if (!response.ok) {
       try {
@@ -310,7 +340,12 @@ async function probeSpeedtestHost(
       }
     }
 
-    const transferStart = ttfbAt
+    transferStart = ttfbAt
+    transferStartWall = ttfbWallAt
+    const spentBeforeTransfer = Math.max(0, ttfbPerfDelta, ttfbWallDelta)
+    const transferBudgetMs = Math.min(Math.max(100, timeoutMs - spentBeforeTransfer), maxDurationMs)
+    armTimer(transferBudgetMs)
+
     if (response.body && typeof response.body.getReader === 'function') {
       const reader = response.body.getReader()
       try {
@@ -350,7 +385,7 @@ async function probeSpeedtestHost(
       }
     }
 
-    if (timedOut && bytesRead <= 0) {
+    if (timedOut && bytesRead < SPEEDTEST_MIN_PARTIAL_BYTES) {
       return {
         serverId: server.id,
         label: server.label,
@@ -359,7 +394,7 @@ async function probeSpeedtestHost(
         status: 'error',
         latencyMs,
         speedMbps: null,
-        bytesRead: 0,
+        bytesRead,
         error: 'Timeout'
       }
     }
@@ -378,19 +413,7 @@ async function probeSpeedtestHost(
       }
     }
 
-    const elapsedMs = Math.max(1, getNowMs() - transferStart)
-    const speedMbps = Math.round(((bytesRead * 8) / (elapsedMs * 1000)) * 10) / 10
-
-    return {
-      serverId: server.id,
-      label: server.label,
-      region,
-      host,
-      status: 'done',
-      latencyMs,
-      speedMbps,
-      bytesRead
-    }
+    return buildCompletedResult()
   } catch (err) {
     if (externalSignal?.aborted) {
       return {
@@ -403,6 +426,9 @@ async function probeSpeedtestHost(
         speedMbps: null,
         bytesRead
       }
+    }
+    if (timedOut && latencyMs !== null && bytesRead >= SPEEDTEST_MIN_PARTIAL_BYTES) {
+      return buildCompletedResult()
     }
     return {
       serverId: server.id,
@@ -458,6 +484,7 @@ export async function measureServerSpeed(
   }
 
   const totalBudgetMs = options.timeoutMs ?? SPEEDTEST_TIMEOUT_MS
+  const baseConnectTimeoutMs = options.connectTimeoutMs ?? SPEEDTEST_CONNECT_TIMEOUT_MS
   const startedWallAt = Date.now()
   const startedPerfAt = getNowMs()
 
@@ -468,13 +495,15 @@ export async function measureServerSpeed(
       break
     }
     const remainingHosts = hosts.length - i
-    const candidateTimeoutMs = remainingHosts > 1
-      ? Math.max(100, Math.floor(remainingMs / remainingHosts))
-      : remainingMs
+    const candidateConnectTimeoutMs = Math.min(
+      baseConnectTimeoutMs,
+      remainingHosts > 1 ? Math.max(100, Math.floor(remainingMs / remainingHosts)) : remainingMs
+    )
 
     const result = await probeSpeedtestHost(server, region, hosts[i], {
       ...options,
-      timeoutMs: candidateTimeoutMs
+      timeoutMs: remainingMs,
+      connectTimeoutMs: candidateConnectTimeoutMs
     })
     lastResult = result
     if (result.status === 'done' || result.status === 'aborted') {
@@ -525,6 +554,7 @@ export async function runSpeedtest(
     const measured = await measureServerSpeed(server, {
       signal: options.signal,
       timeoutMs: options.timeoutMs,
+      connectTimeoutMs: options.connectTimeoutMs,
       maxDurationMs: options.maxDurationMs,
       ckSize: options.ckSize,
       activeStreamUrl: options.activeStreamUrl

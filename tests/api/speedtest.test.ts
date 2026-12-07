@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  SPEEDTEST_CONNECT_TIMEOUT_MS,
+  SPEEDTEST_DEFAULT_CK_SIZE,
+  SPEEDTEST_TIMEOUT_MS,
   buildSpeedtestUrl,
   extractSpeedtestHostFromUrl,
   findFastestSpeedtestResult,
@@ -35,15 +38,18 @@ describe('CDN speedtest', () => {
     expect(resolveSpeedtestRegion({ label: 'Unknown Planet' })).toBeNull()
   })
 
-  it('builds verified cdntogo.net speedtest URLs with modest ckSize=4 by default', () => {
+  it('builds verified cdntogo.net speedtest URLs with modest ckSize=2 by default', () => {
+    expect(SPEEDTEST_DEFAULT_CK_SIZE).toBe(2)
+    expect(SPEEDTEST_TIMEOUT_MS).toBe(12000)
+    expect(SPEEDTEST_CONNECT_TIMEOUT_MS).toBe(3500)
     expect(buildSpeedtestUrl('NL', '12345')).toBe(
-      'https://speed.ams-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4'
+      'https://speed.ams-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=2'
     )
     expect(buildSpeedtestUrl('ru', '12345')).toBe(
-      'https://speed.msk-static-05.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4'
+      'https://speed.msk-static-06.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=2'
     )
     expect(buildSpeedtestUrl('de', '12345')).toBe(
-      'https://speed.fra-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4'
+      'https://speed.fra-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=2'
     )
   })
 
@@ -67,9 +73,14 @@ describe('CDN speedtest', () => {
       'speed.ams-static-02.cdntogo.net'
     ])
     expect(getSpeedtestCandidateHosts('ru')).toEqual([
-      'speed.msk-static-05.cdntogo.net',
       'speed.msk-static-06.cdntogo.net',
-      'speed.msk-static-07.cdntogo.net'
+      'speed.msk-static-07.cdntogo.net',
+      'speed.msk-static-05.cdntogo.net'
+    ])
+    expect(getSpeedtestCandidateHosts('msk')).toEqual([
+      'speed.msk-static-06.cdntogo.net',
+      'speed.msk-static-07.cdntogo.net',
+      'speed.msk-static-05.cdntogo.net'
     ])
     expect(getSpeedtestCandidateHosts('de')).toEqual([
       'speed.fra-static-01.cdntogo.net',
@@ -110,7 +121,7 @@ describe('CDN speedtest', () => {
     const result = await measureServerSpeed({ id: 1, label: 'Нидерланды', selected: 1 })
 
     expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringMatching(/^https:\/\/speed\.ams-static-01\.cdntogo\.net\/speedtest\/garbage\.php\?r=.*&ckSize=4$/),
+      expect.stringMatching(/^https:\/\/speed\.ams-static-01\.cdntogo\.net\/speedtest\/garbage\.php\?r=.*&ckSize=2$/),
       expect.objectContaining({ method: 'GET', cache: 'no-store' })
     )
     expect(result.status).toBe('done')
@@ -182,7 +193,7 @@ describe('CDN speedtest', () => {
     const result = await measureServerSpeed({ id: 3, label: 'Москва', selected: 0 })
     expect(result.status).toBe('done')
     expect(result.region).toBe('ru')
-    expect(result.host).toBe('speed.msk-static-05.cdntogo.net')
+    expect(result.host).toBe('speed.msk-static-06.cdntogo.net')
     expect(result.latencyMs).toBe(30)
     expect(result.speedMbps).toBe(16)
   })
@@ -217,6 +228,93 @@ describe('CDN speedtest', () => {
     expect(result.status).toBe('done')
     expect(result.host).toBe('speed.ams-static-02.cdntogo.net')
     expect(result.speedMbps).toBe(32)
+  })
+
+  it('fails over quickly when primary node stalls before TTFB and succeeds on the next host', async () => {
+    vi.useFakeTimers()
+    const triedUrls: string[] = []
+
+    global.fetch = vi.fn((input, init) => {
+      const url = String(input)
+      triedUrls.push(url)
+      if (url.includes('msk-static-06')) {
+        return new Promise((_resolve, reject) => {
+          const signal = init?.signal as AbortSignal | undefined
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        })
+      }
+      return new Promise(resolve => {
+        window.setTimeout(() => {
+          resolve({
+            ok: true,
+            status: 200,
+            body: null,
+            arrayBuffer: async () => new Promise<ArrayBuffer>(done => {
+              window.setTimeout(() => done(new ArrayBuffer(1_000_000)), 500)
+            })
+          } as unknown as Response)
+        }, 400)
+      })
+    })
+
+    const promise = measureServerSpeed({ id: 3, label: 'Россия', selected: 0 })
+    await vi.advanceTimersByTimeAsync(SPEEDTEST_CONNECT_TIMEOUT_MS + 1000)
+    const result = await promise
+
+    expect(triedUrls).toHaveLength(2)
+    expect(triedUrls[0]).toContain('speed.msk-static-06.cdntogo.net')
+    expect(triedUrls[1]).toContain('speed.msk-static-07.cdntogo.net')
+    expect(result.status).toBe('done')
+    expect(result.host).toBe('speed.msk-static-07.cdntogo.net')
+    expect(result.bytesRead).toBe(1_000_000)
+    expect(result.speedMbps).toBe(16)
+  })
+
+  it('returns status done with computed Mbps when timeout aborts mid-stream after >= 64 KiB', async () => {
+    vi.useFakeTimers()
+
+    global.fetch = vi.fn((_input, init) => {
+      const signal = init?.signal as AbortSignal | undefined
+      return new Promise(resolve => {
+        window.setTimeout(() => {
+          let readStep = 0
+          const reader = {
+            read: vi.fn(() => {
+              readStep += 1
+              if (readStep === 1) {
+                return new Promise(done => {
+                  window.setTimeout(() => done({ done: false, value: new Uint8Array(500_000) }), 1000)
+                })
+              }
+              // Second read hangs until transfer timeout aborts the signal -> throws AbortError.
+              return new Promise((_done, reject) => {
+                signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+              })
+            }),
+            cancel: vi.fn(() => Promise.resolve()),
+            releaseLock: vi.fn()
+          }
+          resolve({
+            ok: true,
+            status: 200,
+            body: { getReader: () => reader }
+          } as unknown as Response)
+        }, 300)
+      })
+    })
+
+    const promise = measureServerSpeed(
+      { id: 3, label: 'Россия', selected: 0 },
+      { maxDurationMs: 2000 }
+    )
+    await vi.advanceTimersByTimeAsync(2500)
+    const result = await promise
+
+    expect(result.status).toBe('done')
+    expect(result.host).toBe('speed.msk-static-06.cdntogo.net')
+    expect(result.bytesRead).toBe(500_000)
+    expect(result.latencyMs).toBeGreaterThanOrEqual(290)
+    expect(result.speedMbps).toBe(2) // 500_000 bytes * 8 / (2000 ms * 1000) = 2.0 Mbps
   })
 
   it('handles timeouts, network errors, HTTP errors, and external aborts gracefully', async () => {

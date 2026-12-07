@@ -283,6 +283,24 @@ re-test):
   `0` `crossorigin` and `0` `type="module"`). Real-TV verification on
   UE43TU7090UXRU pending coordinator packaging and TV session.
 
+Real-TV E2E follow-up (`fc0c46d` on Samsung UE43TU7090UXRU -> Russia CDN
+speedtest fix, **2026-12-07**, PC-verified):
+- Real-TV E2E of `fc0c46d` passed every Stage 1–3 feature with 0 JS exceptions,
+  with one live network finding: `speed.msk-static-05.cdntogo.net` stalled
+  >10 s on the TV while `msk-static-06` and `msk-static-07` answered cleanly,
+  and splitting an 8 s budget across 3 hosts with `ckSize=4` aborted mid-stream
+  into `Timeout` while discarding downloaded bytes.
+- Updated `src/api/speedtest.ts` to prioritize `msk-static-06` ->
+  `msk-static-07` -> `msk-static-05`, lowered default `ckSize` to `2` (~2 MiB),
+  raised total server budget to `12000 ms` with a `3500 ms` fast connect/TTFB
+  failover timer before switching to up to `4500 ms` transfer time once headers
+  arrive, and computed `speedMbps` as `status: 'done'` when a mid-stream timeout
+  fires after `>= 64 KiB` (`65536` bytes) have been read.
+- Updated PC baseline: **846 passing tests** across **63 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings), production bundle **729 302 bytes (729.30 kB)**,
+  gzip **217.97 kB** (ES2019 AST-verified `0` `?.`/`??`).
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
