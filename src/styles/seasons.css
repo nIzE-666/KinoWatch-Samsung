@@ -36,6 +36,16 @@
   color: #808080;
 }
 
+.seasons-header-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.seasons-header-actions > * + * {
+  margin-left: 12px;
+}
+
 .seasons-watched-action {
   display: flex;
   align-items: center;
@@ -52,6 +62,10 @@
   font-weight: 700;
   cursor: pointer;
   box-sizing: border-box;
+}
+
+.seasons-clear-action {
+  background: rgba(183, 28, 28, 0.92);
 }
 
 .seasons-watched-action:hover,

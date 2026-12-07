@@ -17,12 +17,14 @@ import {
 import {
   getLocalSettings,
   normalizeApiBaseUrl,
+  sanitizeHiddenMenuItems,
   saveLocalSettings,
   VideoQuality,
   PlayerType
 } from '../storage'
 import { applyPreferredDeviceDefaults } from '../preferredDefaults'
 import { LoadingState } from '../components/LoadingSpinner'
+import { OPTIONAL_MENU_CONFIGS } from '../components/SideMenu'
 import { useKeyboardNavigation } from '../hooks'
 import { useI18n, Language } from '../i18n'
 import '../styles/settings.css'
@@ -78,9 +80,22 @@ const ALL_SETTINGS: SettingItem[] = [
   { id: 'preferAc3', labelKey: 'preferAc3', type: 'toggle', section: 'local' },
   { id: 'apiMirror', labelKey: 'apiMirror', type: 'action', section: 'local' },
   { id: 'showContinueWatching', labelKey: 'showContinueWatching', type: 'toggle', section: 'local' },
+  { id: 'hideAnime', labelKey: 'hideAnime', type: 'toggle', section: 'local' },
+  { id: 'showActorPortraits', labelKey: 'showActorPortraits', type: 'toggle', section: 'local' },
   { id: 'pinSideMenu', labelKey: 'pinSideMenu', type: 'toggle', section: 'local' },
+  { id: 'menuSections', labelKey: 'menuSections', type: 'action', section: 'local' },
   { id: 'language', labelKey: 'language', type: 'language', section: 'local' },
 ]
+
+const PROTECTED_MENU_SET = new Set(['home', 'settings', 'user'])
+
+function normalizeHiddenMenuList(items?: ReadonlyArray<string> | null): string[] {
+  if (typeof sanitizeHiddenMenuItems === 'function') {
+    return sanitizeHiddenMenuItems(items)
+  }
+  if (!Array.isArray(items)) return []
+  return items.filter(id => typeof id === 'string' && id.trim() && !PROTECTED_MENU_SET.has(id.trim()))
+}
 
 export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenProps) {
   const { t, language, setLanguage, languages } = useI18n()
@@ -93,12 +108,20 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [preferAc3, setPreferAc3] = useState<boolean>(() => Boolean(getLocalSettings().preferAc3))
   const [apiBaseUrl, setApiBaseUrl] = useState<string | undefined>(() => getLocalSettings().apiBaseUrl)
   const [showContinueWatching, setShowContinueWatching] = useState<boolean>(() => getLocalSettings().showContinueWatching)
+  const [hideAnime, setHideAnime] = useState<boolean>(() => Boolean(getLocalSettings().hideAnime))
+  const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
   const [pinSideMenu, setPinSideMenu] = useState<boolean>(() => getLocalSettings().pinSideMenu)
+  const [hiddenMenuItems, setHiddenMenuItems] = useState<string[]>(() => normalizeHiddenMenuList(getLocalSettings().hiddenMenuItems))
   const [focusedCol, setFocusedCol] = useState(0)
   const [focusedRow, setFocusedRow] = useState(0)
   const [expandedSelect, setExpandedSelect] = useState<string | null>(null)
   const [selectFocusIndex, setSelectFocusIndex] = useState(0)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+
+  // Menu sections visibility modal state
+  const [menuSectionsOpen, setMenuSectionsOpen] = useState(false)
+  const [menuSectionsFocusIndex, setMenuSectionsFocusIndex] = useState(0)
+  const menuSectionsListRef = useRef<HTMLDivElement | null>(null)
 
   // CDN speedtest modal state
   const [speedtestOpen, setSpeedtestOpen] = useState(false)
@@ -268,6 +291,38 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     closeMirrorModal()
   }, [t.apiMirrorSaved, closeMirrorModal])
 
+  const openMenuSectionsModal = useCallback(() => {
+    setMenuSectionsFocusIndex(0)
+    setMenuSectionsOpen(true)
+  }, [])
+
+  const closeMenuSectionsModal = useCallback(() => {
+    setMenuSectionsOpen(false)
+  }, [])
+
+  const toggleMenuSection = useCallback((id: string) => {
+    setHiddenMenuItems(prev => {
+      const isHidden = prev.includes(id)
+      const next = normalizeHiddenMenuList(isHidden ? prev.filter(entry => entry !== id) : [...prev, id])
+      saveLocalSettings({ hiddenMenuItems: next })
+      return next
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!menuSectionsOpen) return
+    const list = menuSectionsListRef.current
+    const focused = list?.querySelector('.settings-menu-section-row.focused') as HTMLElement | null
+    if (!list || !focused) return
+    const top = focused.offsetTop
+    const height = focused.offsetHeight
+    if (top < list.scrollTop) {
+      list.scrollTop = top
+    } else if (top + height > list.scrollTop + list.clientHeight) {
+      list.scrollTop = top + height - list.clientHeight
+    }
+  }, [menuSectionsOpen, menuSectionsFocusIndex])
+
   const getSelectOptions = (key: string): SelectOption[] => {
     if (key === 'serverLocation') return servers
     if (key === 'streamingType') return streamingTypes
@@ -336,6 +391,10 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       openMirrorModal()
       return
     }
+    if (item.type === 'action' && item.id === 'menuSections') {
+      openMenuSectionsModal()
+      return
+    }
     if (item.type === 'action' && item.id === 'applyRecommended') {
       setSaving(true)
       setStatusMessage(null)
@@ -362,6 +421,14 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       const newValue = !showContinueWatching
       setShowContinueWatching(newValue)
       saveLocalSettings({ showContinueWatching: newValue })
+    } else if (item.type === 'toggle' && item.id === 'hideAnime') {
+      const newValue = !hideAnime
+      setHideAnime(newValue)
+      saveLocalSettings({ hideAnime: newValue })
+    } else if (item.type === 'toggle' && item.id === 'showActorPortraits') {
+      const newValue = !showActorPortraits
+      setShowActorPortraits(newValue)
+      saveLocalSettings({ showActorPortraits: newValue })
     } else if (item.type === 'toggle' && item.id === 'pinSideMenu') {
       const newValue = !pinSideMenu
       setPinSideMenu(newValue)
@@ -383,7 +450,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setSelectFocusIndex(Math.max(0, selectedIdx))
       setExpandedSelect('language')
     }
-  }, [settings, saveSettingChange, preferAc3, showContinueWatching, pinSideMenu, startSpeedtest, openMirrorModal, t.recommendedSettingsApplied])
+  }, [settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied])
 
   const handleActivateItem = useCallback(() => {
     const currentItem = columns[focusedCol]?.[focusedRow]
@@ -431,6 +498,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         onBack: closeMirrorModal
       }
     }
+    if (menuSectionsOpen) {
+      return {
+        onUp: () => setMenuSectionsFocusIndex(prev => Math.max(0, prev - 1)),
+        onDown: () => setMenuSectionsFocusIndex(prev => Math.min(OPTIONAL_MENU_CONFIGS.length - 1, prev + 1)),
+        onEnter: () => {
+          const entry = OPTIONAL_MENU_CONFIGS[menuSectionsFocusIndex]
+          if (entry) toggleMenuSection(entry.id)
+        },
+        onBack: closeMenuSectionsModal
+      }
+    }
     if (expandedSelect) {
       const options = getSelectOptions(expandedSelect)
       return {
@@ -475,6 +553,10 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     handleSaveMirror,
     handleResetMirror,
     closeMirrorModal,
+    menuSectionsOpen,
+    menuSectionsFocusIndex,
+    toggleMenuSection,
+    closeMenuSectionsModal,
     expandedSelect,
     focusedCol,
     focusedRow,
@@ -538,6 +620,26 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             </span>
           </div>
         )}
+        {item.type === 'toggle' && item.id === 'hideAnime' && (
+          <div class={`settings-toggle ${hideAnime ? 'on' : 'off'}`}>
+            <div class="settings-toggle-track">
+              <div class="settings-toggle-thumb" />
+            </div>
+            <span class="settings-toggle-text">
+              {hideAnime ? t.on : t.off}
+            </span>
+          </div>
+        )}
+        {item.type === 'toggle' && item.id === 'showActorPortraits' && (
+          <div class={`settings-toggle ${showActorPortraits ? 'on' : 'off'}`}>
+            <div class="settings-toggle-track">
+              <div class="settings-toggle-thumb" />
+            </div>
+            <span class="settings-toggle-text">
+              {showActorPortraits ? t.on : t.off}
+            </span>
+          </div>
+        )}
         {item.type === 'toggle' && item.id === 'pinSideMenu' && (
           <div class={`settings-toggle ${pinSideMenu ? 'on' : 'off'}`}>
             <div class="settings-toggle-track">
@@ -576,6 +678,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           <div class="settings-select">
             {item.id === 'apiMirror' && (
               <span class="settings-select-value">{activeApiHost}</span>
+            )}
+            {item.id === 'menuSections' && (
+              <span class="settings-select-value">
+                {OPTIONAL_MENU_CONFIGS.length - hiddenMenuItems.length}/{OPTIONAL_MENU_CONFIGS.length}
+              </span>
             )}
             <span class="settings-select-arrow">▶</span>
           </div>
@@ -743,6 +850,37 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
               {t.cancel}
             </button>
           </div>
+        </div>
+      )}
+      {menuSectionsOpen && (
+        <div class="settings-modal settings-menu-modal" role="dialog" aria-modal="true" aria-label={t.menuSections}>
+          <h3 class="settings-modal-title">{t.menuSections}</h3>
+          <div class="settings-menu-sections-list" ref={menuSectionsListRef}>
+            {OPTIONAL_MENU_CONFIGS.map((entry, index) => {
+              const isVisible = !hiddenMenuItems.includes(entry.id)
+              const isFocused = menuSectionsFocusIndex === index
+              return (
+                <div
+                  key={entry.id}
+                  class={`settings-menu-section-row ${isFocused ? 'focused' : ''}`}
+                  onMouseEnter={() => setMenuSectionsFocusIndex(index)}
+                  onClick={() => {
+                    setMenuSectionsFocusIndex(index)
+                    toggleMenuSection(entry.id)
+                  }}
+                >
+                  <span class="settings-menu-section-label">{t[entry.labelKey]}</span>
+                  <div class={`settings-toggle ${isVisible ? 'on' : 'off'}`}>
+                    <div class="settings-toggle-track">
+                      <div class="settings-toggle-thumb" />
+                    </div>
+                    <span class="settings-toggle-text">{isVisible ? t.on : t.off}</span>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          <p class="settings-modal-hint">{t.menuSectionsHint}</p>
         </div>
       )}
     </div>

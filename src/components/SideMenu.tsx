@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { useI18n } from '../i18n'
 import { useScrollToFocused } from '../hooks/useScrollToFocused'
 import { Translations } from '../i18n/translations'
-import { getLocalSettings } from '../storage'
+import { getLocalSettings, sanitizeHiddenMenuItems } from '../storage'
 import {
   HomeIcon, SearchIcon, BookmarkIcon, CollectionIcon, HistoryIcon, FilmIcon, TvIcon,
   MicIcon, GlassesIcon, VideoIcon, RadioIcon, LiveIcon, SettingsIcon, UserIcon, BellIcon
@@ -33,22 +33,72 @@ const MENU_ITEM_CONFIGS: MenuItem[] = [
   { id: 'settings', Icon: SettingsIcon, labelKey: 'menuSettings' },
 ]
 
-/** Visual group breaks — after History and after Live TV. */
-const SEPARATOR_AFTER_IDS = new Set(['history', 'livetv'])
+/** Visual group breaks — top (home..history), catalog (movies..livetv), library & settings (collections..settings). */
+const MENU_GROUP_BY_ID: Record<string, number> = {
+  home: 0,
+  search: 0,
+  history: 0,
+  movies: 1,
+  series: 1,
+  concerts: 1,
+  '3d': 1,
+  docs: 1,
+  tvshows: 1,
+  livetv: 1,
+  collections: 2,
+  bookmarks: 2,
+  watching: 2,
+  settings: 2,
+}
+
+const PROTECTED_MENU_IDS = new Set(['home', 'settings', 'user'])
 
 const USER_MENU_CONFIG: MenuItem = { id: 'user', Icon: UserIcon, labelKey: 'menuProfile' }
+
+export const OPTIONAL_MENU_CONFIGS: ReadonlyArray<{ id: string; labelKey: keyof Translations }> = MENU_ITEM_CONFIGS
+  .filter(item => !PROTECTED_MENU_IDS.has(item.id))
+  .map(item => ({ id: item.id, labelKey: item.labelKey }))
 
 export const MENU_ITEMS_COUNT = MENU_ITEM_CONFIGS.length
 export const ALL_MENU_ITEMS_COUNT = MENU_ITEM_CONFIGS.length + 1
 
-const ALL_MENU_IDS = [...MENU_ITEM_CONFIGS.map(m => m.id), USER_MENU_CONFIG.id]
+function normalizeHiddenIds(items?: ReadonlyArray<string> | null): string[] {
+  if (typeof sanitizeHiddenMenuItems === 'function') {
+    return sanitizeHiddenMenuItems(items)
+  }
+  if (!Array.isArray(items)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of items) {
+    if (typeof entry !== 'string') continue
+    const id = entry.trim()
+    if (!id || PROTECTED_MENU_IDS.has(id) || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+export function getVisibleMenuItems(hiddenMenuItems?: ReadonlyArray<string> | null): MenuItem[] {
+  const hidden = new Set(normalizeHiddenIds(hiddenMenuItems !== undefined ? hiddenMenuItems : getLocalSettings().hiddenMenuItems))
+  if (hidden.size === 0) return MENU_ITEM_CONFIGS
+  return MENU_ITEM_CONFIGS.filter(item => !hidden.has(item.id))
+}
+
+export function getVisibleMenuIds(hiddenMenuItems?: ReadonlyArray<string> | null): string[] {
+  return [...getVisibleMenuItems(hiddenMenuItems).map(m => m.id), USER_MENU_CONFIG.id]
+}
+
+export function getVisibleMenuCount(hiddenMenuItems?: ReadonlyArray<string> | null): number {
+  return getVisibleMenuIds(hiddenMenuItems).length
+}
 
 export function getMenuIdByIndex(index: number): string | undefined {
-  return ALL_MENU_IDS[index]
+  return getVisibleMenuIds()[index]
 }
 
 export function getMenuIndexById(id: string): number {
-  const index = ALL_MENU_IDS.indexOf(id)
+  const index = getVisibleMenuIds().indexOf(id)
   return index >= 0 ? index : 0
 }
 
@@ -61,12 +111,17 @@ interface SideMenuProps {
 export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) {
   const { t } = useI18n()
   const [pinSideMenu, setPinSideMenu] = useState(() => getLocalSettings().pinSideMenu)
+  const [hiddenMenuItems, setHiddenMenuItems] = useState<string[]>(() => normalizeHiddenIds(getLocalSettings().hiddenMenuItems))
   const [pointerActive, setPointerActive] = useState(false)
   const isExpanded = pinSideMenu || focusedIndex !== null
   const menuItemsRef = useRef<HTMLUListElement>(null)
 
   useEffect(() => {
-    const sync = () => setPinSideMenu(getLocalSettings().pinSideMenu)
+    const sync = () => {
+      const next = getLocalSettings()
+      setPinSideMenu(next.pinSideMenu)
+      setHiddenMenuItems(normalizeHiddenIds(next.hiddenMenuItems))
+    }
     window.addEventListener('kpuppy-settings-changed', sync)
     return () => window.removeEventListener('kpuppy-settings-changed', sync)
   }, [])
@@ -90,16 +145,22 @@ export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) 
     return () => window.cancelAnimationFrame(raf)
   }, [isExpanded])
 
+  const visibleMainItems = getVisibleMenuItems(hiddenMenuItems)
+  const maxIndex = visibleMainItems.length
+  const clampedFocusedIndex = focusedIndex === null
+    ? null
+    : Math.max(0, Math.min(focusedIndex, maxIndex))
+
   useScrollToFocused({
     containerRef: menuItemsRef,
-    focusedIndex: focusedIndex ?? 0,
+    focusedIndex: clampedFocusedIndex ?? 0,
     itemSelector: '.side-menu-item',
     direction: 'vertical',
     center: false
   })
 
   const renderMenuItem = (item: MenuItem, index: number) => {
-    const isFocused = focusedIndex === index
+    const isFocused = clampedFocusedIndex === index
     const isSelected = selectedId === item.id
     const { Icon } = item
     return (
@@ -123,17 +184,23 @@ export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) 
         {isExpanded ? t.appName : 'K'}
       </div>
       <ul class="side-menu-items" ref={menuItemsRef}>
-        {MENU_ITEM_CONFIGS.map((item, index) => (
-          <Fragment key={item.id}>
-            {renderMenuItem(item, index)}
-            {SEPARATOR_AFTER_IDS.has(item.id) && (
-              <li class="side-menu-separator" aria-hidden="true" />
-            )}
-          </Fragment>
-        ))}
+        {visibleMainItems.map((item, index) => {
+          const nextItem = visibleMainItems[index + 1]
+          const showSeparator = Boolean(
+            nextItem && MENU_GROUP_BY_ID[item.id] !== MENU_GROUP_BY_ID[nextItem.id]
+          )
+          return (
+            <Fragment key={item.id}>
+              {renderMenuItem(item, index)}
+              {showSeparator && (
+                <li class="side-menu-separator" aria-hidden="true" />
+              )}
+            </Fragment>
+          )
+        })}
       </ul>
       <ul class="side-menu-bottom">
-        {renderMenuItem(USER_MENU_CONFIG, MENU_ITEM_CONFIGS.length)}
+        {renderMenuItem(USER_MENU_CONFIG, visibleMainItems.length)}
       </ul>
     </nav>
   )

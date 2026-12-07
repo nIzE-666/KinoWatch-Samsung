@@ -18,6 +18,38 @@ export type SubtitleSize = 'small' | 'medium' | 'large' | 'xlarge'
 export type SubtitleBackground = 'translucent' | 'solid' | 'none'
 export type SubtitlePosition = 'bottom' | 'lower' | 'raised'
 
+export const PROTECTED_MENU_ITEMS = ['home', 'settings', 'user'] as const
+export const OPTIONAL_MENU_ITEMS = [
+  'search',
+  'history',
+  'movies',
+  'series',
+  'concerts',
+  '3d',
+  'docs',
+  'tvshows',
+  'livetv',
+  'collections',
+  'bookmarks',
+  'watching'
+] as const
+
+const PROTECTED_MENU_SET = new Set<string>(PROTECTED_MENU_ITEMS)
+
+export function sanitizeHiddenMenuItems(items?: ReadonlyArray<string> | null): string[] {
+  if (!Array.isArray(items)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const entry of items) {
+    if (typeof entry !== 'string') continue
+    const id = entry.trim()
+    if (!id || PROTECTED_MENU_SET.has(id) || seen.has(id)) continue
+    seen.add(id)
+    result.push(id)
+  }
+  return result
+}
+
 export interface LocalSettings {
   defaultQuality: VideoQuality
   playerType: PlayerType
@@ -30,6 +62,9 @@ export interface LocalSettings {
   subtitlePosition?: SubtitlePosition
   preferAc3?: boolean
   apiBaseUrl?: string
+  hideAnime?: boolean
+  hiddenMenuItems?: string[]
+  showActorPortraits?: boolean
 }
 
 export function isDisplayMode(value: unknown): value is DisplayMode {
@@ -123,6 +158,14 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): void {
       next.apiBaseUrl = normalized
     } else {
       delete next.apiBaseUrl
+    }
+  }
+  if ('hiddenMenuItems' in settings) {
+    const sanitized = sanitizeHiddenMenuItems(settings.hiddenMenuItems)
+    if (sanitized.length > 0) {
+      next.hiddenMenuItems = sanitized
+    } else {
+      delete next.hiddenMenuItems
     }
   }
   const raw = JSON.stringify(next)

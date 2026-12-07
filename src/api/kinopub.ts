@@ -124,6 +124,7 @@ export interface MovieItem {
   id: number
   title: string
   type: string
+  subtype?: string
   year: number
   plot: string
   posters: Poster
@@ -134,6 +135,7 @@ export interface MovieItem {
   /** Max available height, e.g. 2160 / 1080 / 720 (Kinopub API). */
   quality: number
   views: number
+  genres?: Genre[]
 }
 
 export interface Person {
@@ -256,7 +258,9 @@ function normalizeSeasonEntry(raw: Record<string, unknown>): Season {
   const episodes = Array.isArray(raw.episodes)
     ? (raw.episodes as Record<string, unknown>[]).map(normalizeEpisodeEntry)
     : []
+  const rawId = Number(raw.id)
   return {
+    ...(Number.isFinite(rawId) && rawId > 0 ? { id: rawId } : {}),
     number: Number(raw.number) || 0,
     title: (raw.title as string) || undefined,
     episodes,
@@ -290,6 +294,7 @@ export interface Episode {
 }
 
 export interface Season {
+  id?: number
   number: number
   episodes: Episode[]
   watching?: WatchingProgress
@@ -297,6 +302,7 @@ export interface Season {
 }
 
 export interface ItemDetails extends MovieItem {
+  sid?: string
   directors: Person[]
   actors: Person[]
   countries: Country[]
@@ -347,6 +353,7 @@ export interface ItemsParams {
   country?: number
   year?: string
   quality?: '4k'
+  subtitles?: string | number
   /** Finished series only (Kinopub top-level flag). */
   finished?: 1
   /** e.g. ["created>=1710000000"] — same fields as sort */
@@ -376,6 +383,9 @@ export function buildItemsQuery(params: ItemsParams): string {
   if (params.country) parts.push(`country=${encodeQueryValue(params.country)}`)
   if (params.year) parts.push(`year=${encodeQueryValue(params.year)}`)
   if (params.quality) parts.push(`quality=${encodeQueryValue(params.quality)}`)
+  if (params.subtitles !== undefined && String(params.subtitles).trim() !== '') {
+    parts.push(`subtitles=${encodeQueryValue(params.subtitles)}`)
+  }
   if (params.finished === 1) parts.push(`finished=${encodeQueryValue(1)}`)
   if (params.conditions) {
     params.conditions.forEach((condition, index) => {
@@ -552,8 +562,33 @@ async function fetchApiPath(
   throw new ApiError('All API hosts failed', 503)
 }
 
+const ANIME_GENRE_ID = 25
+const ANIME_PATTERN = /anime|аниме|аніме/i
+
+/** Detect anime items from type, subtype, or genres without sending unsupported query parameters. */
+export function isAnimeItem(item: Pick<MovieItem, 'type' | 'subtype' | 'genres'>): boolean {
+  if (ANIME_PATTERN.test(item.type || '')) return true
+  if (ANIME_PATTERN.test(item.subtype || '')) return true
+  if (Array.isArray(item.genres)) {
+    return item.genres.some(g => g.id === ANIME_GENRE_ID || ANIME_PATTERN.test(g.title || ''))
+  }
+  return false
+}
+
+export function filterHiddenAnime<T extends Pick<MovieItem, 'type' | 'subtype' | 'genres'>>(items: T[]): T[] {
+  if (!getLocalSettings().hideAnime) return items
+  return items.filter(item => !isAnimeItem(item))
+}
+
+function applyHideAnimeToResponse(response: ItemsResponse): ItemsResponse {
+  if (!getLocalSettings().hideAnime) return response
+  const filtered = response.items.filter(item => !isAnimeItem(item))
+  if (filtered.length === response.items.length) return response
+  return { ...response, items: filtered }
+}
+
 function mapToMovieItem(item: Record<string, unknown>): MovieItem {
-  return {
+  const mapped: MovieItem = {
     id: item.id as number,
     title: (item.title || '') as string,
     type: (item.type || '') as string,
@@ -567,6 +602,18 @@ function mapToMovieItem(item: Record<string, unknown>): MovieItem {
     quality: Number(item.quality) || 0,
     views: Number(item.views) || 0
   }
+  if (typeof item.subtype === 'string' && item.subtype) {
+    mapped.subtype = item.subtype
+  }
+  if (Array.isArray(item.genres) && item.genres.length > 0) {
+    const parsedGenres = (item.genres as Record<string, unknown>[]).map(g => ({
+      id: Number(g.id) || 0,
+      title: String(g.title || g.name || ''),
+      type: String(g.type || '')
+    })).filter(g => g.id > 0 || Boolean(g.title))
+    if (parsedGenres.length > 0) mapped.genres = parsedGenres
+  }
+  return mapped
 }
 
 function mapToBookmarkFolder(folder: Record<string, unknown>): BookmarkFolder {
@@ -850,7 +897,7 @@ export interface GetWatchingOptions {
 export async function getWatching(options: GetWatchingOptions = {}): Promise<MovieItem[]> {
   const enrichedKey = 'watching_v2'
   const cachedEnriched = getCached<MovieItem[]>(enrichedKey)
-  if (cachedEnriched) return cachedEnriched
+  if (cachedEnriched) return filterHiddenAnime(cachedEnriched)
 
   const baseKey = 'watching_base_v2'
   let baseItems = getCached<MovieItem[]>(baseKey)
@@ -878,15 +925,16 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
     baseComplete = getCached<MovieItem[]>(baseKey) !== null
   }
 
-  if (options.enrich === false || baseItems.length === 0) return baseItems
+  if (options.enrich === false || baseItems.length === 0) return filterHiddenAnime(baseItems)
 
-  return withInflight(enrichedKey, async (isCurrent) => {
+  const enriched = await withInflight(enrichedKey, async (isCurrent) => {
     const result = await enrichMovieItemsMeta(baseItems!, options.concurrency)
     if (baseComplete && isCurrent()) {
       setCache(enrichedKey, result)
     }
     return result
   })
+  return filterHiddenAnime(enriched)
 }
 
 export async function getWatchingSerials(): Promise<WatchingItem[]> {
@@ -934,13 +982,14 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
     params.country,
     params.year,
     params.quality,
+    params.subtitles,
     params.finished,
     ...(params.conditions || [])
   )
   const cached = getCached<ItemsResponse>(cacheKey)
-  if (cached) return cached
+  if (cached) return applyHideAnimeToResponse(cached)
 
-  return withInflight(cacheKey, async (isCurrent) => {
+  const result = await withInflight(cacheKey, async (isCurrent) => {
     const query = buildItemsQuery(params)
     const response = await authFetch(`/v1/items?${query}`)
 
@@ -950,7 +999,7 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
 
     const data = await response.json()
 
-    const result: ItemsResponse = {
+    const parsed: ItemsResponse = {
       items: data.items.map(mapToMovieItem),
       pagination: {
         current: data.pagination.current,
@@ -961,10 +1010,11 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
     }
 
     if (isCurrent()) {
-      setCache(cacheKey, result)
+      setCache(cacheKey, parsed)
     }
-    return result
+    return parsed
   })
+  return applyHideAnimeToResponse(result)
 }
 
 async function getItemsShortcut(
@@ -975,9 +1025,9 @@ async function getItemsShortcut(
 ): Promise<ItemsResponse> {
   const cacheKey = createCacheKey('items', path, type, page, perpage)
   const cached = getCached<ItemsResponse>(cacheKey)
-  if (cached) return cached
+  if (cached) return applyHideAnimeToResponse(cached)
 
-  return withInflight(cacheKey, async (isCurrent) => {
+  const result = await withInflight(cacheKey, async (isCurrent) => {
     const searchParams = new URLSearchParams()
     if (type) searchParams.set('type', type)
     searchParams.set('page', page.toString())
@@ -991,7 +1041,7 @@ async function getItemsShortcut(
 
     const data = await response.json()
 
-    const result: ItemsResponse = {
+    const parsed: ItemsResponse = {
       items: (data.items || []).map(mapToMovieItem),
       pagination: {
         current: data.pagination?.current || page,
@@ -1002,10 +1052,11 @@ async function getItemsShortcut(
     }
 
     if (isCurrent()) {
-      setCache(cacheKey, result)
+      setCache(cacheKey, parsed)
     }
-    return result
+    return parsed
   })
+  return applyHideAnimeToResponse(result)
 }
 
 /** Shortcut used by Kinopub web for "Популярные ..." */
@@ -1037,7 +1088,7 @@ export interface SearchParams {
 export async function searchItems(params: SearchParams): Promise<ItemsResponse> {
   const cacheKey = createCacheKey('search', params.q, params.field, params.type, params.page, params.perpage)
   const cached = getCached<ItemsResponse>(cacheKey)
-  if (cached) return cached
+  if (cached) return applyHideAnimeToResponse(cached)
 
   const searchParams = new URLSearchParams()
   searchParams.set('q', params.q)
@@ -1070,7 +1121,7 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
   }
 
   setCache(cacheKey, result)
-  return result
+  return applyHideAnimeToResponse(result)
 }
 
 export interface SelectOption {
@@ -1184,6 +1235,16 @@ export async function registerDevice(): Promise<void> {
       console.warn('Failed to register device:', response.status)
     }
   })
+}
+
+export async function unlinkDevice(): Promise<void> {
+  const response = await authFetch('/v1/device/unlink', {
+    method: 'POST'
+  })
+
+  if (!response.ok) {
+    throw new ApiError('Failed to unlink device', response.status)
+  }
 }
 
 export interface UserSubscription {
@@ -1347,8 +1408,10 @@ export async function getItem(id: number): Promise<ItemDetails> {
 
     const result: ItemDetails = {
       id: item.id,
+      ...(typeof item.sid === 'string' && item.sid.trim() ? { sid: item.sid.trim() } : {}),
       title: item.title,
       type: item.type,
+      ...(typeof item.subtype === 'string' && item.subtype ? { subtype: item.subtype } : {}),
       year: item.year,
       plot: item.plot,
       posters: item.posters,
@@ -1571,9 +1634,9 @@ export async function getBookmarkItems(
 ): Promise<ItemsResponse> {
   const cacheKey = createCacheKey('bookmark', folderId, page, perpage)
   const cached = getCached<ItemsResponse>(cacheKey)
-  if (cached) return cached
+  if (cached) return applyHideAnimeToResponse(cached)
 
-  return withInflight(cacheKey, async (isCurrent) => {
+  const result = await withInflight(cacheKey, async (isCurrent) => {
     const searchParams = new URLSearchParams()
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
@@ -1586,7 +1649,7 @@ export async function getBookmarkItems(
 
     const data = await response.json()
     const items: MovieItem[] = (data.items || []).map(mapToMovieItem)
-    const result: ItemsResponse = {
+    const parsed: ItemsResponse = {
       items,
       pagination: {
         current: data.pagination?.current ?? page,
@@ -1597,10 +1660,11 @@ export async function getBookmarkItems(
     }
 
     if (isCurrent()) {
-      setCache(cacheKey, result)
+      setCache(cacheKey, parsed)
     }
-    return result
+    return parsed
   })
+  return applyHideAnimeToResponse(result)
 }
 
 export async function createBookmarkFolder(title: string): Promise<BookmarkFolder> {
@@ -1690,9 +1754,9 @@ export async function deleteBookmarkFolder(folderId: number): Promise<void> {
 export async function getSimilarItems(id: number): Promise<MovieItem[]> {
   const cacheKey = createCacheKey('similar', id)
   const cached = getCached<MovieItem[]>(cacheKey)
-  if (cached) return cached
+  if (cached) return filterHiddenAnime(cached)
 
-  return withInflight(cacheKey, async (isCurrent) => {
+  const result = await withInflight(cacheKey, async (isCurrent) => {
     const response = await authFetch(`/v1/items/similar?id=${id}`)
 
     if (!response.ok) {
@@ -1701,13 +1765,14 @@ export async function getSimilarItems(id: number): Promise<MovieItem[]> {
 
     const data = await response.json()
 
-    const result: MovieItem[] = (data.items || []).map(mapToMovieItem)
+    const parsed: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
     if (isCurrent()) {
-      setCache(cacheKey, result)
+      setCache(cacheKey, parsed)
     }
-    return result
+    return parsed
   })
+  return filterHiddenAnime(result)
 }
 
 export interface Collection {
@@ -1766,7 +1831,7 @@ export async function getCollections(page = 1, perpage = 40): Promise<Collection
 export async function getCollectionItems(id: number): Promise<MovieItem[]> {
   const cacheKey = createCacheKey('collection', id)
   const cached = getCached<MovieItem[]>(cacheKey)
-  if (cached) return cached
+  if (cached) return filterHiddenAnime(cached)
 
   const response = await authFetch(`/v1/collections/view?id=${id}`)
 
@@ -1779,11 +1844,12 @@ export async function getCollectionItems(id: number): Promise<MovieItem[]> {
   const result: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
   setCache(cacheKey, result)
-  return result
+  return filterHiddenAnime(result)
 }
 
 export interface HistoryItem extends MovieItem {
   watchedAt: number
+  mediaId?: number
   episodeInfo?: {
     season: number
     episode: number
@@ -1836,6 +1902,11 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
         watchedAt: (entry.last_seen || entry.time || entry.watched_at || item.watched_at || 0) as number
       }
 
+      const rawMediaId = Number(media?.id)
+      if (Number.isFinite(rawMediaId) && rawMediaId > 0) {
+        historyItem.mediaId = rawMediaId
+      }
+
       if (media && media.snumber !== undefined) {
         historyItem.episodeInfo = {
           season: media.snumber as number,
@@ -1877,6 +1948,38 @@ export async function clearHistoryForItem(itemId: number): Promise<void> {
   }
 
   invalidateCache('history')
+}
+
+export async function clearHistoryForSeason(seasonId: number): Promise<void> {
+  const response = await authFetch(`/v1/history/clear-for-season?id=${encodeURIComponent(String(seasonId))}`, {
+    method: 'POST'
+  })
+
+  if (!response.ok) {
+    throw new ApiError('Failed to clear history for season', response.status)
+  }
+
+  invalidateCache('history')
+  invalidateCache('watching')
+  invalidateCache('watching_v2')
+  invalidateCache('watching_serials')
+  invalidateCache('item:')
+}
+
+export async function clearHistoryForMedia(mediaId: number): Promise<void> {
+  const response = await authFetch(`/v1/history/clear-for-media?id=${encodeURIComponent(String(mediaId))}`, {
+    method: 'POST'
+  })
+
+  if (!response.ok) {
+    throw new ApiError('Failed to clear history for media', response.status)
+  }
+
+  invalidateCache('history')
+  invalidateCache('watching')
+  invalidateCache('watching_v2')
+  invalidateCache('watching_serials')
+  invalidateCache('item:')
 }
 
 export async function toggleWatchlist(itemId: number): Promise<void> {
@@ -2055,4 +2158,217 @@ export async function refreshTVChannelUrl(channelId: number, signal?: AbortSigna
   const channels = await getTVChannels({ refresh: true, signal })
   const found = channels.find(channel => channel.id === channelId)
   return found?.url || null
+}
+
+export interface ItemCommentUser {
+  id?: number
+  name: string
+  avatar?: string
+}
+
+export interface ItemComment {
+  id: number
+  message: string
+  created: number
+  rating?: number
+  user: ItemCommentUser
+}
+
+function sanitizeCommentText(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\r/g, '')
+    .trim()
+}
+
+export async function getItemComments(itemId: number): Promise<ItemComment[]> {
+  const cacheKey = createCacheKey('comments', itemId)
+  return cachedFetch(cacheKey, async () => {
+    const response = await authFetch(`/v1/items/comments?id=${itemId}`)
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch comments', response.status)
+    }
+    const data = await response.json()
+    const rawList = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.comments)
+        ? data.comments
+        : Array.isArray(data?.items)
+          ? data.items
+          : []
+
+    return (rawList as Record<string, unknown>[]).reduce<ItemComment[]>((acc, entry, index) => {
+      if (!entry || typeof entry !== 'object') return acc
+      const message = sanitizeCommentText(entry.message ?? entry.text ?? entry.comment)
+      if (!message) return acc
+      const rawUser = (entry.user && typeof entry.user === 'object' ? entry.user : {}) as Record<string, unknown>
+      const userName = String(rawUser.name || rawUser.username || rawUser.title || '').trim() || 'User'
+      const rawUserId = Number(rawUser.id)
+      const user: ItemCommentUser = {
+        ...(Number.isFinite(rawUserId) && rawUserId > 0 ? { id: rawUserId } : {}),
+        name: userName,
+        ...(typeof rawUser.avatar === 'string' && rawUser.avatar.trim() ? { avatar: rawUser.avatar.trim() } : {})
+      }
+      const rawId = Number(entry.id)
+      const rawRating = entry.rating !== undefined && entry.rating !== null ? Number(entry.rating) : NaN
+      acc.push({
+        id: Number.isFinite(rawId) && rawId > 0 ? rawId : index + 1,
+        message,
+        created: Number(entry.created) || 0,
+        ...(Number.isFinite(rawRating) ? { rating: rawRating } : {}),
+        user
+      })
+      return acc
+    }, [])
+  })
+}
+
+export interface VoteResult {
+  voted: boolean
+  alreadyVoted?: boolean
+  likes?: number
+  dislikes?: number
+}
+
+export async function voteItem(itemId: number, like: boolean): Promise<VoteResult> {
+  const response = await authFetch(`/v1/items/vote?id=${itemId}&like=${like ? 1 : 0}`, {
+    cache: 'no-store',
+    headers: { 'Cache-Control': 'no-store' }
+  })
+
+  if (!response.ok) {
+    throw new ApiError('Failed to vote', response.status)
+  }
+
+  let data: Record<string, unknown> = {}
+  try {
+    data = (await response.json()) as Record<string, unknown>
+  } catch {
+    data = {}
+  }
+
+  invalidateCache(createCacheKey('item', 'nolinks', itemId))
+  invalidateCache(createCacheKey('item-meta', itemId))
+
+  const total = (data.total && typeof data.total === 'object' ? data.total : null) as Record<string, unknown> | null
+  const rawVoted = data.voted
+  const voted = rawVoted !== undefined ? Boolean(rawVoted) : true
+  const alreadyVoted = rawVoted === false || rawVoted === 0
+  const likes = typeof data.likes === 'number'
+    ? data.likes
+    : (typeof total?.positive === 'number' ? total.positive : undefined)
+  const dislikes = typeof data.dislikes === 'number'
+    ? data.dislikes
+    : (typeof total?.negative === 'number' ? total.negative : undefined)
+
+  return {
+    voted,
+    ...(alreadyVoted ? { alreadyVoted: true } : {}),
+    ...(likes !== undefined ? { likes } : {}),
+    ...(dislikes !== undefined ? { dislikes } : {})
+  }
+}
+
+export interface ItemTrailer {
+  id?: number
+  url: string
+  files?: VideoFile[]
+}
+
+function extractTrailerFromRecord(raw: unknown): ItemTrailer | null {
+  if (!raw || typeof raw !== 'object') return null
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      const parsed = extractTrailerFromRecord(entry)
+      if (parsed) return parsed
+    }
+    return null
+  }
+  const record = raw as Record<string, unknown>
+  if (Array.isArray(record.trailer)) {
+    return extractTrailerFromRecord(record.trailer)
+  }
+  const nested = record.trailer && typeof record.trailer === 'object'
+    ? (record.trailer as Record<string, unknown>)
+    : record
+  const rawFiles = Array.isArray(nested.files)
+    ? (nested.files as Record<string, unknown>[]).map(normalizeVideoFile)
+    : []
+  let url = normalizeChannelUrl(nested.url) || normalizeChannelUrl(nested.file)
+  if (!url && rawFiles.length > 0) {
+    const first = rawFiles[0].url
+    url = normalizeChannelUrl(first.hls4)
+      || normalizeChannelUrl(first.hls)
+      || normalizeChannelUrl(first.hls2)
+      || normalizeChannelUrl(first.http)
+  }
+  if (!url) return null
+  const rawId = Number(nested.id)
+  return {
+    ...(Number.isFinite(rawId) && rawId > 0 ? { id: rawId } : {}),
+    url,
+    ...(rawFiles.length > 0 ? { files: rawFiles } : {})
+  }
+}
+
+export async function getItemTrailer(itemId: number, sid?: string): Promise<ItemTrailer | null> {
+  const cleanSid = typeof sid === 'string' && sid.trim() ? sid.trim() : undefined
+  const cacheKey = createCacheKey('trailer', itemId, cleanSid)
+  return cachedFetch(cacheKey, async () => {
+    const query = cleanSid ? `sid=${encodeURIComponent(cleanSid)}` : `id=${itemId}`
+    const response = await authFetch(`/v1/items/trailer?${query}`)
+    if (response.status === 404) return null
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch trailer', response.status)
+    }
+    const data = await response.json()
+    if (Array.isArray(data)) {
+      for (const entry of data) {
+        const parsed = extractTrailerFromRecord(entry)
+        if (parsed) return parsed
+      }
+      return null
+    }
+    return extractTrailerFromRecord(data)
+  })
+}
+
+export interface SubtitleLanguageOption {
+  id: string
+  title: string
+}
+
+export async function getSubtitleLanguages(): Promise<SubtitleLanguageOption[]> {
+  return cachedFetch('subtitles', async () => {
+    const response = await authFetch('/v1/subtitles')
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch subtitle languages', response.status)
+    }
+    const data = await response.json()
+    const rawList = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.items)
+        ? data.items
+        : Array.isArray(data?.subtitles)
+          ? data.subtitles
+          : []
+    return (rawList as Record<string, unknown>[]).reduce<SubtitleLanguageOption[]>((acc, entry) => {
+      if (!entry || typeof entry !== 'object') return acc
+      const rawId = entry.id ?? entry.code ?? entry.lang
+      const id = rawId !== undefined && rawId !== null ? String(rawId).trim() : ''
+      const title = String(entry.title || entry.name || entry.label || id).trim()
+      if (id && title) {
+        acc.push({ id, title })
+      }
+      return acc
+    }, [])
+  })
 }

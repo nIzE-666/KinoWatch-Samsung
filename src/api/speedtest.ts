@@ -15,6 +15,7 @@ export interface SpeedtestResult {
   serverId: number
   label: string
   region: string | null
+  host?: string | null
   status: SpeedtestStatus
   latencyMs: number | null
   speedMbps: number | null
@@ -27,14 +28,57 @@ export interface SpeedtestOptions {
   timeoutMs?: number
   maxDurationMs?: number
   ckSize?: number
+  activeStreamUrl?: string
   onProgress?: (result: SpeedtestResult, index: number, total: number) => void
 }
 
+/**
+ * Verified active `cdntogo.net` speedtest hosts per region (zero-padded city
+ * prefixes that return HTTP 200 with `Access-Control-Allow-Origin: *`).
+ */
+export const REGION_SPEEDTEST_HOSTS: Record<string, string[]> = {
+  nl: [
+    'speed.ams-static-01.cdntogo.net',
+    'speed.ams-static-02.cdntogo.net',
+    'speed.ams-static-03.cdntogo.net'
+  ],
+  ams: [
+    'speed.ams-static-01.cdntogo.net',
+    'speed.ams-static-02.cdntogo.net',
+    'speed.ams-static-03.cdntogo.net'
+  ],
+  ru: [
+    'speed.msk-static-05.cdntogo.net',
+    'speed.msk-static-06.cdntogo.net',
+    'speed.msk-static-07.cdntogo.net'
+  ],
+  msk: [
+    'speed.msk-static-05.cdntogo.net',
+    'speed.msk-static-06.cdntogo.net',
+    'speed.msk-static-07.cdntogo.net'
+  ],
+  de: [
+    'speed.fra-static-01.cdntogo.net',
+    'speed.ger-static-01.cdntogo.net',
+    'speed.de-static-01.cdntogo.net'
+  ],
+  fra: [
+    'speed.fra-static-01.cdntogo.net',
+    'speed.ger-static-01.cdntogo.net',
+    'speed.de-static-01.cdntogo.net'
+  ],
+  ger: [
+    'speed.fra-static-01.cdntogo.net',
+    'speed.ger-static-01.cdntogo.net',
+    'speed.de-static-01.cdntogo.net'
+  ]
+}
+
 const REGION_MATCHERS: Array<{ code: string; patterns: RegExp[] }> = [
-  { code: 'nl', patterns: [/\bnetherlands\b/i, /\bholland\b/i, /\bamsterdam\b/i, /нидерланд/i, /нідерланд/i, /niederland/i, /\bnl\b/i] },
-  { code: 'de', patterns: [/\bgermany\b/i, /\bfrankfurt\b/i, /\bberlin\b/i, /герман/i, /німеччин/i, /deutschland/i, /\bde\b/i] },
+  { code: 'nl', patterns: [/\bnetherlands\b/i, /\bholland\b/i, /\bamsterdam\b/i, /\bams\b/i, /нидерланд/i, /нідерланд/i, /niederland/i, /\bnl\b/i] },
+  { code: 'de', patterns: [/\bgermany\b/i, /\bfrankfurt\b/i, /\bberlin\b/i, /\bfra\b/i, /\bger\b/i, /герман/i, /німеччин/i, /deutschland/i, /\bde\b/i] },
   { code: 'ru2', patterns: [/\brussia\s*2\b/i, /россия\s*2/i, /росія\s*2/i, /\bspb\b/i, /петербург/i, /\bru2\b/i] },
-  { code: 'ru', patterns: [/\brussia\b/i, /\bmoscow\b/i, /росси/i, /росі/i, /москв/i, /russland/i, /\bru\b/i] },
+  { code: 'ru', patterns: [/\brussia\b/i, /\bmoscow\b/i, /\bmsk\b/i, /росси/i, /росі/i, /москв/i, /russland/i, /\bru\b/i] },
   { code: 'fi', patterns: [/\bfinland\b/i, /\bhelsinki\b/i, /финлянд/i, /фінлянд/i, /finnland/i, /\bfi\b/i] },
   { code: 'us', patterns: [/\busa\b/i, /\bunited states\b/i, /\bamerica\b/i, /сша/i, /\bus\b/i] },
   { code: 'uk', patterns: [/\bunited kingdom\b/i, /\blondon\b/i, /\bbritain\b/i, /великобритан/i, /\buk\b/i, /\bgb\b/i] },
@@ -56,17 +100,50 @@ const REGION_MATCHERS: Array<{ code: string; patterns: RegExp[] }> = [
   { code: 'it', patterns: [/\bitaly\b/i, /итали/i, /італі/i, /italien/i, /\bit\b/i] }
 ]
 
+const REGION_HOST_PREFIXES: Record<string, string[]> = {
+  nl: ['ams', 'nl'],
+  ams: ['ams', 'nl'],
+  ru: ['msk', 'ru'],
+  msk: ['msk', 'ru'],
+  de: ['fra', 'ger', 'de'],
+  fra: ['fra', 'ger', 'de'],
+  ger: ['fra', 'ger', 'de']
+}
+
 const EXPLICIT_REGION_CODE = /^[a-z]{2,3}(?:[0-9]|-[a-z0-9]{1,8})?$/i
+const STATIC_NODE_PATTERN = /([a-z]+-static-\d+)/i
 
 function normalizeRegionCode(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim().toLowerCase()
   if (!trimmed) return null
+  if (STATIC_NODE_PATTERN.test(trimmed)) {
+    const match = trimmed.match(STATIC_NODE_PATTERN)
+    if (match) return match[1].toLowerCase()
+  }
   if (EXPLICIT_REGION_CODE.test(trimmed)) return trimmed
   return null
 }
 
-/** Resolve a KinoPub serverLocation entry into a `cdntogo.net` speedtest region slug. */
+/** Extract an active `cdntogo.net` speedtest host from a stream URL or hostname containing `<prefix>-static-<num>`. */
+export function extractSpeedtestHostFromUrl(urlOrHost?: string | null): string | null {
+  if (typeof urlOrHost !== 'string') return null
+  const trimmed = urlOrHost.trim()
+  if (!trimmed) return null
+  let host = trimmed
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('//')) {
+    try {
+      host = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed).hostname
+    } catch {
+      return null
+    }
+  }
+  const match = host.match(STATIC_NODE_PATTERN)
+  if (!match) return null
+  return `speed.${match[1].toLowerCase()}.cdntogo.net`
+}
+
+/** Resolve a KinoPub serverLocation entry into a region slug or explicit static node slug. */
 export function resolveSpeedtestRegion(option: Pick<SpeedtestServerOption, 'label' | 'location' | 'code'>): string | null {
   const fromField = normalizeRegionCode(option.location) || normalizeRegionCode(option.code)
   if (fromField) return fromField
@@ -91,14 +168,56 @@ export function resolveSpeedtestRegion(option: Pick<SpeedtestServerOption, 'labe
   return null
 }
 
-export function buildSpeedtestUrl(
-  region: string,
+/** Return ordered candidate speedtest hosts for a resolved region, optionally prioritizing a matching stream host. */
+export function getSpeedtestCandidateHosts(region: string, activeStreamUrl?: string): string[] {
+  const safeRegion = region.trim().toLowerCase()
+  const hosts: string[] = []
+
+  const streamHost = extractSpeedtestHostFromUrl(activeStreamUrl)
+  if (streamHost) {
+    const streamPrefixMatch = streamHost.match(/^speed\.([a-z]+)-static-\d+\.cdntogo\.net$/)
+    const streamPrefix = streamPrefixMatch ? streamPrefixMatch[1] : ''
+    const allowedPrefixes = REGION_HOST_PREFIXES[safeRegion] || [safeRegion]
+    if (allowedPrefixes.includes(streamPrefix) || safeRegion === `${streamPrefix}-static-${streamHost.match(/-(\d+)\./)?.[1] || ''}`) {
+      hosts.push(streamHost)
+    }
+  }
+
+  if (STATIC_NODE_PATTERN.test(safeRegion)) {
+    const match = safeRegion.match(STATIC_NODE_PATTERN)
+    if (match) {
+      hosts.push(`speed.${match[1].toLowerCase()}.cdntogo.net`)
+    }
+  } else if (REGION_SPEEDTEST_HOSTS[safeRegion]) {
+    hosts.push(...REGION_SPEEDTEST_HOSTS[safeRegion])
+  } else if (safeRegion) {
+    hosts.push(
+      `speed.${safeRegion}-static-01.cdntogo.net`,
+      `speed.${safeRegion}-static-1.cdntogo.net`
+    )
+  }
+
+  return Array.from(new Set(hosts))
+}
+
+export function buildSpeedtestUrlForHost(
+  host: string,
   rand: string | number = Math.random().toFixed(12).slice(2),
   ckSize = SPEEDTEST_DEFAULT_CK_SIZE
 ): string {
-  const safeRegion = region.trim().toLowerCase()
+  const safeHost = host.trim().toLowerCase()
   const safeSize = Math.max(1, Math.min(8, Math.round(ckSize)))
-  return `https://speed.${safeRegion}-static-1.cdntogo.net/speedtest/garbage.php?r=${encodeURIComponent(String(rand))}&ckSize=${safeSize}`
+  return `https://${safeHost}/speedtest/garbage.php?r=${encodeURIComponent(String(rand))}&ckSize=${safeSize}`
+}
+
+export function buildSpeedtestUrl(
+  region: string,
+  rand: string | number = Math.random().toFixed(12).slice(2),
+  ckSize = SPEEDTEST_DEFAULT_CK_SIZE,
+  activeStreamUrl?: string
+): string {
+  const host = getSpeedtestCandidateHosts(region, activeStreamUrl)[0] || `speed.${region.trim().toLowerCase()}-static-01.cdntogo.net`
+  return buildSpeedtestUrlForHost(host, rand, ckSize)
 }
 
 function getNowMs(): number {
@@ -108,35 +227,19 @@ function getNowMs(): number {
   return Date.now()
 }
 
-/**
- * Low-memory, Chrome-69-safe speedtest probe for a single KinoPub CDN node.
- * Streams via ReadableStream.getReader() when available and discards chunks
- * immediately so ARMv7 TVs never buffer large payloads in JS heap.
- */
-export async function measureServerSpeed(
+async function probeSpeedtestHost(
   server: SpeedtestServerOption,
-  options: Omit<SpeedtestOptions, 'onProgress'> = {}
+  region: string,
+  host: string,
+  options: Omit<SpeedtestOptions, 'onProgress' | 'activeStreamUrl'>
 ): Promise<SpeedtestResult> {
-  const region = resolveSpeedtestRegion(server)
-  if (!region) {
-    return {
-      serverId: server.id,
-      label: server.label,
-      region: null,
-      status: 'error',
-      latencyMs: null,
-      speedMbps: null,
-      bytesRead: 0,
-      error: 'Unknown server region'
-    }
-  }
-
   const externalSignal = options.signal
   if (externalSignal?.aborted) {
     return {
       serverId: server.id,
       label: server.label,
       region,
+      host,
       status: 'aborted',
       latencyMs: null,
       speedMbps: null,
@@ -147,7 +250,7 @@ export async function measureServerSpeed(
   const timeoutMs = options.timeoutMs ?? SPEEDTEST_TIMEOUT_MS
   const maxDurationMs = options.maxDurationMs ?? SPEEDTEST_MAX_DURATION_MS
   const ckSize = options.ckSize ?? SPEEDTEST_DEFAULT_CK_SIZE
-  const url = buildSpeedtestUrl(region, undefined, ckSize)
+  const url = buildSpeedtestUrlForHost(host, undefined, ckSize)
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
   let timedOut = false
@@ -198,6 +301,7 @@ export async function measureServerSpeed(
         serverId: server.id,
         label: server.label,
         region,
+        host,
         status: 'error',
         latencyMs,
         speedMbps: null,
@@ -238,6 +342,7 @@ export async function measureServerSpeed(
         serverId: server.id,
         label: server.label,
         region,
+        host,
         status: 'aborted',
         latencyMs,
         speedMbps: null,
@@ -250,6 +355,7 @@ export async function measureServerSpeed(
         serverId: server.id,
         label: server.label,
         region,
+        host,
         status: 'error',
         latencyMs,
         speedMbps: null,
@@ -263,6 +369,7 @@ export async function measureServerSpeed(
         serverId: server.id,
         label: server.label,
         region,
+        host,
         status: 'error',
         latencyMs,
         speedMbps: null,
@@ -278,6 +385,7 @@ export async function measureServerSpeed(
       serverId: server.id,
       label: server.label,
       region,
+      host,
       status: 'done',
       latencyMs,
       speedMbps,
@@ -289,6 +397,7 @@ export async function measureServerSpeed(
         serverId: server.id,
         label: server.label,
         region,
+        host,
         status: 'aborted',
         latencyMs,
         speedMbps: null,
@@ -299,6 +408,7 @@ export async function measureServerSpeed(
       serverId: server.id,
       label: server.label,
       region,
+      host,
       status: 'error',
       latencyMs,
       speedMbps: null,
@@ -308,6 +418,71 @@ export async function measureServerSpeed(
   } finally {
     cleanup()
   }
+}
+
+/**
+ * Low-memory, Chrome-69-safe speedtest probe for a single KinoPub CDN region.
+ * Tries verified candidate hosts sequentially and falls back to the next host
+ * in the region if a node fails or times out.
+ */
+export async function measureServerSpeed(
+  server: SpeedtestServerOption,
+  options: Omit<SpeedtestOptions, 'onProgress'> = {}
+): Promise<SpeedtestResult> {
+  const region = resolveSpeedtestRegion(server)
+  if (!region) {
+    return {
+      serverId: server.id,
+      label: server.label,
+      region: null,
+      host: null,
+      status: 'error',
+      latencyMs: null,
+      speedMbps: null,
+      bytesRead: 0,
+      error: 'Unknown server region'
+    }
+  }
+
+  const hosts = getSpeedtestCandidateHosts(region, options.activeStreamUrl)
+  let lastResult: SpeedtestResult = {
+    serverId: server.id,
+    label: server.label,
+    region,
+    host: null,
+    status: 'error',
+    latencyMs: null,
+    speedMbps: null,
+    bytesRead: 0,
+    error: 'No candidate hosts'
+  }
+
+  const totalBudgetMs = options.timeoutMs ?? SPEEDTEST_TIMEOUT_MS
+  const startedWallAt = Date.now()
+  const startedPerfAt = getNowMs()
+
+  for (let i = 0; i < hosts.length; i++) {
+    const elapsedMs = Math.max(0, Date.now() - startedWallAt, getNowMs() - startedPerfAt)
+    const remainingMs = totalBudgetMs - elapsedMs
+    if (remainingMs <= 0) {
+      break
+    }
+    const remainingHosts = hosts.length - i
+    const candidateTimeoutMs = remainingHosts > 1
+      ? Math.max(100, Math.floor(remainingMs / remainingHosts))
+      : remainingMs
+
+    const result = await probeSpeedtestHost(server, region, hosts[i], {
+      ...options,
+      timeoutMs: candidateTimeoutMs
+    })
+    lastResult = result
+    if (result.status === 'done' || result.status === 'aborted') {
+      return result
+    }
+  }
+
+  return lastResult
 }
 
 /** Run speedtest sequentially across all provided servers to avoid saturating bandwidth or RAM. */
@@ -325,6 +500,7 @@ export async function runSpeedtest(
         serverId: server.id,
         label: server.label,
         region: resolveSpeedtestRegion(server),
+        host: null,
         status: 'aborted',
         latencyMs: null,
         speedMbps: null,
@@ -338,6 +514,7 @@ export async function runSpeedtest(
       serverId: server.id,
       label: server.label,
       region: resolveSpeedtestRegion(server),
+      host: null,
       status: 'running',
       latencyMs: null,
       speedMbps: null,
@@ -349,7 +526,8 @@ export async function runSpeedtest(
       signal: options.signal,
       timeoutMs: options.timeoutMs,
       maxDurationMs: options.maxDurationMs,
-      ckSize: options.ckSize
+      ckSize: options.ckSize,
+      activeStreamUrl: options.activeStreamUrl
     })
     results.push(measured)
     options.onProgress?.(measured, i, total)

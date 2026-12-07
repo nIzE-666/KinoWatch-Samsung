@@ -1,7 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/preact'
 import { h } from 'preact'
-import { SideMenu, getMenuIdByIndex, getMenuIndexById, ALL_MENU_ITEMS_COUNT, MENU_ITEMS_COUNT } from '../../src/components/SideMenu'
+import {
+  SideMenu,
+  getMenuIdByIndex,
+  getMenuIndexById,
+  getVisibleMenuCount,
+  ALL_MENU_ITEMS_COUNT,
+  MENU_ITEMS_COUNT
+} from '../../src/components/SideMenu'
 import { I18nProvider } from '../../src/i18n/context'
 
 function renderWithI18n(component: preact.ComponentChild) {
@@ -227,5 +234,40 @@ describe('menu constants', () => {
 
   it('ALL_MENU_ITEMS_COUNT includes user', () => {
     expect(ALL_MENU_ITEMS_COUNT).toBe(15)
+  })
+})
+
+describe('customizable SideMenu visibility', () => {
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
+  it('hides optional menu sections, protects home/settings/user, and clamps focus index', () => {
+    localStorage.setItem(
+      'kpuppy_settings',
+      JSON.stringify({ hiddenMenuItems: ['home', '3d', 'concerts', 'livetv', 'settings', 'user'] })
+    )
+
+    // 15 total - 3 optional hidden ('3d', 'concerts', 'livetv') = 12 visible.
+    expect(getVisibleMenuCount()).toBe(12)
+    expect(getMenuIdByIndex(0)).toBe('home')
+    expect(getMenuIdByIndex(11)).toBe('user')
+    expect(getMenuIndexById('user')).toBe(11)
+    expect(getMenuIndexById('3d')).toBe(0)
+
+    const { container } = renderWithI18n(
+      <SideMenu selectedId="home" focusedIndex={99} onSelect={() => {}} />
+    )
+
+    expect(screen.getByText('Home')).toBeDefined()
+    expect(screen.getByText('Settings')).toBeDefined()
+    expect(screen.getByText('Profile')).toBeDefined()
+    expect(screen.queryByText('3D')).toBeNull()
+    expect(screen.queryByText('Concerts')).toBeNull()
+    expect(screen.queryByText('Live TV')).toBeNull()
+
+    // Clamped out-of-bounds focusedIndex focuses the last visible item (Profile).
+    const focused = container.querySelector('.side-menu-item.focused')
+    expect(focused?.textContent).toContain('Profile')
   })
 })

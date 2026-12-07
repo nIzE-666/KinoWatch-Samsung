@@ -7,6 +7,7 @@ import * as kinopub from '../../src/api/kinopub'
 
 vi.mock('../../src/api/kinopub', () => ({
   getUser: vi.fn(),
+  unlinkDevice: vi.fn(),
 }))
 
 function renderWithI18n(component: preact.ComponentChild) {
@@ -47,6 +48,7 @@ describe('UserScreen', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(kinopub.getUser).mockResolvedValue(mockUser)
+    vi.mocked(kinopub.unlinkDevice).mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -213,6 +215,40 @@ describe('UserScreen', () => {
       fireEvent.keyDown(document, { keyCode: 39 })
       fireEvent.keyDown(document, { keyCode: 13 })
       expect(mockProps.onLogout).toHaveBeenCalledTimes(1)
+    })
+
+    it('offers Unlink device & logout as 3rd option and still logs out locally if unlink fails', async () => {
+      renderWithI18n(<UserScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.user-logout-button')).not.toBeNull()
+      })
+
+      // Open dialog -> Right twice -> focus index 2 (Unlink device & logout).
+      fireEvent.keyDown(document, { keyCode: 13 })
+      const buttons = document.querySelectorAll('.user-dialog-button')
+      expect(buttons).toHaveLength(3)
+      expect(buttons[0].classList.contains('focused')).toBe(true)
+
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      expect(document.querySelectorAll('.user-dialog-button')[2].classList.contains('focused')).toBe(true)
+
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(kinopub.unlinkDevice).toHaveBeenCalledTimes(1)
+        expect(mockProps.onLogout).toHaveBeenCalledTimes(1)
+      })
+
+      // Best-effort behavior: rejection still calls onLogout.
+      vi.mocked(kinopub.unlinkDevice).mockRejectedValueOnce(new Error('Network offline'))
+      fireEvent.keyDown(document, { keyCode: 13 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(mockProps.onLogout).toHaveBeenCalledTimes(2)
+      })
     })
   })
 

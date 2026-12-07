@@ -11,6 +11,8 @@ import {
   saveDisplayModePreference,
   DISPLAY_MODE_PREF_LIMIT,
   normalizeApiBaseUrl,
+  sanitizeHiddenMenuItems,
+  PROTECTED_MENU_ITEMS,
   saveLocalSettings,
   getLocalSettings
 } from '../src/storage'
@@ -187,6 +189,20 @@ describe('storage', () => {
 
       saveLocalSettings({ apiBaseUrl: undefined })
       expect(getLocalSettings().apiBaseUrl).toBeUndefined()
+    })
+
+    it('persists hideAnime, showActorPortraits, and sanitized hiddenMenuItems protecting home/settings/user', () => {
+      expect(PROTECTED_MENU_ITEMS).toEqual(['home', 'settings', 'user'])
+      expect(sanitizeHiddenMenuItems(['home', '3d', 'settings', 'concerts', 'user', '3d', ''])).toEqual(['3d', 'concerts'])
+
+      saveLocalSettings({ hideAnime: true, showActorPortraits: false, hiddenMenuItems: ['home', '3d', 'settings', 'user', 'livetv'] })
+      const loaded = getLocalSettings()
+      expect(loaded.hideAnime).toBe(true)
+      expect(loaded.showActorPortraits).toBe(false)
+      expect(loaded.hiddenMenuItems).toEqual(['3d', 'livetv'])
+
+      saveLocalSettings({ hiddenMenuItems: [] })
+      expect(getLocalSettings().hiddenMenuItems).toBeUndefined()
     })
   })
 })

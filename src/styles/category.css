@@ -270,3 +270,71 @@
 .category-filter-option.focused:hover {
   background: #e50914;
 }
+
+.history-dialog-overlay {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: rgba(0, 0, 0, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.history-dialog {
+  background: #1a1a1a;
+  border-radius: var(--radius-lg);
+  border: 2px solid #e50914;
+  padding: 32px;
+  min-width: 440px;
+  max-width: 90%;
+  box-sizing: border-box;
+}
+
+.history-dialog-title {
+  margin: 0 0 14px;
+  font-size: 26px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.history-dialog-message {
+  margin: 0 0 24px;
+  font-size: 20px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.history-dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.history-dialog-button {
+  margin-left: 12px;
+  margin-bottom: 8px;
+  padding: 14px 24px;
+  font-size: 18px;
+  font-weight: 500;
+  border: 2px solid transparent;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.history-dialog-button:first-child {
+  margin-left: 0;
+}
+
+.history-dialog-button-danger {
+  background: #b71c1c;
+}
+
+.history-dialog-button.focused {
+  border-color: #ffffff;
+  background: #e50914;
+}

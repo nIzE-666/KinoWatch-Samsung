@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo } from 'preact/hooks'
-import { getUser, User } from '../api/kinopub'
+import { useState, useEffect, useMemo, useCallback } from 'preact/hooks'
+import { getUser, unlinkDevice, User } from '../api/kinopub'
 import { useKeyboardNavigation } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { useI18n } from '../i18n'
@@ -19,6 +19,7 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
   const [focusedIndex, setFocusedIndex] = useState(0)
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
+  const [unlinking, setUnlinking] = useState(false)
 
   useEffect(() => {
     async function loadUser() {
@@ -39,6 +40,22 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
     setShowLogoutConfirm(true)
   }
 
+  const handleUnlinkAndLogout = useCallback(async () => {
+    if (unlinking) return
+    setUnlinking(true)
+    try {
+      if (typeof unlinkDevice === 'function') {
+        await unlinkDevice()
+      }
+    } catch (err) {
+      if (import.meta.env.DEV) console.error('unlinkDevice failed:', err)
+    } finally {
+      setUnlinking(false)
+      setShowLogoutConfirm(false)
+      onLogout()
+    }
+  }, [unlinking, onLogout])
+
   const handlers = useMemo(() => {
     if (loading) {
       return {
@@ -49,15 +66,22 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
 
     if (showLogoutConfirm) {
       return {
-        onLeft: () => setConfirmFocusIndex(0),
-        onRight: () => setConfirmFocusIndex(1),
-        onBack: () => setShowLogoutConfirm(false),
+        onLeft: () => setConfirmFocusIndex(prev => Math.max(0, prev - 1)),
+        onUp: () => setConfirmFocusIndex(prev => Math.max(0, prev - 1)),
+        onRight: () => setConfirmFocusIndex(prev => Math.min(2, prev + 1)),
+        onDown: () => setConfirmFocusIndex(prev => Math.min(2, prev + 1)),
+        onBack: () => {
+          if (!unlinking) setShowLogoutConfirm(false)
+        },
         onEnter: () => {
+          if (unlinking) return
           if (confirmFocusIndex === 0) {
             setShowLogoutConfirm(false)
-          } else {
+          } else if (confirmFocusIndex === 1) {
             setShowLogoutConfirm(false)
             onLogout()
+          } else {
+            void handleUnlinkAndLogout()
           }
         }
       }
@@ -75,7 +99,7 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
         }
       }
     }
-  }, [loading, showLogoutConfirm, confirmFocusIndex, focusedIndex, onNavigateToMenu, onLogout])
+  }, [loading, showLogoutConfirm, confirmFocusIndex, unlinking, focusedIndex, onNavigateToMenu, onLogout, handleUnlinkAndLogout])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -153,6 +177,7 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
               <button
                 type="button"
                 class={`user-dialog-button ${confirmFocusIndex === 0 ? 'focused' : ''}`}
+                disabled={unlinking}
                 onMouseEnter={() => setConfirmFocusIndex(0)}
                 onClick={() => setShowLogoutConfirm(false)}
               >
@@ -161,6 +186,7 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
               <button
                 type="button"
                 class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 1 ? 'focused' : ''}`}
+                disabled={unlinking}
                 onMouseEnter={() => setConfirmFocusIndex(1)}
                 onClick={() => {
                   setShowLogoutConfirm(false)
@@ -168,6 +194,15 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
                 }}
               >
                 {t.logout}
+              </button>
+              <button
+                type="button"
+                class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 2 ? 'focused' : ''}`}
+                disabled={unlinking}
+                onMouseEnter={() => setConfirmFocusIndex(2)}
+                onClick={() => { void handleUnlinkAndLogout() }}
+              >
+                {t.unlinkAndLogout}
               </button>
             </div>
           </div>

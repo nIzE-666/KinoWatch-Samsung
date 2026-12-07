@@ -8,6 +8,7 @@ import * as kinopub from '../../src/api/kinopub'
 vi.mock('../../src/api/kinopub', () => ({
   getHistory: vi.fn(),
   clearHistoryForItem: vi.fn(),
+  clearHistoryForMedia: vi.fn(),
 }))
 
 function renderWithI18n(component: preact.ComponentChild) {
@@ -51,6 +52,8 @@ describe('HistoryScreen', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(kinopub.getHistory).mockResolvedValue(pageResult([]))
+    vi.mocked(kinopub.clearHistoryForItem).mockResolvedValue(undefined)
+    vi.mocked(kinopub.clearHistoryForMedia).mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -162,6 +165,55 @@ describe('HistoryScreen', () => {
 
       await waitFor(() => {
         expect(document.querySelector('.category-screen')).toBeDefined()
+      })
+    })
+  })
+
+  describe('granular history clear confirmation', () => {
+    it('opens confirmation on Red key with Cancel focused and clears single episode via mediaId or full title', async () => {
+      const items = [
+        historyItem({
+          id: 10,
+          mediaId: 901,
+          title: 'Silo',
+          type: 'serial',
+          episodeInfo: { season: 1, episode: 2, title: '' }
+        }),
+        historyItem({
+          id: 20,
+          title: 'Solo Movie',
+          type: 'movie'
+        })
+      ]
+      vi.mocked(kinopub.getHistory).mockResolvedValue(pageResult(items, 1, 1))
+
+      renderWithI18n(<HistoryScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(screen.getByText('Silo')).toBeDefined()
+      })
+
+      // Red key (403) opens confirmation dialog with Cancel focused (index 0).
+      fireEvent.keyDown(document, { keyCode: 403 })
+      await waitFor(() => {
+        expect(document.querySelector('.history-dialog')).not.toBeNull()
+      })
+      const buttons = document.querySelectorAll('.history-dialog-button')
+      expect(buttons).toHaveLength(3)
+      expect(buttons[0].classList.contains('focused')).toBe(true)
+
+      // Enter immediately cancels without calling API.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(kinopub.clearHistoryForMedia).not.toHaveBeenCalled()
+      expect(kinopub.clearHistoryForItem).not.toHaveBeenCalled()
+      expect(document.querySelector('.history-dialog')).toBeNull()
+
+      // Re-open, move Right to "This episode" (index 1) and confirm -> clearHistoryForMedia(901).
+      fireEvent.keyDown(document, { keyCode: 403 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(kinopub.clearHistoryForMedia).toHaveBeenCalledWith(901)
       })
     })
   })

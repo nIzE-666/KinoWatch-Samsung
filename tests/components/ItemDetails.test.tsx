@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { render } from '@testing-library/preact'
+import { fireEvent, render } from '@testing-library/preact'
 import { ItemDetails } from '../../src/components/ItemDetails'
 import { I18nProvider } from '../../src/i18n/context'
 
@@ -77,5 +77,33 @@ describe('ItemDetails', () => {
     expect(container.querySelector('.item-detail-value')?.textContent).toBe(
       'Русский ×3 · English · English Forced'
     )
+  })
+
+  it('renders capped lazy actor portraits with case-sensitive MD5 URLs and initials fallback on error', () => {
+    const actors = [
+      { id: 1, name: 'Том Хэнкс' },
+      ...Array.from({ length: 14 }, (_, idx) => ({ id: idx + 2, name: `Actor ${idx + 2}` }))
+    ]
+
+    const { container } = render(
+      <I18nProvider>
+        <ItemDetails
+          actors={actors}
+          showActorPortraits={true}
+          maxActorPortraits={6}
+        />
+      </I18nProvider>
+    )
+
+    const imgs = container.querySelectorAll('.item-actor-avatar-img')
+    expect(imgs).toHaveLength(6)
+    expect((imgs[0] as HTMLImageElement).getAttribute('src')).toBe(
+      'https://media.srvkp.com/actors/29b1d4187dab8b3cd430d82d35ca81bd.jpg'
+    )
+    expect((imgs[0] as HTMLImageElement).getAttribute('loading')).toBe('lazy')
+
+    fireEvent.error(imgs[0])
+    expect(container.querySelectorAll('.item-actor-avatar-img')).toHaveLength(5)
+    expect(container.querySelector('.item-actor-initials')?.textContent).toBe('ТХ')
   })
 })

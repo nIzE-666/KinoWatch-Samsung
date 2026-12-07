@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { Season } from '../../src/api/kinopub'
-import { buildSeasonsSummary, getContinueAction, getContinueEpisode, getEpisodeNeighbors } from '../../src/utils/episodes'
+import {
+  buildSeasonsSummary,
+  countPlayableEpisodes,
+  getContinueAction,
+  getContinueEpisode,
+  getEpisodeNeighbors,
+  pickRandomEpisode
+} from '../../src/utils/episodes'
 
 function episode(id: number, number: number, watching?: { status?: number; time?: number }, extras?: { title?: string; duration?: number; watched?: number }) {
   return {
@@ -224,5 +231,29 @@ describe('buildSeasonsSummary', () => {
         ]
       }
     ])
+  })
+})
+
+describe('countPlayableEpisodes & pickRandomEpisode', () => {
+  it('counts playable episodes across seasons and returns null when empty', () => {
+    expect(countPlayableEpisodes(undefined)).toBe(0)
+    expect(countPlayableEpisodes([])).toBe(0)
+    expect(pickRandomEpisode(undefined)).toBeNull()
+    expect(pickRandomEpisode([])).toBeNull()
+
+    const single: Season[] = [{ number: 1, episodes: [episode(1, 1)] }]
+    expect(countPlayableEpisodes(single)).toBe(1)
+    expect(pickRandomEpisode(single, { season: 1, episode: 1 })).toEqual({ season: 1, episode: 1 })
+  })
+
+  it('picks across seasons and avoids repeating the excluded episode when >= 2 exist', () => {
+    const seasons: Season[] = [
+      { number: 1, episodes: [episode(1, 1), episode(2, 2)] },
+      { number: 2, episodes: [episode(3, 1)] }
+    ]
+    expect(countPlayableEpisodes(seasons)).toBe(3)
+    // Pool excluding S1E1 is [S1E2, S2E1]; rng=0 picks S1E2, rng=0.99 picks S2E1.
+    expect(pickRandomEpisode(seasons, { season: 1, episode: 1 }, () => 0)).toEqual({ season: 1, episode: 2 })
+    expect(pickRandomEpisode(seasons, { season: 1, episode: 1 }, () => 0.99)).toEqual({ season: 2, episode: 1 })
   })
 })

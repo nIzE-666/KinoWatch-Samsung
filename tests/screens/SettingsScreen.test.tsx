@@ -10,6 +10,11 @@ import * as storage from '../../src/storage'
 vi.mock('../../src/storage', () => ({
   getLocalSettings: vi.fn(() => ({ defaultQuality: 'auto', playerType: 'native', language: 'en', showContinueWatching: true, pinSideMenu: false })),
   saveLocalSettings: vi.fn(),
+  sanitizeHiddenMenuItems: vi.fn((items?: ReadonlyArray<string> | null) =>
+    Array.isArray(items)
+      ? items.filter(id => typeof id === 'string' && id.trim() && !['home', 'settings', 'user'].includes(id.trim()))
+      : []
+  ),
   normalizeApiBaseUrl: (raw?: string | null) => {
     if (typeof raw !== 'string') return undefined
     const trimmed = raw.trim()
@@ -292,6 +297,39 @@ describe('SettingsScreen', () => {
       fireEvent.keyDown(document, { keyCode: 10009 }) // Back
       expect(capturedSignal?.aborted).toBe(true)
       expect(document.querySelector('.settings-speedtest-modal')).toBeNull()
+    })
+
+    it('toggles hideAnime, showActorPortraits, and optional SideMenu sections in Settings', async () => {
+      renderWithI18n(<SettingsScreen onNavigateToMenu={mockNavigateToMenu} isActive={true} />)
+      await waitFor(() => {
+        expect(screen.getByText('Hide anime')).toBeDefined()
+        expect(screen.getByText('Actor portraits')).toBeDefined()
+        expect(screen.getByText('Menu sections')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByText('Hide anime'))
+      expect(storage.saveLocalSettings).toHaveBeenCalledWith({ hideAnime: true })
+
+      fireEvent.click(screen.getByText('Actor portraits'))
+      expect(storage.saveLocalSettings).toHaveBeenCalledWith({ showActorPortraits: false })
+
+      fireEvent.click(screen.getByText('Menu sections'))
+      await waitFor(() => {
+        expect(document.querySelector('.settings-menu-modal')).not.toBeNull()
+      })
+      // Protected sections (Home, Settings, Profile) must not appear inside the toggleable rows.
+      const rowsList = document.querySelector('.settings-menu-sections-list') as HTMLElement
+      expect(rowsList.textContent).not.toContain('Home')
+      expect(rowsList.textContent).not.toContain('Settings')
+      expect(rowsList.textContent).not.toContain('Profile')
+
+      // Enter toggles the first optional section ('search') off.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(storage.saveLocalSettings).toHaveBeenCalledWith({ hiddenMenuItems: ['search'] })
+
+      // Back closes the modal cleanly.
+      fireEvent.keyDown(document, { keyCode: 10009 })
+      expect(document.querySelector('.settings-menu-modal')).toBeNull()
     })
   })
 })

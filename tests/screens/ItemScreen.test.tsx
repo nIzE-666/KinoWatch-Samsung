@@ -16,6 +16,9 @@ vi.mock('../../src/api/kinopub', () => ({
   removeFromBookmark: vi.fn(),
   toggleWatchlist: vi.fn(),
   isItemInWatchlist: vi.fn(),
+  getItemComments: vi.fn(),
+  voteItem: vi.fn(),
+  getItemTrailer: vi.fn(),
 }))
 
 vi.mock('../../src/storage', () => ({
@@ -108,6 +111,9 @@ describe('ItemScreen', () => {
     vi.mocked(kinopub.getMediaLinks).mockResolvedValue({ files: [], subtitles: [] })
     vi.mocked(kinopub.getSimilarItems).mockResolvedValue([])
     vi.mocked(kinopub.isItemInWatchlist).mockResolvedValue(false)
+    vi.mocked(kinopub.getItemComments).mockResolvedValue([])
+    vi.mocked(kinopub.voteItem).mockResolvedValue({ voted: true, alreadyVoted: false })
+    vi.mocked(kinopub.getItemTrailer).mockResolvedValue(null)
   })
 
   afterEach(() => {
@@ -621,6 +627,137 @@ describe('ItemScreen', () => {
         expect(ratingElement?.textContent).toContain('84%')
         expect(ratingElement?.querySelector('.item-rating-icon')).not.toBeNull()
       })
+    })
+  })
+
+  describe('Priority 2 features (comments, voting, trailer fallback, random episode, portraits)', () => {
+    it('loads comments in modal and closes cleanly on Back restoring focus to Comments', async () => {
+      vi.mocked(kinopub.getItemComments).mockResolvedValue([
+        { id: 1, message: 'Brilliant cinema!', created: 1700000000, rating: 5, user: { name: 'Bob' } }
+      ])
+
+      renderWithI18n(<ItemScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(screen.getByText('Comments')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByText('Comments'))
+
+      await waitFor(() => {
+        expect(document.querySelector('.item-comments-modal')).not.toBeNull()
+        expect(screen.getByText('Bob')).toBeDefined()
+        expect(screen.getByText('Brilliant cinema!')).toBeDefined()
+      })
+
+      fireEvent.keyDown(document, { keyCode: 10009 }) // Tizen Back
+      await waitFor(() => {
+        expect(document.querySelector('.item-comments-modal')).toBeNull()
+      })
+      expect(mockProps.onBack).not.toHaveBeenCalled()
+      expect(screen.getByText('Comments').classList.contains('focused')).toBe(true)
+    })
+
+    it('submits 👍/👎 votes and displays feedback for voted and already-voted responses', async () => {
+      vi.mocked(kinopub.voteItem)
+        .mockResolvedValueOnce({ voted: true, alreadyVoted: false })
+        .mockResolvedValueOnce({ voted: false, alreadyVoted: true })
+
+      renderWithI18n(<ItemScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Like')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByLabelText('Like'))
+      await waitFor(() => {
+        expect(kinopub.voteItem).toHaveBeenCalledWith(1, true)
+        expect(screen.getByText('Vote recorded')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByLabelText('Dislike'))
+      await waitFor(() => {
+        expect(kinopub.voteItem).toHaveBeenCalledWith(1, false)
+        expect(screen.getByText('You have already voted')).toBeDefined()
+      })
+    })
+
+    it('loads trailer via fallback /v1/items/trailer when item.trailer is missing', async () => {
+      vi.mocked(kinopub.getItemTrailer).mockResolvedValue({
+        id: 1,
+        url: 'https://cdn.example/fallback-trailer.mp4'
+      })
+
+      renderWithI18n(<ItemScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(kinopub.getItemTrailer).toHaveBeenCalledWith(1, undefined)
+        expect(screen.getByText('Trailer')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByText('Trailer'))
+      expect(mockProps.onPlayTrailer).toHaveBeenCalledWith(
+        'https://cdn.example/fallback-trailer.mp4',
+        'Test Movie - Trailer'
+      )
+    })
+
+    it('shows Random episode button only for series with >= 2 episodes and plays a random episode', async () => {
+      // Single-episode series must NOT render Random episode button.
+      vi.mocked(kinopub.getItem).mockResolvedValueOnce(mockSeriesDetails)
+      const { unmount } = renderWithI18n(<ItemScreen {...mockProps} itemId={2} />)
+      await waitFor(() => {
+        expect(screen.getByText(/Seasons/)).toBeDefined()
+      })
+      expect(screen.queryByText('Random episode')).toBeNull()
+      unmount()
+
+      // Multi-episode series renders Random episode and plays an episode from seasons.
+      vi.mocked(kinopub.getItem).mockResolvedValueOnce({
+        ...mockSeriesDetails,
+        seasons: [
+          {
+            number: 1,
+            episodes: [
+              { id: 1, number: 1, title: 'E1', files: [], audios: [], watched: 0 },
+              { id: 2, number: 2, title: 'E2', files: [], audios: [], watched: 0 }
+            ]
+          },
+          {
+            number: 2,
+            episodes: [
+              { id: 3, number: 1, title: 'S2E1', files: [], audios: [], watched: 0 }
+            ]
+          }
+        ]
+      })
+
+      renderWithI18n(<ItemScreen {...mockProps} itemId={2} />)
+      await waitFor(() => {
+        expect(screen.getByText('Random episode')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByText('Random episode'))
+      expect(mockProps.onPlay).toHaveBeenCalledTimes(1)
+      const [idArg, seasonArg, episodeArg] = mockProps.onPlay.mock.calls[0]
+      expect(idArg).toBe(2)
+      expect([1, 2]).toContain(seasonArg)
+      expect([1, 2]).toContain(episodeArg)
+    })
+
+    it('respects showActorPortraits setting on ItemScreen', async () => {
+      vi.mocked(storage.getLocalSettings).mockReturnValue({
+        defaultQuality: 'auto',
+        playerType: 'native',
+        showContinueWatching: true,
+        pinSideMenu: false,
+        showActorPortraits: false
+      })
+      renderWithI18n(<ItemScreen {...mockProps} />)
+      await waitFor(() => {
+        expect(document.querySelector('.item-summary-details')).not.toBeNull()
+      })
+      expect(document.querySelectorAll('.item-actor-avatar-img')).toHaveLength(0)
     })
   })
 })

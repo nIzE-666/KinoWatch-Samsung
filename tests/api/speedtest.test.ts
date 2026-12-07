@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildSpeedtestUrl,
+  extractSpeedtestHostFromUrl,
   findFastestSpeedtestResult,
+  getSpeedtestCandidateHosts,
   measureServerSpeed,
   resolveSpeedtestRegion,
   runSpeedtest
@@ -33,9 +35,47 @@ describe('CDN speedtest', () => {
     expect(resolveSpeedtestRegion({ label: 'Unknown Planet' })).toBeNull()
   })
 
-  it('builds cdntogo.net speedtest URLs with modest ckSize=4 by default', () => {
-    const url = buildSpeedtestUrl('NL', '12345')
-    expect(url).toBe('https://speed.nl-static-1.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4')
+  it('builds verified cdntogo.net speedtest URLs with modest ckSize=4 by default', () => {
+    expect(buildSpeedtestUrl('NL', '12345')).toBe(
+      'https://speed.ams-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4'
+    )
+    expect(buildSpeedtestUrl('ru', '12345')).toBe(
+      'https://speed.msk-static-05.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4'
+    )
+    expect(buildSpeedtestUrl('de', '12345')).toBe(
+      'https://speed.fra-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=4'
+    )
+  })
+
+  it('extracts speedtest host from active stream URLs and orders region fallback candidates', () => {
+    expect(extractSpeedtestHostFromUrl('https://ams-static-02.cdntogo.net/hls/123/index.m3u8')).toBe(
+      'speed.ams-static-02.cdntogo.net'
+    )
+    expect(extractSpeedtestHostFromUrl('https://msk-static-07.cdntogo.net/video.mp4')).toBe(
+      'speed.msk-static-07.cdntogo.net'
+    )
+    expect(extractSpeedtestHostFromUrl('https://example.com/stream.m3u8')).toBeNull()
+
+    expect(getSpeedtestCandidateHosts('nl')).toEqual([
+      'speed.ams-static-01.cdntogo.net',
+      'speed.ams-static-02.cdntogo.net',
+      'speed.ams-static-03.cdntogo.net'
+    ])
+    expect(getSpeedtestCandidateHosts('nl', 'https://ams-static-03.cdntogo.net/stream.m3u8')).toEqual([
+      'speed.ams-static-03.cdntogo.net',
+      'speed.ams-static-01.cdntogo.net',
+      'speed.ams-static-02.cdntogo.net'
+    ])
+    expect(getSpeedtestCandidateHosts('ru')).toEqual([
+      'speed.msk-static-05.cdntogo.net',
+      'speed.msk-static-06.cdntogo.net',
+      'speed.msk-static-07.cdntogo.net'
+    ])
+    expect(getSpeedtestCandidateHosts('de')).toEqual([
+      'speed.fra-static-01.cdntogo.net',
+      'speed.ger-static-01.cdntogo.net',
+      'speed.de-static-01.cdntogo.net'
+    ])
   })
 
   it('streams chunks via ReadableStream reader without buffering and computes latency + Mbps', async () => {
@@ -70,11 +110,12 @@ describe('CDN speedtest', () => {
     const result = await measureServerSpeed({ id: 1, label: 'Нидерланды', selected: 1 })
 
     expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringMatching(/^https:\/\/speed\.nl-static-1\.cdntogo\.net\/speedtest\/garbage\.php\?r=.*&ckSize=4$/),
+      expect.stringMatching(/^https:\/\/speed\.ams-static-01\.cdntogo\.net\/speedtest\/garbage\.php\?r=.*&ckSize=4$/),
       expect.objectContaining({ method: 'GET', cache: 'no-store' })
     )
     expect(result.status).toBe('done')
     expect(result.region).toBe('nl')
+    expect(result.host).toBe('speed.ams-static-01.cdntogo.net')
     expect(result.latencyMs).toBe(45)
     expect(result.bytesRead).toBe(2_000_000)
     expect(result.speedMbps).toBe(32)
@@ -141,8 +182,41 @@ describe('CDN speedtest', () => {
     const result = await measureServerSpeed({ id: 3, label: 'Москва', selected: 0 })
     expect(result.status).toBe('done')
     expect(result.region).toBe('ru')
+    expect(result.host).toBe('speed.msk-static-05.cdntogo.net')
     expect(result.latencyMs).toBe(30)
     expect(result.speedMbps).toBe(16)
+  })
+
+  it('falls back to the next candidate host in a region when the primary node fails', async () => {
+    let nowValue = 500
+    vi.spyOn(performance, 'now').mockImplementation(() => nowValue)
+    const triedUrls: string[] = []
+
+    global.fetch = vi.fn(async (input) => {
+      const url = String(input)
+      triedUrls.push(url)
+      if (url.includes('ams-static-01')) {
+        throw new TypeError('NXDOMAIN')
+      }
+      nowValue += 35
+      return {
+        ok: true,
+        status: 200,
+        body: null,
+        arrayBuffer: async () => {
+          nowValue += 250
+          return new ArrayBuffer(1_000_000)
+        }
+      } as unknown as Response
+    })
+
+    const result = await measureServerSpeed({ id: 1, label: 'Нидерланды', selected: 1 })
+    expect(triedUrls).toHaveLength(2)
+    expect(triedUrls[0]).toContain('speed.ams-static-01.cdntogo.net')
+    expect(triedUrls[1]).toContain('speed.ams-static-02.cdntogo.net')
+    expect(result.status).toBe('done')
+    expect(result.host).toBe('speed.ams-static-02.cdntogo.net')
+    expect(result.speedMbps).toBe(32)
   })
 
   it('handles timeouts, network errors, HTTP errors, and external aborts gracefully', async () => {
@@ -184,20 +258,20 @@ describe('CDN speedtest', () => {
   it('runs sequentially, reports progress, and identifies the fastest server', async () => {
     let nowValue = 0
     vi.spyOn(performance, 'now').mockImplementation(() => nowValue)
-    const speedsByRegion: Record<string, number> = { nl: 200, de: 100, ru: 0 }
+    const speedsByPrefix: Record<string, number> = { ams: 200, fra: 100, msk: 0 }
 
     global.fetch = vi.fn(async (input) => {
       const url = String(input)
-      const match = url.match(/speed\.([a-z0-9-]+)-static-1/)
-      const region = match ? match[1] : ''
-      if (region === 'ru') throw new TypeError('CORS blocked')
+      const match = url.match(/speed\.([a-z]+)-static-\d+/)
+      const prefix = match ? match[1] : ''
+      if (prefix === 'msk') throw new TypeError('CORS blocked')
       nowValue += 25
       return {
         ok: true,
         status: 200,
         body: null,
         arrayBuffer: async () => {
-          nowValue += speedsByRegion[region]
+          nowValue += speedsByPrefix[prefix]
           return new ArrayBuffer(1_000_000)
         }
       } as unknown as Response

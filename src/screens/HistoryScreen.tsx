@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
-import { getHistory, clearHistoryForItem, HistoryItem, MovieItem } from '../api/kinopub'
+import { getHistory, clearHistoryForItem, clearHistoryForMedia, HistoryItem, MovieItem } from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
 import { VirtualGrid } from '../components/VirtualGrid'
 import { LoadingState } from '../components/LoadingSpinner'
@@ -36,6 +36,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const [hubFocus, setHubFocus] = useState<HubFocus>('series')
   const [focusedIndex, setFocusedIndex] = useState(0)
   const [actionLoading, setActionLoading] = useState(false)
+  const [clearTarget, setClearTarget] = useState<HistoryItem | null>(null)
+  const [clearFocusIndex, setClearFocusIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
   const listRequestIdRef = useRef(0)
   const loadingMoreRef = useRef(false)
@@ -207,7 +209,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setHubFocus(returnFocus)
   }, [viewMode])
 
-  const handleClearItem = useCallback(async () => {
+  const openClearDialog = useCallback(() => {
     if (actionLoading) return
     if (viewMode === 'hub' && (hubFocus === 'series-all' || hubFocus === 'movies-all')) return
 
@@ -216,18 +218,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       : listItems[focusedIndex]
     if (!item) return
 
-    setActionLoading(true)
-    try {
-      await clearHistoryForItem(item.id)
-      setHubItems(prev => prev.filter(i => i.id !== item.id))
-      setListItems(prev => prev.filter(i => i.id !== item.id))
-      seenIdsRef.current.delete(item.id)
-      setFocusedIndex(prev => Math.max(0, prev - 1))
-    } catch (err) {
-      if (import.meta.env.DEV) console.error('Failed to clear history item:', err)
-    } finally {
-      setActionLoading(false)
-    }
+    setClearFocusIndex(0)
+    setClearTarget(item)
   }, [
     actionLoading,
     viewMode,
@@ -237,6 +229,38 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     moviesPreview,
     listItems
   ])
+
+  const closeClearDialog = useCallback(() => {
+    if (actionLoading) return
+    setClearTarget(null)
+    setClearFocusIndex(0)
+  }, [actionLoading])
+
+  const executeClearHistory = useCallback(async (mode: 'media' | 'item') => {
+    if (actionLoading || !clearTarget) return
+    const target = clearTarget
+
+    setActionLoading(true)
+    try {
+      if (mode === 'media' && target.mediaId && typeof clearHistoryForMedia === 'function') {
+        await clearHistoryForMedia(target.mediaId)
+        setHubItems(prev => prev.filter(i => i.mediaId !== target.mediaId))
+        setListItems(prev => prev.filter(i => i.mediaId !== target.mediaId))
+      } else {
+        await clearHistoryForItem(target.id)
+        setHubItems(prev => prev.filter(i => i.id !== target.id))
+        setListItems(prev => prev.filter(i => i.id !== target.id))
+        seenIdsRef.current.delete(target.id)
+      }
+      setFocusedIndex(prev => Math.max(0, prev - 1))
+      setClearTarget(null)
+      setClearFocusIndex(0)
+    } catch (err) {
+      if (import.meta.env.DEV) console.error('Failed to clear history item:', err)
+    } finally {
+      setActionLoading(false)
+    }
+  }, [actionLoading, clearTarget])
 
   const hubHandlers = useMemo(() => {
     if (hubFocus === 'series-all') {
@@ -325,7 +349,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           }
         }
       }),
-      onRed: handleClearItem,
+      onRed: openClearDialog,
       onBack: onNavigateToMenu,
     }
   }, [
@@ -340,7 +364,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     onNavigateToMenu,
     onSelectItem,
     openFullList,
-    handleClearItem
+    openClearDialog
   ])
 
   const listHandlers = useMemo(() => ({
@@ -358,7 +382,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         if (listHasMore) void loadMoreList()
       }
     }),
-    onRed: handleClearItem,
+    onRed: openClearDialog,
     onBack: backToHub,
   }), [
     listItems,
@@ -368,8 +392,27 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     backToHub,
     listHasMore,
     loadMoreList,
-    handleClearItem
+    openClearDialog
   ])
+
+  const clearDialogOptionCount = clearTarget?.mediaId ? 3 : 2
+
+  const clearDialogHandlers = useMemo(() => ({
+    onLeft: () => setClearFocusIndex(prev => Math.max(0, prev - 1)),
+    onUp: () => setClearFocusIndex(prev => Math.max(0, prev - 1)),
+    onRight: () => setClearFocusIndex(prev => Math.min(clearDialogOptionCount - 1, prev + 1)),
+    onDown: () => setClearFocusIndex(prev => Math.min(clearDialogOptionCount - 1, prev + 1)),
+    onBack: closeClearDialog,
+    onEnter: () => {
+      if (clearFocusIndex === 0) {
+        closeClearDialog()
+      } else if (clearTarget?.mediaId && clearFocusIndex === 1) {
+        void executeClearHistory('media')
+      } else {
+        void executeClearHistory('item')
+      }
+    }
+  }), [clearDialogOptionCount, clearFocusIndex, clearTarget, closeClearDialog, executeClearHistory])
 
   const loadingHandlers = useMemo(() => ({
     onBack: viewMode === 'hub' ? onNavigateToMenu : backToHub,
@@ -377,7 +420,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   }), [viewMode, onNavigateToMenu, backToHub])
 
   useKeyboardNavigation(
-    loading ? loadingHandlers : (viewMode === 'hub' ? hubHandlers : listHandlers),
+    clearTarget
+      ? clearDialogHandlers
+      : (loading ? loadingHandlers : (viewMode === 'hub' ? hubHandlers : listHandlers)),
     isActive
   )
 
@@ -452,6 +497,48 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     )
   }
 
+  const clearDialog = clearTarget ? (
+    <div class="history-dialog-overlay" role="dialog" aria-modal="true" aria-label={t.clearHistory}>
+      <div class="history-dialog">
+        <h2 class="history-dialog-title">{t.clearHistory}</h2>
+        <p class="history-dialog-message">
+          {t.clearHistoryConfirm.replace('{title}', clearTarget.title)}
+        </p>
+        <div class="history-dialog-buttons">
+          <button
+            type="button"
+            class={`history-dialog-button ${clearFocusIndex === 0 ? 'focused' : ''}`}
+            disabled={actionLoading}
+            onMouseEnter={() => setClearFocusIndex(0)}
+            onClick={closeClearDialog}
+          >
+            {t.cancel}
+          </button>
+          {clearTarget.mediaId && (
+            <button
+              type="button"
+              class={`history-dialog-button history-dialog-button-danger ${clearFocusIndex === 1 ? 'focused' : ''}`}
+              disabled={actionLoading}
+              onMouseEnter={() => setClearFocusIndex(1)}
+              onClick={() => { void executeClearHistory('media') }}
+            >
+              {t.clearHistoryMedia}
+            </button>
+          )}
+          <button
+            type="button"
+            class={`history-dialog-button history-dialog-button-danger ${clearFocusIndex === (clearTarget.mediaId ? 2 : 1) ? 'focused' : ''}`}
+            disabled={actionLoading}
+            onMouseEnter={() => setClearFocusIndex(clearTarget.mediaId ? 2 : 1)}
+            onClick={() => { void executeClearHistory('item') }}
+          >
+            {clearTarget.mediaId ? t.clearHistoryAll : t.clearHistory}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null
+
   if (viewMode !== 'hub') {
     return (
       <div class="category-screen" ref={containerRef}>
@@ -469,6 +556,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           emptyMessage={t.errorNoItems}
         />
         {loadingMore && <div class="category-loading-more">{t.loadingMore}</div>}
+        {clearDialog}
       </div>
     )
   }
@@ -534,6 +622,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       {hubItems.length === 0 && (
         <div class="category-empty">{t.errorNoItems}</div>
       )}
+      {clearDialog}
     </div>
   )
 }

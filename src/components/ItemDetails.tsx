@@ -1,11 +1,22 @@
+import { useState } from 'preact/hooks'
 import { Audio, Subtitle, Person } from '../api/kinopub'
 import { getAudioTrackName } from '../storage'
 import { useI18n } from '../i18n'
 import { summarizeSubtitleTracks } from '../utils/subtitles'
+import { actorPortraitUrl } from '../utils/md5'
+
+function actorInitials(name: string): string {
+  const parts = (name || '').trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return '?'
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return `${parts[0].charAt(0)}${parts[1].charAt(0)}`.toUpperCase()
+}
 
 interface ItemDetailsProps {
   className?: string
   maxActors?: number
+  showActorPortraits?: boolean
+  maxActorPortraits?: number
   countries?: string
   directors?: Person[]
   actors?: Person[]
@@ -20,6 +31,8 @@ interface ItemDetailsProps {
 export function ItemDetails({
   className,
   maxActors,
+  showActorPortraits = false,
+  maxActorPortraits,
   countries,
   directors,
   actors,
@@ -31,9 +44,15 @@ export function ItemDetails({
   onSelectDirector
 }: ItemDetailsProps) {
   const { t } = useI18n()
+  const [failedPortraits, setFailedPortraits] = useState<Record<string, true>>({})
   const visibleActors = maxActors === undefined ? (actors || []) : (actors?.slice(0, maxActors) || [])
+  const portraitLimit = maxActorPortraits ?? (maxActors ?? 12)
   const visibleDirectors = directors?.slice(0, 3) || []
   const visibleAudios = audios.slice(0, 6)
+
+  const markPortraitFailed = (url: string) => {
+    setFailedPortraits(prev => (prev[url] ? prev : { ...prev, [url]: true }))
+  }
 
   return (
     <div class={`item-details-content ${className || ''}`}>
@@ -68,17 +87,40 @@ export function ItemDetails({
         <div class="item-detail item-detail-inline">
           <span class="item-detail-label">{t.cast}:</span>
           <div class="item-cast-list">
-            {visibleActors.map((actor, index) => (
-              <button
-                key={`${actor.id}-${actor.name}`}
-                type="button"
-                class={`item-person-chip ${focusedActorIndex === index ? 'focused' : ''}`}
-                onMouseEnter={() => onHoverActor?.(index)}
-                onClick={() => onSelectActor?.(actor.name)}
-              >
-                {actor.name}
-              </button>
-            ))}
+            {visibleActors.map((actor, index) => {
+              const portraitUrl = showActorPortraits && index < portraitLimit
+                ? actorPortraitUrl(actor.name)
+                : null
+              const portraitFailed = portraitUrl ? Boolean(failedPortraits[portraitUrl]) : false
+              return (
+                <button
+                  key={`${actor.id}-${actor.name}`}
+                  type="button"
+                  class={`item-person-chip ${portraitUrl ? 'item-person-chip-with-portrait' : ''} ${focusedActorIndex === index ? 'focused' : ''}`}
+                  onMouseEnter={() => onHoverActor?.(index)}
+                  onClick={() => onSelectActor?.(actor.name)}
+                >
+                  {portraitUrl && (
+                    <span class="item-actor-avatar">
+                      {!portraitFailed ? (
+                        <img
+                          src={portraitUrl}
+                          alt=""
+                          class="item-actor-avatar-img"
+                          loading="lazy"
+                          onError={() => markPortraitFailed(portraitUrl)}
+                        />
+                      ) : (
+                        <span class="item-actor-initials" aria-hidden="true">
+                          {actorInitials(actor.name)}
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  <span class="item-actor-name">{actor.name}</span>
+                </button>
+              )
+            })}
           </div>
         </div>
       )}

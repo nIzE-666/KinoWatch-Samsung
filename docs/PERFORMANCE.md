@@ -210,6 +210,46 @@ re-test):
   `dist/index.html` `0` `crossorigin` and `0` `type="module"`). Real-TV
   verification on UE43TU7090UXRU pending coordinator packaging and TV session.
 
+Samsung fork Stage 2 (v2.32 Priority 2 port: verified `cdntogo.net` speedtest
+hostnames, official `/v1/*` features, customizable menu & actor portraits,
+**2026-12-07**, PC-verified before TV re-test):
+- Verified CDN speedtest hostnames (`src/api/speedtest.ts`): replaced dead
+  `nl-static-1` / `ru-static-1` nodes with verified `cdntogo.net` candidates
+  (`ams-static-01/02/03`, `msk-static-05/06/07`, `fra/ger/de-static-01`) plus
+  active stream URL node extraction (`[a-z]+-static-\d+`), sequential candidate
+  fallback within a single bounded per-server timeout budget, keeping low-RAM
+  `ReadableStream.getReader()` discard streaming intact.
+- Official `/v1/*` item & catalog features (`src/api/kinopub.ts`,
+  `ItemScreen.tsx`, `CategoryScreen.tsx`, `episodes.ts`): added 5-minute cached
+  item comments modal (`/v1/items/comments`, stripped to plain text),
+  `no-store` 👍/👎 voting (`/v1/items/vote`, targeted item cache invalidation),
+  lazy `/v1/items/trailer` fallback only when `item.trailer?.url` is absent,
+  Random Episode playback for series with ≥2 playable episodes, cached subtitle
+  language filter (`/v1/subtitles` -> `subtitles` query param), and client-side
+  `hideAnime` filtering applied after API cache read so toggling takes immediate
+  effect without extra fetches or unsupported query parameters.
+- History, device unlink, customizable SideMenu & capped actor portraits
+  (`HistoryScreen.tsx`, `SeasonsScreen.tsx`, `UserScreen.tsx`, `SideMenu.tsx`,
+  `SettingsScreen.tsx`, `ItemDetails.tsx`, `src/utils/md5.ts`, `storage.ts`):
+  added remote-safe confirmation modals for granular history clearing
+  (`/v1/history/clear-for-media`, `/v1/history/clear-for-season`), added
+  best-effort `/v1/device/unlink` as the 3rd logout option while strictly
+  keeping default focus on Cancel (index 0), added optional SideMenu section
+  hiding with `home`/`settings`/`user` always protected and dynamic focus
+  clamping, and added zero-dependency UTF-8 MD5 actor portraits
+  (`media.srvkp.com/actors/<md5>.jpg`, toggleable via `showActorPortraits`,
+  lazy-loaded 44–48 px circles with initials fallback on error, capped at 6 on
+  summary and 12 on full details to bound ARMv7 TV memory; all 4 banner canvas
+  stages remain untouched).
+- Automated baseline (PC): **822 passing tests** across **60 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings, 0 warnings in modified CSS), production bundle
+  **709 749 bytes (709.75 kB)**, gzip **212.04 kB** (`+31.54 kB` / `+8.65 kB`
+  gzip vs Stage 1 `30cbfa9`; `0` `aspect-ratio:`, `0` flexbox `gap:`, `0`
+  `:has(`, `0` `inset:`, ES2019 AST-verified `0` `?.`/`??`; `dist/index.html`
+  `0` `crossorigin` and `0` `type="module"`). Real-TV verification on
+  UE43TU7090UXRU pending coordinator packaging and TV session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is

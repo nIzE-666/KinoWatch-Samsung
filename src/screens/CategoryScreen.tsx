@@ -1,5 +1,16 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
-import { getItems, getWatching, getGenres, getCountries, MovieItem, ItemsParams, Genre, Country } from '../api/kinopub'
+import {
+  getItems,
+  getWatching,
+  getGenres,
+  getCountries,
+  getSubtitleLanguages,
+  MovieItem,
+  ItemsParams,
+  Genre,
+  Country,
+  SubtitleLanguageOption
+} from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
 import { GridScreen } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers } from '../hooks'
@@ -18,6 +29,7 @@ export interface CategoryFilters {
   kpRatingFrom: number | null
   imdbRatingFrom: number | null
   finishedOnly: boolean
+  subtitleLang?: string | null
 }
 
 export const DEFAULT_CATEGORY_FILTERS: CategoryFilters = {
@@ -61,7 +73,7 @@ const SERIES_TYPES = new Set(['serial', 'docuserial', 'tvshow'])
 
 type FocusArea = 'filter' | 'grid'
 type SortOption = CategorySortOption
-type FilterKind = 'genre' | 'country' | 'sort' | 'year' | 'quality' | 'kp' | 'imdb' | 'finished'
+type FilterKind = 'genre' | 'country' | 'sort' | 'year' | 'quality' | 'subtitles' | 'kp' | 'imdb' | 'finished'
 
 function resolveInitialFilters(
   initialFilters?: CategoryFilters | null,
@@ -88,7 +100,7 @@ const SORT_OPTIONS: { id: SortOption; labelKey: 'sortNewest' | 'sortRating' | 's
   { id: 'title', labelKey: 'sortTitle' },
 ]
 
-const BASE_FILTER_KINDS: FilterKind[] = ['genre', 'country', 'sort', 'year', 'quality', 'kp', 'imdb']
+const BASE_FILTER_KINDS: FilterKind[] = ['genre', 'country', 'sort', 'year', 'quality', 'subtitles', 'kp', 'imdb']
 
 function ratingLabel(
   value: number | null,
@@ -136,11 +148,13 @@ export function CategoryScreen({
   const resolvedInitial = resolveInitialFilters(initialFilters, initialGenreId)
   const [genres, setGenres] = useState<Genre[]>([])
   const [countries, setCountries] = useState<Country[]>([])
+  const [subtitleLanguages, setSubtitleLanguages] = useState<SubtitleLanguageOption[]>([])
   const [selectedGenre, setSelectedGenre] = useState<number | null>(resolvedInitial.genreId)
   const [selectedCountry, setSelectedCountry] = useState<number | null>(resolvedInitial.countryId)
   const [selectedSort, setSelectedSort] = useState<SortOption>(resolvedInitial.sort)
   const [selectedYear, setSelectedYear] = useState<number | null>(resolvedInitial.year)
   const [only4k, setOnly4k] = useState(resolvedInitial.only4k)
+  const [selectedSubtitle, setSelectedSubtitle] = useState<string | null>(resolvedInitial.subtitleLang ?? null)
   const [kpRatingFrom, setKpRatingFrom] = useState<number | null>(resolvedInitial.kpRatingFrom)
   const [imdbRatingFrom, setImdbRatingFrom] = useState<number | null>(resolvedInitial.imdbRatingFrom)
   const [finishedOnly, setFinishedOnly] = useState(resolvedInitial.finishedOnly)
@@ -163,7 +177,7 @@ export function CategoryScreen({
   }, [focusedIndex])
 
   useEffect(() => {
-    onFiltersChangeRef.current?.({
+    const nextFilters: CategoryFilters = {
       genreId: selectedGenre,
       countryId: selectedCountry,
       sort: selectedSort,
@@ -172,8 +186,12 @@ export function CategoryScreen({
       kpRatingFrom,
       imdbRatingFrom,
       finishedOnly: supportsFinished ? finishedOnly : false
-    })
-  }, [selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished])
+    }
+    if (selectedSubtitle !== null || initialFilters?.subtitleLang !== undefined) {
+      nextFilters.subtitleLang = selectedSubtitle
+    }
+    onFiltersChangeRef.current?.(nextFilters)
+  }, [selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished, initialFilters?.subtitleLang])
 
   useEffect(() => {
     if (filterFocusIndex >= filterCount) {
@@ -204,6 +222,11 @@ export function CategoryScreen({
       getCountries().then(setCountries).catch(err => {
         if (import.meta.env.DEV) console.error('getCountries failed:', err)
       })
+      if (typeof getSubtitleLanguages === 'function') {
+        getSubtitleLanguages().then(setSubtitleLanguages).catch(err => {
+          if (import.meta.env.DEV) console.error('getSubtitleLanguages failed:', err)
+        })
+      }
     }
   }, [showFilters, categoryId])
 
@@ -243,6 +266,7 @@ export function CategoryScreen({
             ...(selectedCountry && { country: selectedCountry }),
             ...(selectedYear && { year: String(selectedYear) }),
             ...(only4k && { quality: '4k' }),
+            ...(selectedSubtitle && { subtitles: selectedSubtitle }),
             ...(supportsFinished && finishedOnly && { finished: 1 }),
             ...(conditions.length > 0 && { conditions })
           }
@@ -265,7 +289,7 @@ export function CategoryScreen({
         setLoadingMore(false)
       }
     }
-  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished])
+  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished])
 
   useEffect(() => {
     const categoryChanged = prevCategoryIdRef.current !== categoryId
@@ -281,6 +305,7 @@ export function CategoryScreen({
       setSelectedSort(next.sort)
       setSelectedYear(next.year)
       setOnly4k(next.only4k)
+      setSelectedSubtitle(next.subtitleLang ?? null)
       setKpRatingFrom(next.kpRatingFrom)
       setImdbRatingFrom(next.imdbRatingFrom)
       setFinishedOnly(next.finishedOnly)
@@ -294,7 +319,7 @@ export function CategoryScreen({
     loadItems(1, false)
     // initialFilters / initialGenreId are only applied when the category changes;
     // otherwise filters stay in local state and are reported via onFiltersChange.
-  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
+  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
 
   useEffect(() => {
     return () => {
@@ -317,12 +342,13 @@ export function CategoryScreen({
       case 'sort': return SORT_OPTIONS.length
       case 'year': return YEAR_OPTIONS.length + 1
       case 'quality': return 2
+      case 'subtitles': return subtitleLanguages.length + 1
       case 'kp':
       case 'imdb': return RATING_OPTIONS.length + 1
       case 'finished': return 2
       default: return 0
     }
-  }, [activeFilter, genres.length, countries.length])
+  }, [activeFilter, genres.length, countries.length, subtitleLanguages.length])
 
   const applyDropdownSelection = useCallback((index: number) => {
     switch (activeFilter) {
@@ -341,6 +367,9 @@ export function CategoryScreen({
       case 'quality':
         setOnly4k(index === 1)
         break
+      case 'subtitles':
+        setSelectedSubtitle(index === 0 ? null : subtitleLanguages[index - 1]?.id || null)
+        break
       case 'kp':
         setKpRatingFrom(index === 0 ? null : RATING_OPTIONS[index - 1] || null)
         break
@@ -352,7 +381,7 @@ export function CategoryScreen({
         break
     }
     setFilterDropdownOpen(false)
-  }, [activeFilter, genres, countries])
+  }, [activeFilter, genres, countries, subtitleLanguages])
 
   const openDropdown = useCallback((kind: FilterKind = activeFilter) => {
     let initial = 0
@@ -366,6 +395,8 @@ export function CategoryScreen({
       initial = selectedYear ? YEAR_OPTIONS.indexOf(selectedYear) + 1 : 0
     } else if (kind === 'quality') {
       initial = only4k ? 1 : 0
+    } else if (kind === 'subtitles') {
+      initial = selectedSubtitle ? subtitleLanguages.findIndex(s => s.id === selectedSubtitle) + 1 : 0
     } else if (kind === 'kp') {
       initial = kpRatingFrom ? RATING_OPTIONS.indexOf(kpRatingFrom as 6 | 7 | 8) + 1 : 0
     } else if (kind === 'imdb') {
@@ -375,7 +406,7 @@ export function CategoryScreen({
     }
     setDropdownFocusIndex(Math.max(0, initial))
     setFilterDropdownOpen(true)
-  }, [activeFilter, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, kpRatingFrom, imdbRatingFrom, finishedOnly, genres, countries])
+  }, [activeFilter, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, genres, countries, subtitleLanguages])
 
   const handlers = useMemo(() => {
     const itemCount = items.length
@@ -481,6 +512,9 @@ export function CategoryScreen({
 
   const selectedGenreTitle = selectedGenre ? genres.find(g => g.id === selectedGenre)?.title : null
   const selectedCountryTitle = selectedCountry ? countries.find(c => c.id === selectedCountry)?.title : null
+  const selectedSubtitleTitle = selectedSubtitle
+    ? (subtitleLanguages.find(s => s.id === selectedSubtitle)?.title || selectedSubtitle)
+    : null
   const selectedSortLabel = t[SORT_OPTIONS.find(o => o.id === selectedSort)?.labelKey || 'sortNewest']
 
   const renderDropdown = (kind: FilterKind) => {
@@ -539,6 +573,14 @@ export function CategoryScreen({
         </div>
       )
     }
+    if (kind === 'subtitles') {
+      return (
+        <div class="category-filter-dropdown" onClick={(event) => event.stopPropagation()}>
+          {option(0, t.allSubtitles)}
+          {subtitleLanguages.map((lang, idx) => option(idx + 1, lang.title, lang.id))}
+        </div>
+      )
+    }
     if (kind === 'kp' || kind === 'imdb') {
       return (
         <div class="category-filter-dropdown" onClick={(event) => event.stopPropagation()}>
@@ -564,6 +606,7 @@ export function CategoryScreen({
     { kind: 'sort', label: t.sort, value: selectedSortLabel },
     { kind: 'year', label: t.year, value: selectedYear ? String(selectedYear) : t.allYears },
     { kind: 'quality', label: t.quality, value: only4k ? t.filter4k : t.allQualities },
+    { kind: 'subtitles', label: t.subtitles, value: selectedSubtitleTitle || t.allSubtitles },
     { kind: 'kp', label: t.filterKp, value: ratingLabel(kpRatingFrom, t) },
     { kind: 'imdb', label: t.filterImdb, value: ratingLabel(imdbRatingFrom, t) },
     ...(supportsFinished

@@ -342,3 +342,38 @@
   display: flex;
   flex-direction: column;
 }
+
+.settings-menu-sections-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 460px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.settings-menu-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  background: #252525;
+  border: 2px solid transparent;
+  color: #ffffff;
+  font-size: 20px;
+  cursor: pointer;
+}
+
+.settings-menu-section-row:last-child {
+  margin-bottom: 0;
+}
+
+.settings-menu-section-row.focused {
+  background: #2f2f2f;
+  border-color: #e50914;
+}
+
+.settings-menu-section-label {
+  margin-right: 16px;
+}

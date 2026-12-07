@@ -16,16 +16,17 @@ describe('buildItemsQuery', () => {
     )
   })
 
-  it('encodes rating conditions, quality and finished', () => {
+  it('encodes rating conditions, quality, subtitles and finished', () => {
     expect(
       buildItemsQuery({
         type: 'serial',
         quality: '4k',
+        subtitles: 'rus',
         finished: 1,
         conditions: ['kinopoisk_rating>=7', 'imdb_rating>=6']
       })
     ).toBe(
-      'type=serial&quality=4k&finished=1&conditions%5B0%5D=kinopoisk_rating%3E%3D7&conditions%5B1%5D=imdb_rating%3E%3D6'
+      'type=serial&quality=4k&subtitles=rus&finished=1&conditions%5B0%5D=kinopoisk_rating%3E%3D7&conditions%5B1%5D=imdb_rating%3E%3D6'
     )
   })
 })

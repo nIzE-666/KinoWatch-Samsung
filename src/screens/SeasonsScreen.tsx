@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
-import { getItem, toggleWatched, ItemDetails } from '../api/kinopub'
+import { getItem, toggleWatched, clearHistoryForSeason, ItemDetails } from '../api/kinopub'
 import { EpisodeRow } from '../components/EpisodeRow'
 import { EpisodeCard } from '../components/EpisodeCard'
 import { VirtualGrid } from '../components/VirtualGrid'
@@ -35,6 +35,9 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const [loading, setLoading] = useState(true)
   const [focusedRow, setFocusedRow] = useState(0)
   const [focusedCol, setFocusedCol] = useState(0)
+  const [confirmClearSeasonRow, setConfirmClearSeasonRow] = useState<number | null>(null)
+  const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
+  const [clearingSeason, setClearingSeason] = useState(false)
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -162,7 +165,78 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       })
   }, [seasons, focusedRow, focusedCol, item, applyWatchedToggle])
 
+  const openClearSeasonConfirm = useCallback(() => {
+    const currentSeason = seasons[focusedRow]
+    if (!currentSeason?.id || clearingSeason) return
+    setConfirmFocusIndex(0)
+    setConfirmClearSeasonRow(focusedRow)
+  }, [seasons, focusedRow, clearingSeason])
+
+  const closeClearSeasonConfirm = useCallback(() => {
+    if (clearingSeason) return
+    setConfirmClearSeasonRow(null)
+    setConfirmFocusIndex(0)
+  }, [clearingSeason])
+
+  const executeClearSeasonHistory = useCallback(async () => {
+    if (confirmClearSeasonRow === null || clearingSeason) return
+    const targetSeason = seasons[confirmClearSeasonRow]
+    if (!targetSeason?.id || typeof clearHistoryForSeason !== 'function') {
+      setConfirmClearSeasonRow(null)
+      return
+    }
+    const targetRow = confirmClearSeasonRow
+    setClearingSeason(true)
+    try {
+      await clearHistoryForSeason(targetSeason.id)
+      setItem(prev => {
+        if (!prev || !prev.seasons) return prev
+        return {
+          ...prev,
+          seasons: prev.seasons.map((s, sIdx) => {
+            if (sIdx !== targetRow) return s
+            return {
+              ...s,
+              episodes: s.episodes.map(ep => ({
+                ...ep,
+                watched: 0,
+                watching: {
+                  ...ep.watching,
+                  status: -1,
+                  time: 0
+                }
+              }))
+            }
+          })
+        }
+      })
+      setConfirmClearSeasonRow(null)
+      setConfirmFocusIndex(0)
+    } catch (err) {
+      if (import.meta.env.DEV) console.error('Failed to clear season history:', err)
+    } finally {
+      setClearingSeason(false)
+    }
+  }, [confirmClearSeasonRow, clearingSeason, seasons])
+
   const handlers = useMemo(() => {
+    if (confirmClearSeasonRow !== null) {
+      return {
+        onLeft: () => setConfirmFocusIndex(0),
+        onUp: () => setConfirmFocusIndex(0),
+        onRight: () => setConfirmFocusIndex(1),
+        onDown: () => setConfirmFocusIndex(1),
+        onBack: closeClearSeasonConfirm,
+        onEnter: () => {
+          if (confirmFocusIndex === 0) {
+            closeClearSeasonConfirm()
+          } else {
+            void executeClearSeasonHistory()
+          }
+        }
+      }
+    }
+
     const currentSeason = seasons[focusedRow]
     const episodeCount = currentSeason?.episodes?.length || 0
 
@@ -203,7 +277,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
             : undefined
         }),
         onBack,
-        onGreen: handleToggleWatched
+        onGreen: handleToggleWatched,
+        onRed: openClearSeasonConfirm
       }
     }
 
@@ -237,9 +312,28 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
           onPlay(itemId, currentSeason.number, episode.number)
         }
       },
-      onGreen: handleToggleWatched
+      onGreen: handleToggleWatched,
+      onRed: openClearSeasonConfirm
     }
-  }, [seasons, focusedRow, focusedCol, itemId, onBack, onPlay, onNavigateToMenu, handleToggleWatched, isGridMode, episodesPerRow, focusByKeyboard, focusSeasonRow])
+  }, [
+    confirmClearSeasonRow,
+    confirmFocusIndex,
+    closeClearSeasonConfirm,
+    executeClearSeasonHistory,
+    seasons,
+    focusedRow,
+    focusedCol,
+    itemId,
+    onBack,
+    onPlay,
+    onNavigateToMenu,
+    handleToggleWatched,
+    openClearSeasonConfirm,
+    isGridMode,
+    episodesPerRow,
+    focusByKeyboard,
+    focusSeasonRow
+  ])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -267,10 +361,43 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     )
   }
 
-  const focusedEpisode = seasons[focusedRow]?.episodes?.[focusedCol]
+  const focusedSeason = seasons[focusedRow]
+  const focusedEpisode = focusedSeason?.episodes?.[focusedCol]
   const focusedWatched = Boolean(
     focusedEpisode && (focusedEpisode.watched === 1 || focusedEpisode.watching?.status === 1)
   )
+  const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
+
+  const clearSeasonDialog = confirmTargetSeason ? (
+    <div class="history-dialog-overlay" role="dialog" aria-modal="true" aria-label={t.clearSeasonHistory}>
+      <div class="history-dialog">
+        <h2 class="history-dialog-title">{t.clearSeasonHistory}</h2>
+        <p class="history-dialog-message">
+          {t.clearSeasonHistoryConfirm.replace('{season}', String(confirmTargetSeason.number))}
+        </p>
+        <div class="history-dialog-buttons">
+          <button
+            type="button"
+            class={`history-dialog-button ${confirmFocusIndex === 0 ? 'focused' : ''}`}
+            disabled={clearingSeason}
+            onMouseEnter={() => setConfirmFocusIndex(0)}
+            onClick={closeClearSeasonConfirm}
+          >
+            {t.cancel}
+          </button>
+          <button
+            type="button"
+            class={`history-dialog-button history-dialog-button-danger ${confirmFocusIndex === 1 ? 'focused' : ''}`}
+            disabled={clearingSeason}
+            onMouseEnter={() => setConfirmFocusIndex(1)}
+            onClick={() => { void executeClearSeasonHistory() }}
+          >
+            {t.clearSeasonHistory}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null
 
   const seasonsHeader = (
     <div class="seasons-header">
@@ -284,17 +411,32 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
             : `${seasons.length} ${seasons.length > 1 ? t.seasons : t.season}`}
         </span>
       </div>
-      <button
-        type="button"
-        class="seasons-watched-action"
-        onClick={handleToggleWatched}
-        aria-label={focusedWatched ? t.markUnwatched : t.markWatched}
-      >
-        <RemoteKeyDots count={2} />
-        <span class="seasons-watched-action-label">
-          {focusedWatched ? t.markUnwatched : t.markWatched}
-        </span>
-      </button>
+      <div class="seasons-header-actions">
+        {focusedSeason?.id && (
+          <button
+            type="button"
+            class="seasons-watched-action seasons-clear-action"
+            onClick={openClearSeasonConfirm}
+            aria-label={t.clearSeasonHistory}
+          >
+            <RemoteKeyDots count={1} />
+            <span class="seasons-watched-action-label">
+              {t.clearSeasonHistory}
+            </span>
+          </button>
+        )}
+        <button
+          type="button"
+          class="seasons-watched-action"
+          onClick={handleToggleWatched}
+          aria-label={focusedWatched ? t.markUnwatched : t.markWatched}
+        >
+          <RemoteKeyDots count={2} />
+          <span class="seasons-watched-action-label">
+            {focusedWatched ? t.markUnwatched : t.markWatched}
+          </span>
+        </button>
+      </div>
     </div>
   )
 
@@ -331,6 +473,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
             />
           </div>
         ))}
+        {clearSeasonDialog}
       </div>
     )
   }
@@ -355,6 +498,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
           </div>
         ))}
       </div>
+      {clearSeasonDialog}
     </div>
   )
 }

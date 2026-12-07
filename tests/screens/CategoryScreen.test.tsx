@@ -10,6 +10,7 @@ vi.mock('../../src/api/kinopub', () => ({
   getWatching: vi.fn(),
   getGenres: vi.fn(),
   getCountries: vi.fn(),
+  getSubtitleLanguages: vi.fn(),
 }))
 
 function renderWithI18n(component: preact.ComponentChild) {
@@ -53,6 +54,7 @@ describe('CategoryScreen', () => {
     vi.mocked(kinopub.getWatching).mockResolvedValue([])
     vi.mocked(kinopub.getGenres).mockResolvedValue([])
     vi.mocked(kinopub.getCountries).mockResolvedValue([])
+    vi.mocked(kinopub.getSubtitleLanguages).mockResolvedValue([])
   })
 
   afterEach(() => {
@@ -294,6 +296,37 @@ describe('CategoryScreen', () => {
       expect(onNavigateToMenu).not.toHaveBeenCalled()
       fireEvent.keyDown(document, { keyCode: 461 })
       expect(onNavigateToMenu).toHaveBeenCalledTimes(1)
+    })
+
+    it('loads subtitle languages and passes selected subtitles filter to getItems', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      vi.mocked(kinopub.getSubtitleLanguages).mockResolvedValue([
+        { id: 'rus', title: 'Русский' },
+        { id: 'eng', title: 'English' }
+      ])
+      vi.mocked(kinopub.getItems).mockResolvedValue({
+        items: [mockItem],
+        pagination: { current: 1, total: 1, totalItems: 1, perpage: 48 }
+      })
+
+      renderWithI18n(<CategoryScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(kinopub.getSubtitleLanguages).toHaveBeenCalled()
+        expect(screen.getByText(/Subtitles/)).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByText(/Subtitles/).closest('.category-filter') as HTMLElement)
+      await waitFor(() => {
+        expect(screen.getByText('Русский')).toBeDefined()
+      })
+      fireEvent.click(screen.getByText('Русский'))
+
+      await waitFor(() => {
+        expect(kinopub.getItems).toHaveBeenLastCalledWith(
+          expect.objectContaining({ subtitles: 'rus' })
+        )
+      })
     })
   })
 })

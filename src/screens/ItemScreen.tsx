@@ -1,5 +1,22 @@
-import { useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef } from 'preact/hooks'
-import { getItem, getMediaLinks, getSimilarItems, getBookmarkFolders, getItemFolders, addToBookmark, removeFromBookmark, toggleWatchlist, isItemInWatchlist, ItemDetails as ItemDetailsType, MovieItem, BookmarkFolder } from '../api/kinopub'
+import { useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef, useState } from 'preact/hooks'
+import {
+  getItem,
+  getMediaLinks,
+  getSimilarItems,
+  getBookmarkFolders,
+  getItemFolders,
+  addToBookmark,
+  removeFromBookmark,
+  toggleWatchlist,
+  isItemInWatchlist,
+  getItemComments,
+  voteItem,
+  getItemTrailer,
+  ItemDetails as ItemDetailsType,
+  ItemComment,
+  MovieItem,
+  BookmarkFolder
+} from '../api/kinopub'
 import { getLocalSettings } from '../storage'
 import { useDecodedImage, useEventListener, useKeyboardNavigation, useWheelScroll, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState, LoadingSpinner } from '../components/LoadingSpinner'
@@ -7,7 +24,8 @@ import { useI18n } from '../i18n'
 import { ItemDetails } from '../components/ItemDetails'
 import { SimilarItems } from '../components/SimilarItems'
 import { FolderDialog } from '../components/FolderDialog'
-import { getContinueAction } from '../utils/episodes'
+import { countPlayableEpisodes, getContinueAction, pickRandomEpisode, type EpisodeNavigationTarget } from '../utils/episodes'
+import { formatUnixDate } from '../utils/formatDate'
 import { findVideoByNumber, hasVideoVersions, pickDefaultVideo, videoVersionLabel } from '../utils/videoVersions'
 import { getAvailableQualities } from '../webos/player'
 import thumbUpIcon from '../assets/thumb-up.svg'
@@ -33,7 +51,23 @@ interface ItemScreenProps {
   isActive: boolean
 }
 
-type FocusArea = 'play' | 'version' | 'versionSelect' | 'watching' | 'watchlist' | 'trailer' | 'seasons' | 'qualitySelect' | 'genres' | 'details' | 'cast' | 'similar'
+type FocusArea =
+  | 'play'
+  | 'version'
+  | 'versionSelect'
+  | 'seasons'
+  | 'randomEpisode'
+  | 'watching'
+  | 'watchlist'
+  | 'trailer'
+  | 'comments'
+  | 'voteUp'
+  | 'voteDown'
+  | 'qualitySelect'
+  | 'genres'
+  | 'details'
+  | 'cast'
+  | 'similar'
 
 /** Draw the poster cover-cropped onto a screen-sized canvas (replaces
  * `object-fit: cover; object-position: center 18%` on the old <img>). */
@@ -186,12 +220,47 @@ function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): It
 }
 
 export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrailer, onSelectSeries, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, onNavigateToMenu, isActive }: ItemScreenProps) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
   const [state, dispatch] = useReducer(itemScreenReducer, initialState)
   const { item, loading, error, focusArea, selectedQuality, selectedVideoNumber, dropdownFocusIndex, similarItems, similarFocusIndex, metaFocusIndex, watchlistLoading, showFolderDialog, folders, itemFolderIds, folderFocusIndex, isWatching, watchingToggleLoading, detailsExpanded } = state
+  const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
+  const [fallbackTrailerUrl, setFallbackTrailerUrl] = useState<string | null>(null)
+  const [showCommentsModal, setShowCommentsModal] = useState(false)
+  const [comments, setComments] = useState<ItemComment[]>([])
+  const [commentsLoading, setCommentsLoading] = useState(false)
+  const [commentsError, setCommentsError] = useState<string | null>(null)
+  const [voteLoading, setVoteLoading] = useState(false)
+  const [userVote, setUserVote] = useState<'up' | 'down' | null>(null)
+  const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null)
   const detailsPageRef = useRef<HTMLElement>(null)
+  const commentsListRef = useRef<HTMLDivElement>(null)
   const bannerCanvasRef = useRef<HTMLCanvasElement>(null)
   const similarFetchedForRef = useRef<number | null>(null)
+  const lastRandomEpisodeRef = useRef<EpisodeNavigationTarget | null>(null)
+  const commentsRequestSeqRef = useRef(0)
+  const feedbackTimerRef = useRef(0)
+
+  useEffect(() => {
+    const syncSettings = () => setShowActorPortraits(getLocalSettings().showActorPortraits !== false)
+    window.addEventListener('kpuppy-settings-changed', syncSettings)
+    return () => window.removeEventListener('kpuppy-settings-changed', syncSettings)
+  }, [])
+
+  const showFeedback = useCallback((message: string) => {
+    window.clearTimeout(feedbackTimerRef.current)
+    setFeedbackNotice(message)
+    feedbackTimerRef.current = window.setTimeout(() => {
+      feedbackTimerRef.current = 0
+      setFeedbackNotice(null)
+    }, 3500)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(feedbackTimerRef.current)
+      commentsRequestSeqRef.current += 1
+    }
+  }, [])
   const similarCount = similarItems.length
   const { itemsPerRow: similarPerRow, cardWidth: similarCardWidth } = useGridLayout(
     '.item-similar-grid',
@@ -346,6 +415,16 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
             if (!cancelled) dispatch({ type: 'SET_IS_WATCHING', value })
           }).catch(err => {
             if (import.meta.env.DEV) console.error('isItemInWatchlist failed:', err)
+          })
+        }
+
+        if (!data.trailer?.url && typeof getItemTrailer === 'function') {
+          getItemTrailer(itemId, data.sid).then(trailer => {
+            if (!cancelled && trailer?.url) {
+              setFallbackTrailerUrl(trailer.url)
+            }
+          }).catch(() => {
+            // Optional fallback endpoint; keep card clean when unavailable.
           })
         }
       } catch (err) {
@@ -571,7 +650,89 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
   useEffect(() => {
     similarFetchedForRef.current = null
+    lastRandomEpisodeRef.current = null
+    commentsRequestSeqRef.current += 1
+    window.clearTimeout(feedbackTimerRef.current)
+    feedbackTimerRef.current = 0
+    setFallbackTrailerUrl(null)
+    setShowCommentsModal(false)
+    setComments([])
+    setCommentsLoading(false)
+    setCommentsError(null)
+    setVoteLoading(false)
+    setUserVote(null)
+    setFeedbackNotice(null)
   }, [itemId])
+
+  const resolvedTrailerUrl = item?.trailer?.url || fallbackTrailerUrl
+  const canPickRandomEpisode = useMemo(
+    () => Boolean(item?.seasons?.length && countPlayableEpisodes(item.seasons) >= 2),
+    [item?.seasons]
+  )
+
+  const handlePlayRandomEpisode = useCallback(() => {
+    if (!item?.seasons?.length) return
+    const picked = pickRandomEpisode(item.seasons, lastRandomEpisodeRef.current)
+    if (!picked) return
+    lastRandomEpisodeRef.current = picked
+    onPlay(itemId, picked.season, picked.episode, {
+      quality: selectedQuality || undefined
+    })
+  }, [item?.seasons, itemId, onPlay, selectedQuality])
+
+  const loadComments = useCallback(() => {
+    if (typeof getItemComments !== 'function') return
+    const seq = ++commentsRequestSeqRef.current
+    setCommentsLoading(true)
+    setCommentsError(null)
+    void getItemComments(itemId).then(
+      list => {
+        if (seq !== commentsRequestSeqRef.current) return
+        setComments(list)
+        setCommentsLoading(false)
+      },
+      () => {
+        if (seq !== commentsRequestSeqRef.current) return
+        setCommentsLoading(false)
+        setCommentsError(t.commentsError)
+      }
+    )
+  }, [itemId, t.commentsError])
+
+  const openCommentsModal = useCallback(() => {
+    setShowCommentsModal(true)
+    loadComments()
+  }, [loadComments])
+
+  const closeCommentsModal = useCallback(() => {
+    commentsRequestSeqRef.current += 1
+    setShowCommentsModal(false)
+    setCommentsLoading(false)
+    dispatch({ type: 'SET_FOCUS_AREA', area: 'comments' })
+  }, [])
+
+  const scrollCommentsBy = useCallback((delta: number) => {
+    const list = commentsListRef.current
+    if (list) list.scrollTop = Math.max(0, list.scrollTop + delta)
+  }, [])
+
+  const handleVote = useCallback(async (like: boolean) => {
+    if (voteLoading || typeof voteItem !== 'function') return
+    setVoteLoading(true)
+    try {
+      const result = await voteItem(itemId, like)
+      if (result.alreadyVoted || !result.voted) {
+        showFeedback(t.voteAlreadyVoted)
+      } else {
+        setUserVote(like ? 'up' : 'down')
+        showFeedback(t.voteRecorded)
+      }
+    } catch {
+      showFeedback(t.voteFailed)
+    } finally {
+      setVoteLoading(false)
+    }
+  }, [voteLoading, itemId, showFeedback, t.voteAlreadyVoted, t.voteRecorded, t.voteFailed])
 
   useEffect(() => {
     if (focusArea !== 'similar' || !detailsExpanded) return
@@ -592,7 +753,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
   useWheelScroll({
     containerRef: detailsPageRef,
-    enabled: isActive && detailsExpanded && !showFolderDialog,
+    enabled: isActive && detailsExpanded && !showFolderDialog && !showCommentsModal,
   })
 
   useEventListener('wheel', (event) => {
@@ -608,7 +769,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       event.preventDefault()
       closeDetails()
     }
-  }, isActive && !!item && !showFolderDialog && focusArea !== 'qualitySelect' && focusArea !== 'versionSelect')
+  }, isActive && !!item && !showFolderDialog && !showCommentsModal && focusArea !== 'qualitySelect' && focusArea !== 'versionSelect')
 
   const handlers = useMemo(() => {
     if (!item && !preview) {
@@ -618,13 +779,32 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       }
     }
 
-    const hasSeries = item?.seasons && item.seasons.length > 0
+    const hasSeries = Boolean(item?.seasons && item.seasons.length > 0)
     const hasVersions = movieVersions.length > 1
     const hasSimilar = similarItems.length > 0
-    const hasTrailer = !!item?.trailer?.url
+    const hasTrailer = Boolean(resolvedTrailerUrl)
     const hasGenres = genres.length > 0
     const hasCast = activeCast.length > 0
     const primaryButton: FocusArea = 'play'
+    const actionRow: FocusArea[] = ['play']
+    if (hasVersions) actionRow.push('version')
+    if (hasSeries) actionRow.push('seasons')
+    if (canPickRandomEpisode) actionRow.push('randomEpisode')
+    if (hasSeries) actionRow.push('watching')
+    actionRow.push('watchlist')
+    if (hasTrailer) actionRow.push('trailer')
+    if (item) actionRow.push('comments', 'voteUp', 'voteDown')
+
+    if (showCommentsModal) {
+      return {
+        onBack: closeCommentsModal,
+        onUp: () => scrollCommentsBy(-200),
+        onDown: () => scrollCommentsBy(200),
+        onEnter: () => {
+          if (commentsError) loadComments()
+        }
+      }
+    }
 
     if (showFolderDialog) {
       return {
@@ -796,49 +976,41 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       },
       onDown: openDetails,
       onLeft: () => {
-        if (focusArea === 'trailer') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: 'watchlist' })
-        } else if (focusArea === 'watchlist') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: hasSeries ? 'watching' : hasVersions ? 'version' : primaryButton })
-        } else if (focusArea === 'watching') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: 'seasons' })
-        } else if (focusArea === 'seasons') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: hasVersions ? 'version' : 'play' })
-        } else if (focusArea === 'version') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: 'play' })
-        } else if (focusArea === 'play') {
+        const idx = actionRow.indexOf(focusArea)
+        if (idx > 0) {
+          dispatch({ type: 'SET_FOCUS_AREA', area: actionRow[idx - 1] })
+        } else {
           onNavigateToMenu()
         }
       },
       onRight: () => {
-        if (focusArea === 'play') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: hasVersions ? 'version' : hasSeries ? 'seasons' : 'watchlist' })
-        } else if (focusArea === 'version') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: hasSeries ? 'seasons' : 'watchlist' })
-        } else if (focusArea === 'seasons') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: 'watching' })
-        } else if (focusArea === 'watching') {
-          dispatch({ type: 'SET_FOCUS_AREA', area: 'watchlist' })
-        } else if (focusArea === 'watchlist') {
-          if (hasTrailer) {
-            dispatch({ type: 'SET_FOCUS_AREA', area: 'trailer' })
-          }
+        const idx = actionRow.indexOf(focusArea)
+        if (idx >= 0 && idx < actionRow.length - 1) {
+          dispatch({ type: 'SET_FOCUS_AREA', area: actionRow[idx + 1] })
         }
       },
       onEnter: () => {
-        if (focusArea === 'watching') {
+        if (focusArea === 'randomEpisode') {
+          handlePlayRandomEpisode()
+        } else if (focusArea === 'watching') {
           handleToggleWatching()
         } else if (focusArea === 'watchlist') {
           handleOpenFolderDialog()
-        } else if (focusArea === 'trailer' && item?.trailer?.url) {
-          onPlayTrailer(item.trailer.url, `${item.title} - ${t.trailer}`)
+        } else if (focusArea === 'trailer' && resolvedTrailerUrl && item) {
+          onPlayTrailer(resolvedTrailerUrl, `${item.title} - ${t.trailer}`)
+        } else if (focusArea === 'comments') {
+          openCommentsModal()
+        } else if (focusArea === 'voteUp') {
+          void handleVote(true)
+        } else if (focusArea === 'voteDown') {
+          void handleVote(false)
         } else {
           handlePlayOrSelect()
         }
       },
       onYellow: handleOpenFolderDialog
     }
-  }, [item, preview, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, showFolderDialog, folders, folderFocusIndex, onPlayTrailer, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
+  }, [item, preview, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, showFolderDialog, folders, folderFocusIndex, onPlayTrailer, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -980,6 +1152,8 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 directors={directors}
                 actors={summaryCast}
                 maxActors={6}
+                showActorPortraits={showActorPortraits}
+                maxActorPortraits={6}
                 focusedActorIndex={!detailsExpanded && focusArea === 'cast' ? metaFocusIndex : null}
                 onHoverActor={(index) => {
                   dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
@@ -1106,6 +1280,17 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                       : t.seasons}
                   </button>
                 )}
+                {canPickRandomEpisode && (
+                  <button
+                    type="button"
+                    class={`item-button item-button-secondary ${focusArea === 'randomEpisode' ? 'focused' : ''}`}
+                    onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'randomEpisode' })}
+                    onClick={handlePlayRandomEpisode}
+                  >
+                    <span class="item-button-icon">↻</span>
+                    {t.randomEpisode}
+                  </button>
+                )}
                 {hasSeasons && (
                   <button
                     type="button"
@@ -1128,14 +1313,14 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                   <span class="item-button-icon">★</span>
                   {t.addToBookmarks}
                 </button>
-                {item?.trailer?.url && (
+                {resolvedTrailerUrl && (
                   <button
                     type="button"
                     class={`item-button item-button-secondary ${focusArea === 'trailer' ? 'focused' : ''}`}
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'trailer' })}
                     onClick={() => {
-                      if (item?.trailer?.url) {
-                        onPlayTrailer(item.trailer.url, `${shell.title} - ${t.trailer}`)
+                      if (resolvedTrailerUrl) {
+                        onPlayTrailer(resolvedTrailerUrl, `${shell.title} - ${t.trailer}`)
                       }
                     }}
                   >
@@ -1143,7 +1328,45 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                     {t.trailer}
                   </button>
                 )}
+                {item && (
+                  <button
+                    type="button"
+                    class={`item-button item-button-secondary ${focusArea === 'comments' ? 'focused' : ''}`}
+                    onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'comments' })}
+                    onClick={openCommentsModal}
+                  >
+                    {t.comments}
+                  </button>
+                )}
+                {item && (
+                  <button
+                    type="button"
+                    class={`item-button item-button-secondary item-button-compact ${focusArea === 'voteUp' ? 'focused' : ''} ${userVote === 'up' ? 'is-voted' : ''}`}
+                    disabled={voteLoading}
+                    aria-label={t.voteLike}
+                    onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'voteUp' })}
+                    onClick={() => { void handleVote(true) }}
+                  >
+                    👍
+                  </button>
+                )}
+                {item && (
+                  <button
+                    type="button"
+                    class={`item-button item-button-secondary item-button-compact ${focusArea === 'voteDown' ? 'focused' : ''} ${userVote === 'down' ? 'is-voted' : ''}`}
+                    disabled={voteLoading}
+                    aria-label={t.voteDislike}
+                    onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'voteDown' })}
+                    onClick={() => { void handleVote(false) }}
+                  >
+                    👎
+                  </button>
+                )}
             </div>
+
+            {feedbackNotice && (
+              <div class="item-feedback-notice" role="status">{feedbackNotice}</div>
+            )}
 
             {item?.plot && <p class="item-plot-preview">{item.plot}</p>}
 
@@ -1186,6 +1409,8 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
               countries={countries}
               directors={directors}
               actors={cast}
+              showActorPortraits={showActorPortraits}
+              maxActorPortraits={12}
               audios={audios}
               subtitles={subtitles}
               focusedActorIndex={focusArea === 'cast' ? metaFocusIndex : null}
@@ -1222,6 +1447,45 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         onSelect={(index: number) => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index })}
         onConfirm={handleToggleFolder}
       />
+    )}
+
+    {showCommentsModal && (
+      <div class="item-comments-overlay" role="dialog" aria-modal="true" aria-label={t.comments}>
+        <div class="item-comments-modal">
+          <div class="item-comments-header">
+            <h2 class="item-comments-title">{t.comments}</h2>
+            <span class="item-comments-hint">{t.commentsHint}</span>
+          </div>
+          <div class="item-comments-list" ref={commentsListRef}>
+            {commentsLoading && <LoadingState />}
+            {!commentsLoading && commentsError && (
+              <div class="item-comments-empty" role="alert">
+                <p>{commentsError}</p>
+                <button type="button" class="item-button item-button-secondary focused" onClick={loadComments}>
+                  {t.retry}
+                </button>
+              </div>
+            )}
+            {!commentsLoading && !commentsError && comments.length === 0 && (
+              <div class="item-comments-empty">{t.commentsEmpty}</div>
+            )}
+            {!commentsLoading && !commentsError && comments.map(comment => (
+              <article key={comment.id} class="item-comment-card">
+                <div class="item-comment-meta">
+                  <span class="item-comment-author">{comment.user.name}</span>
+                  {comment.created > 0 && (
+                    <span class="item-comment-date">{formatUnixDate(comment.created, language)}</span>
+                  )}
+                  {comment.rating !== undefined && (
+                    <span class="item-comment-rating">{comment.rating > 0 ? `+${comment.rating}` : comment.rating}</span>
+                  )}
+                </div>
+                <p class="item-comment-body">{comment.message}</p>
+              </article>
+            ))}
+          </div>
+        </div>
+      </div>
     )}
     </>
   )

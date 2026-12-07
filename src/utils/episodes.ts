@@ -160,3 +160,40 @@ export function getEpisodeNeighbors(
     nextEpisode: currentIndex < episodes.length - 1 ? episodes[currentIndex + 1] : undefined
   }
 }
+
+/** Collect all playable season/episode targets in deterministic order without Array.prototype.flatMap. */
+function collectEpisodes(seasons: Season[] | undefined): EpisodeNavigationTarget[] {
+  if (!seasons || seasons.length === 0) return []
+  const episodes: EpisodeNavigationTarget[] = []
+  const orderedSeasons = seasons.slice().sort((a, b) => a.number - b.number)
+  for (const season of orderedSeasons) {
+    const orderedEpisodes = season.episodes.slice().sort((a, b) => a.number - b.number)
+    for (const episode of orderedEpisodes) {
+      episodes.push({ season: season.number, episode: episode.number })
+    }
+  }
+  return episodes
+}
+
+export function countPlayableEpisodes(seasons: Season[] | undefined): number {
+  return collectEpisodes(seasons).length
+}
+
+/** Pick a random episode across seasons, excluding the previous pick when >= 2 episodes exist. */
+export function pickRandomEpisode(
+  seasons: Season[] | undefined,
+  exclude?: EpisodeNavigationTarget | null,
+  rng: () => number = Math.random
+): EpisodeNavigationTarget | null {
+  const all = collectEpisodes(seasons)
+  if (all.length === 0) return null
+  if (all.length === 1) return all[0]
+
+  const filtered = exclude
+    ? all.filter(ep => ep.season !== exclude.season || ep.episode !== exclude.episode)
+    : all
+  const pool = filtered.length > 0 ? filtered : all
+  const raw = rng()
+  const unit = Number.isFinite(raw) ? Math.max(0, Math.min(0.999999999999, raw)) : 0
+  return pool[Math.floor(unit * pool.length)]
+}

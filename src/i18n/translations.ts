@@ -304,6 +304,30 @@ export interface Translations {
 
   // Live TV broken level fallback
   liveBrokenLevelFallback: string
+
+  // Stage 2: comments, voting, random episode, subtitle filter, hide anime, history clear, unlink, menu sections, actor portraits
+  comments: string
+  commentsEmpty: string
+  commentsError: string
+  commentsHint: string
+  voteLike: string
+  voteDislike: string
+  voteRecorded: string
+  voteAlreadyVoted: string
+  voteFailed: string
+  randomEpisode: string
+  allSubtitles: string
+  hideAnime: string
+  clearHistory: string
+  clearHistoryConfirm: string
+  clearHistoryMedia: string
+  clearHistoryAll: string
+  clearSeasonHistory: string
+  clearSeasonHistoryConfirm: string
+  unlinkAndLogout: string
+  menuSections: string
+  menuSectionsHint: string
+  showActorPortraits: string
 }
 
 const en: Translations = {
@@ -573,6 +597,29 @@ const en: Translations = {
   apiBlocked403: 'API host returned a non-JSON HTTP 403 block page. Check your network or configure an API mirror in Settings.',
 
   liveBrokenLevelFallback: 'Some stream quality is unavailable — switched to fallback stream',
+
+  comments: 'Comments',
+  commentsEmpty: 'No comments yet',
+  commentsError: 'Failed to load comments',
+  commentsHint: '↑ / ↓ — scroll   Back — close',
+  voteLike: 'Like',
+  voteDislike: 'Dislike',
+  voteRecorded: 'Vote recorded',
+  voteAlreadyVoted: 'You have already voted',
+  voteFailed: 'Failed to submit vote',
+  randomEpisode: 'Random episode',
+  allSubtitles: 'Any',
+  hideAnime: 'Hide anime',
+  clearHistory: 'Remove from history',
+  clearHistoryConfirm: 'Remove "{title}" from watch history?',
+  clearHistoryMedia: 'Remove episode only',
+  clearHistoryAll: 'Remove entire title',
+  clearSeasonHistory: 'Clear season history',
+  clearSeasonHistoryConfirm: 'Clear watch history for Season {season}?',
+  unlinkAndLogout: 'Unlink device & logout',
+  menuSections: 'Menu sections',
+  menuSectionsHint: 'Home, Settings, and Profile are always visible.',
+  showActorPortraits: 'Actor portraits',
 }
 
 const ru: Translations = {
@@ -842,6 +889,29 @@ const ru: Translations = {
   apiBlocked403: 'Сервер API вернул страницу блокировки HTTP 403 (не JSON). Проверьте сеть или настройте зеркало API в настройках.',
 
   liveBrokenLevelFallback: 'Часть качества недоступна — переключено на запасной поток',
+
+  comments: 'Комментарии',
+  commentsEmpty: 'Комментариев пока нет',
+  commentsError: 'Не удалось загрузить комментарии',
+  commentsHint: '↑ / ↓ — прокрутка   Назад — закрыть',
+  voteLike: 'Нравится',
+  voteDislike: 'Не нравится',
+  voteRecorded: 'Голос учтён',
+  voteAlreadyVoted: 'Вы уже голосовали',
+  voteFailed: 'Не удалось отправить голос',
+  randomEpisode: 'Случайная серия',
+  allSubtitles: 'Любые',
+  hideAnime: 'Скрывать аниме',
+  clearHistory: 'Удалить из истории',
+  clearHistoryConfirm: 'Удалить «{title}» из истории просмотров?',
+  clearHistoryMedia: 'Удалить только серию',
+  clearHistoryAll: 'Удалить всё из истории',
+  clearSeasonHistory: 'Очистить историю сезона',
+  clearSeasonHistoryConfirm: 'Очистить историю просмотров для сезона {season}?',
+  unlinkAndLogout: 'Отвязать устройство и выйти',
+  menuSections: 'Разделы меню',
+  menuSectionsHint: 'Главная, Настройки и Профиль всегда отображаются.',
+  showActorPortraits: 'Портреты актёров',
 }
 
 const de: Translations = {
@@ -1111,6 +1181,29 @@ const de: Translations = {
   apiBlocked403: 'API-Host hat eine HTTP-403-Sperrseite (kein JSON) zurückgegeben. Prüfen Sie das Netzwerk oder konfigurieren Sie einen API-Mirror.',
 
   liveBrokenLevelFallback: 'Einige Qualitätsstufen sind nicht verfügbar — Fallback-Stream aktiv',
+
+  comments: 'Kommentare',
+  commentsEmpty: 'Noch keine Kommentare',
+  commentsError: 'Kommentare konnten nicht geladen werden',
+  commentsHint: '↑ / ↓ — scrollen   Zurück — schließen',
+  voteLike: 'Gefällt mir',
+  voteDislike: 'Gefällt mir nicht',
+  voteRecorded: 'Stimme gespeichert',
+  voteAlreadyVoted: 'Sie haben bereits abgestimmt',
+  voteFailed: 'Abstimmung fehlgeschlagen',
+  randomEpisode: 'Zufällige Folge',
+  allSubtitles: 'Alle',
+  hideAnime: 'Anime ausblenden',
+  clearHistory: 'Aus Verlauf entfernen',
+  clearHistoryConfirm: '„{title}“ aus dem Verlauf entfernen?',
+  clearHistoryMedia: 'Nur Folge entfernen',
+  clearHistoryAll: 'Gesamten Eintrag entfernen',
+  clearSeasonHistory: 'Staffel-Verlauf löschen',
+  clearSeasonHistoryConfirm: 'Verlauf für Staffel {season} löschen?',
+  unlinkAndLogout: 'Gerät trennen & abmelden',
+  menuSections: 'Menübereiche',
+  menuSectionsHint: 'Startseite, Einstellungen und Profil bleiben immer sichtbar.',
+  showActorPortraits: 'Schauspieler-Porträts',
 }
 
 const uk: Translations = {
@@ -1380,6 +1473,29 @@ const uk: Translations = {
   apiBlocked403: 'Сервер API повернув сторінку блокування HTTP 403 (не JSON). Перевірте мережу або налаштуйте дзеркало API в налаштуваннях.',
 
   liveBrokenLevelFallback: 'Частина якості недоступна — перемкнено на запасний потік',
+
+  comments: 'Коментарі',
+  commentsEmpty: 'Коментарів поки немає',
+  commentsError: 'Не вдалося завантажити коментарі',
+  commentsHint: '↑ / ↓ — прокрутка   Назад — закрити',
+  voteLike: 'Подобається',
+  voteDislike: 'Не подобається',
+  voteRecorded: 'Голос враховано',
+  voteAlreadyVoted: 'Ви вже голосували',
+  voteFailed: 'Не вдалося надіслати голос',
+  randomEpisode: 'Випадкова серія',
+  allSubtitles: 'Будь-які',
+  hideAnime: 'Приховувати аніме',
+  clearHistory: 'Видалити з історії',
+  clearHistoryConfirm: 'Видалити «{title}» з історії переглядів?',
+  clearHistoryMedia: 'Видалити лише серію',
+  clearHistoryAll: 'Видалити все з історії',
+  clearSeasonHistory: 'Очистити історію сезону',
+  clearSeasonHistoryConfirm: 'Очистити історію переглядів для сезону {season}?',
+  unlinkAndLogout: 'Відвʼязати пристрій і вийти',
+  menuSections: 'Розділи меню',
+  menuSectionsHint: 'Головна, Налаштування та Профіль завжди відображаються.',
+  showActorPortraits: 'Портрети акторів',
 }
 
 export const translations: Record<Language, Translations> = { en, ru, uk, de }

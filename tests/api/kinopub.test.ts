@@ -37,6 +37,14 @@ import {
   getCollectionItems,
   getHistory,
   clearHistoryForItem,
+  clearHistoryForSeason,
+  clearHistoryForMedia,
+  unlinkDevice,
+  getItemComments,
+  voteItem,
+  getItemTrailer,
+  getSubtitleLanguages,
+  isAnimeItem,
   toggleWatchlist,
   getGenres,
   getCountries,
@@ -2981,6 +2989,153 @@ describe('kinopub API', () => {
       expect(mockFetch.mock.calls[1][0]).toBe('https://backup.example.com/v1/tv')
       expect(getActiveApiBaseUrl()).toBe('https://backup.example.com')
       vi.useRealTimers()
+    })
+  })
+
+  describe('Priority 2 API features (comments, voting, trailer, subtitles, hideAnime, history & unlink)', () => {
+    beforeEach(() => {
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'valid-token',
+        refresh: 'refresh-token',
+        expiresAt: Date.now() + 3600000
+      }))
+    })
+
+    it('fetches, strips HTML from, and caches item comments', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          comments: [
+            { id: 10, message: '<p>Great <b>film</b>!<br/>Worth watching &amp; more</p>', created: 1700000000, rating: 4, user: { name: 'Alice' } },
+            { id: 11, message: '   ', created: 1700000001, user: { name: 'Empty' } }
+          ]
+        })
+      })
+
+      const first = await getItemComments(42)
+      const second = await getItemComments(42)
+      expect(mockFetch).toHaveBeenCalledTimes(1)
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/items/comments?id=42')
+      expect(first).toHaveLength(1)
+      expect(first[0].user.name).toBe('Alice')
+      expect(first[0].message).toContain('Great film!')
+      expect(first[0].message).toContain('Worth watching & more')
+      expect(second).toEqual(first)
+    })
+
+    it('submits votes with no-store, detects already-voted responses, and invalidates item cache', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: 200, voted: true, total: { positive: 100, negative: 12 } })
+      })
+      const okVote = await voteItem(42, true)
+      expect(okVote).toEqual({ voted: true, likes: 100, dislikes: 12 })
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/items/vote?id=42&like=1')
+      expect(mockFetch.mock.calls[0][1].cache).toBe('no-store')
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: 200, voted: false })
+      })
+      const dupVote = await voteItem(42, false)
+      expect(dupVote.voted).toBe(false)
+      expect(dupVote.alreadyVoted).toBe(true)
+      expect(mockFetch.mock.calls[1][0]).toBe('https://api.service-kp.com/v1/items/vote?id=42&like=0')
+    })
+
+    it('fetches fallback trailers via id or sid across object and array API shapes', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trailer: [{ id: 9, url: 'https://cdn.example/trailer.mp4' }]
+        })
+      })
+      const byId = await getItemTrailer(77)
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/items/trailer?id=77')
+      expect(byId?.url).toBe('https://cdn.example/trailer.mp4')
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trailer: { id: 10, files: [{ quality: '1080p', url: { hls: 'https://cdn.example/t.m3u8' } }] }
+        })
+      })
+      const bySid = await getItemTrailer(88, 'sid-abc')
+      expect(mockFetch.mock.calls[1][0]).toBe('https://api.service-kp.com/v1/items/trailer?sid=sid-abc')
+      expect(bySid?.url).toBe('https://cdn.example/t.m3u8')
+    })
+
+    it('fetches and caches subtitle language list from /v1/subtitles', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { id: 'rus', title: 'Русский' },
+            { id: 'eng', title: 'English' }
+          ]
+        })
+      })
+      const list1 = await getSubtitleLanguages()
+      const list2 = await getSubtitleLanguages()
+      expect(mockFetch).toHaveBeenCalledTimes(1)
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/subtitles')
+      expect(list1).toEqual([
+        { id: 'rus', title: 'Русский' },
+        { id: 'eng', title: 'English' }
+      ])
+      expect(list2).toEqual(list1)
+    })
+
+    it('filters anime titles at API return boundary when hideAnime is enabled without altering cached raw data', async () => {
+      expect(isAnimeItem({ type: 'movie', genres: [{ id: 25, title: 'Аниме' }] })).toBe(true)
+      expect(isAnimeItem({ type: 'serial', subtype: 'anime' })).toBe(true)
+      expect(isAnimeItem({ type: 'movie', genres: [{ id: 1, title: 'Drama' }] })).toBe(false)
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { id: 1, title: 'Drama Movie', type: 'movie', year: 2024, posters: {}, genres: [{ id: 2, title: 'Драма' }] },
+            { id: 2, title: 'Anime Film', type: 'movie', year: 2024, posters: {}, genres: [{ id: 25, title: 'Аниме' }] }
+          ],
+          pagination: { current: 1, total: 1, total_items: 2, perpage: 48 }
+        })
+      })
+
+      saveLocalSettings({ hideAnime: true })
+      const hiddenRes = await getItems({ type: 'movie', page: 1 })
+      expect(hiddenRes.items.map(i => i.id)).toEqual([1])
+
+      // Toggling hideAnime off reads the cached full payload immediately without refetching.
+      saveLocalSettings({ hideAnime: false })
+      const visibleRes = await getItems({ type: 'movie', page: 1 })
+      expect(mockFetch).toHaveBeenCalledTimes(1)
+      expect(visibleRes.items.map(i => i.id)).toEqual([1, 2])
+    })
+
+    it('calls granular history clear endpoints and device unlink endpoint', async () => {
+      mockFetch
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ status: 200 }) })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ status: 200 }) })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ status: 200 }) })
+
+      await clearHistoryForSeason(321)
+      await clearHistoryForMedia(654)
+      await unlinkDevice()
+
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/history/clear-for-season?id=321')
+      expect(mockFetch.mock.calls[0][1].method).toBe('POST')
+      expect(mockFetch.mock.calls[1][0]).toBe('https://api.service-kp.com/v1/history/clear-for-media?id=654')
+      expect(mockFetch.mock.calls[1][1].method).toBe('POST')
+      expect(mockFetch.mock.calls[2][0]).toBe('https://api.service-kp.com/v1/device/unlink')
+      expect(mockFetch.mock.calls[2][1].method).toBe('POST')
     })
   })
 })

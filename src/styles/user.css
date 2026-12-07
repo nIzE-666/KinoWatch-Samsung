@@ -182,11 +182,13 @@
 
 .user-dialog-buttons {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
 }
 
 .user-dialog-button {
   margin-left: 16px;
+  margin-bottom: 8px;
   padding: 14px 28px;
   font-size: 18px;
   font-weight: 500;

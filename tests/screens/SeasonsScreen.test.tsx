@@ -8,6 +8,7 @@ import * as kinopub from '../../src/api/kinopub'
 vi.mock('../../src/api/kinopub', () => ({
   getItem: vi.fn(),
   toggleWatched: vi.fn(),
+  clearHistoryForSeason: vi.fn(),
 }))
 
 function renderWithI18n(component: preact.ComponentChild) {
@@ -89,6 +90,7 @@ describe('SeasonsScreen', () => {
     vi.clearAllMocks()
     vi.mocked(kinopub.getItem).mockResolvedValue(mockSeriesDetails)
     vi.mocked(kinopub.toggleWatched).mockResolvedValue(undefined)
+    vi.mocked(kinopub.clearHistoryForSeason).mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -245,6 +247,46 @@ describe('SeasonsScreen', () => {
       await waitFor(() => {
         const screen = document.querySelector('.seasons-screen')
         expect(screen).toBeDefined()
+      })
+    })
+  })
+
+  describe('clear season history', () => {
+    it('shows clear season action when season.id is present and confirms with Cancel focused by default', async () => {
+      vi.mocked(kinopub.getItem).mockResolvedValue({
+        ...mockSeriesDetails,
+        seasons: [
+          {
+            ...mockSeriesDetails.seasons[0],
+            id: 501
+          }
+        ]
+      })
+
+      renderWithI18n(<SeasonsScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(screen.getByText('Clear season history')).toBeDefined()
+      })
+
+      // Red key (403) opens confirmation dialog with Cancel focused.
+      await act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 403, bubbles: true }))
+      })
+      const buttons = document.querySelectorAll('.history-dialog-button')
+      expect(buttons).toHaveLength(2)
+      expect(buttons[0].classList.contains('focused')).toBe(true)
+
+      // Move Right to confirm and press Enter -> clearHistoryForSeason(501).
+      await act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 39, bubbles: true }))
+      })
+      await act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 13, bubbles: true }))
+      })
+
+      await waitFor(() => {
+        expect(kinopub.clearHistoryForSeason).toHaveBeenCalledWith(501)
       })
     })
   })

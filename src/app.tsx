@@ -19,7 +19,7 @@ import { isTizen } from './platform/tizen'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { RemoteDebugOverlay } from './components/RemoteDebugOverlay'
 import { LoadingState } from './components/LoadingSpinner'
-import { ALL_MENU_ITEMS_COUNT, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
+import { getVisibleMenuCount, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
 import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, ReturnToState } from './storage'
@@ -825,6 +825,21 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    const syncMenuFocus = () => {
+      setState(prev => {
+        const maxIndex = Math.max(0, getVisibleMenuCount() - 1)
+        const nextIndex = prev.focusArea === 'menu'
+          ? Math.min(prev.menuFocusIndex, maxIndex)
+          : getMenuIndexById(prev.selectedMenuId)
+        if (nextIndex === prev.menuFocusIndex) return prev
+        return { ...prev, menuFocusIndex: nextIndex }
+      })
+    }
+    window.addEventListener('kpuppy-settings-changed', syncMenuFocus)
+    return () => window.removeEventListener('kpuppy-settings-changed', syncMenuFocus)
+  }, [])
+
+  useEffect(() => {
     if (!state.authenticated || state.player || state.playerPreparing || state.playbackError) return
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -841,7 +856,7 @@ export function App() {
           case KEY_CODES.DOWN:
             setState(prev => ({
               ...prev,
-              menuFocusIndex: Math.min(ALL_MENU_ITEMS_COUNT - 1, prev.menuFocusIndex + 1)
+              menuFocusIndex: Math.min(Math.max(0, getVisibleMenuCount() - 1), prev.menuFocusIndex + 1)
             }))
             event.preventDefault()
             break
