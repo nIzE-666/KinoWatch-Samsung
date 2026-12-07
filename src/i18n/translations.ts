@@ -248,6 +248,62 @@ export interface Translations {
   pinSideMenu: string
   freshMovies: string
   freshSeries: string
+
+  // In-player quick settings & display mode
+  playerSettings: string
+  displayMode: string
+  displayModeLetterbox: string
+  displayModeFullscreen: string
+  displayModeAuto: string
+  playerHevcHint: string
+  playerSettingsLoading: string
+  playerSettingsLoadError: string
+  playerSettingsApplying: string
+  playerDisplayModeNextReload: string
+
+  // Speedtest
+  speedtest: string
+  speedtestTitle: string
+  speedtestTesting: string
+  speedtestWaiting: string
+  speedtestError: string
+  speedtestFastest: string
+  speedtestHint: string
+  speedtestRetest: string
+  speedtestApplied: string
+
+  // Subtitle delay & style
+  subtitleShiftMinus: string
+  subtitleShiftPlus: string
+  subtitleShiftReset: string
+  subtitleSize: string
+  subtitleSizeSmall: string
+  subtitleSizeMedium: string
+  subtitleSizeLarge: string
+  subtitleSizeXlarge: string
+  subtitleBg: string
+  subtitleBgTranslucent: string
+  subtitleBgSolid: string
+  subtitleBgNone: string
+  subtitlePos: string
+  subtitlePosBottom: string
+  subtitlePosLower: string
+  subtitlePosRaised: string
+
+  // AC-3 & API mirror
+  preferAc3: string
+  apiMirror: string
+  apiMirrorDefault: string
+  apiMirrorActive: string
+  apiMirrorPlaceholder: string
+  apiMirrorSave: string
+  apiMirrorReset: string
+  apiMirrorInvalid: string
+  apiMirrorSaved: string
+  apiBlocked403: string
+
+  // Live TV broken level fallback
+  liveBrokenLevelFallback: string
 }
 
 const en: Translations = {
@@ -466,6 +522,57 @@ const en: Translations = {
   pinSideMenu: 'Keep side menu expanded',
   freshMovies: 'Fresh Movies',
   freshSeries: 'Fresh Series',
+
+  playerSettings: 'View & Server',
+  displayMode: 'Aspect mode',
+  displayModeLetterbox: 'Fit (Letterbox)',
+  displayModeFullscreen: 'Full screen',
+  displayModeAuto: 'Auto',
+  playerHevcHint: 'May stutter or freeze on Samsung TV',
+  playerSettingsLoading: 'Loading server settings…',
+  playerSettingsLoadError: 'Failed to load server settings (retry)',
+  playerSettingsApplying: 'Applying setting and reloading stream…',
+  playerDisplayModeNextReload: 'will apply on reload',
+
+  speedtest: 'Server Speedtest',
+  speedtestTitle: 'CDN Server Speedtest',
+  speedtestTesting: 'Testing…',
+  speedtestWaiting: 'Waiting…',
+  speedtestError: 'Error',
+  speedtestFastest: 'Fastest',
+  speedtestHint: 'OK — apply server   Back — close',
+  speedtestRetest: 'Run test again',
+  speedtestApplied: 'Server updated: {server}',
+
+  subtitleShiftMinus: 'Delay: −0.5 s',
+  subtitleShiftPlus: 'Delay: +0.5 s',
+  subtitleShiftReset: 'Reset delay ({shift})',
+  subtitleSize: 'Size',
+  subtitleSizeSmall: 'Small',
+  subtitleSizeMedium: 'Medium',
+  subtitleSizeLarge: 'Large',
+  subtitleSizeXlarge: 'Extra large',
+  subtitleBg: 'Background',
+  subtitleBgTranslucent: 'Translucent',
+  subtitleBgSolid: 'Solid',
+  subtitleBgNone: 'None',
+  subtitlePos: 'Position',
+  subtitlePosBottom: 'Standard',
+  subtitlePosLower: 'Lower',
+  subtitlePosRaised: 'Raised',
+
+  preferAc3: 'Prefer AC-3 (ac3default=1)',
+  apiMirror: 'API Mirror',
+  apiMirrorDefault: 'Default',
+  apiMirrorActive: 'Active host: {host}',
+  apiMirrorPlaceholder: 'https://api.example.com',
+  apiMirrorSave: 'Save mirror',
+  apiMirrorReset: 'Reset to default (api.service-kp.com)',
+  apiMirrorInvalid: 'Enter a valid http:// or https:// URL',
+  apiMirrorSaved: 'API mirror updated',
+  apiBlocked403: 'API host returned a non-JSON HTTP 403 block page. Check your network or configure an API mirror in Settings.',
+
+  liveBrokenLevelFallback: 'Some stream quality is unavailable — switched to fallback stream',
 }
 
 const ru: Translations = {
@@ -684,6 +791,57 @@ const ru: Translations = {
   pinSideMenu: 'Не скрывать боковую панель',
   freshMovies: 'Свежие фильмы',
   freshSeries: 'Свежие сериалы',
+
+  playerSettings: 'Вид и сервер',
+  displayMode: 'Масштаб экрана',
+  displayModeLetterbox: 'По размеру',
+  displayModeFullscreen: 'Во весь экран',
+  displayModeAuto: 'Авто',
+  playerHevcHint: 'Может тормозить на Samsung TV',
+  playerSettingsLoading: 'Загрузка настроек сервера…',
+  playerSettingsLoadError: 'Ошибка загрузки настроек (повторить)',
+  playerSettingsApplying: 'Применение настройки и перезапуск потока…',
+  playerDisplayModeNextReload: 'применится при перезапуске',
+
+  speedtest: 'Тест скорости серверов',
+  speedtestTitle: 'Тест скорости CDN-серверов',
+  speedtestTesting: 'Проверка…',
+  speedtestWaiting: 'Ожидание…',
+  speedtestError: 'Ошибка',
+  speedtestFastest: 'Быстрейший',
+  speedtestHint: 'OK — выбрать сервер   Назад — закрыть',
+  speedtestRetest: 'Повторить тест',
+  speedtestApplied: 'Выбран сервер: {server}',
+
+  subtitleShiftMinus: 'Сдвиг: −0.5 с',
+  subtitleShiftPlus: 'Сдвиг: +0.5 с',
+  subtitleShiftReset: 'Сбросить сдвиг ({shift})',
+  subtitleSize: 'Размер',
+  subtitleSizeSmall: 'Мелкий',
+  subtitleSizeMedium: 'Средний',
+  subtitleSizeLarge: 'Крупный',
+  subtitleSizeXlarge: 'Очень крупный',
+  subtitleBg: 'Фон',
+  subtitleBgTranslucent: 'Полупрозрачный',
+  subtitleBgSolid: 'Сплошной',
+  subtitleBgNone: 'Без фона',
+  subtitlePos: 'Позиция',
+  subtitlePosBottom: 'Стандартная',
+  subtitlePosLower: 'Ниже',
+  subtitlePosRaised: 'Выше',
+
+  preferAc3: 'Приоритет AC-3 (ac3default=1)',
+  apiMirror: 'Зеркало API',
+  apiMirrorDefault: 'По умолчанию',
+  apiMirrorActive: 'Активный хост: {host}',
+  apiMirrorPlaceholder: 'https://api.example.com',
+  apiMirrorSave: 'Сохранить зеркало',
+  apiMirrorReset: 'Сбросить по умолчанию (api.service-kp.com)',
+  apiMirrorInvalid: 'Введите корректный URL (http:// или https://)',
+  apiMirrorSaved: 'Зеркало API сохранено',
+  apiBlocked403: 'Сервер API вернул страницу блокировки HTTP 403 (не JSON). Проверьте сеть или настройте зеркало API в настройках.',
+
+  liveBrokenLevelFallback: 'Часть качества недоступна — переключено на запасной поток',
 }
 
 const de: Translations = {
@@ -902,6 +1060,57 @@ const de: Translations = {
   pinSideMenu: 'Seitenmenü ausgeklappt lassen',
   freshMovies: 'Frische Filme',
   freshSeries: 'Frische Serien',
+
+  playerSettings: 'Bild & Server',
+  displayMode: 'Bildformat',
+  displayModeLetterbox: 'Anpassen',
+  displayModeFullscreen: 'Vollbild',
+  displayModeAuto: 'Auto',
+  playerHevcHint: 'Kann auf Samsung TV ruckeln oder hängen',
+  playerSettingsLoading: 'Servereinstellungen werden geladen…',
+  playerSettingsLoadError: 'Servereinstellungen fehlgeschlagen (erneut)',
+  playerSettingsApplying: 'Einstellung wird angewendet und Stream neu geladen…',
+  playerDisplayModeNextReload: 'wird beim Neuladen aktiv',
+
+  speedtest: 'Server-Geschwindigkeitstest',
+  speedtestTitle: 'CDN-Server-Geschwindigkeitstest',
+  speedtestTesting: 'Wird getestet…',
+  speedtestWaiting: 'Wartet…',
+  speedtestError: 'Fehler',
+  speedtestFastest: 'Schnellster',
+  speedtestHint: 'OK — Server wählen   Zurück — schließen',
+  speedtestRetest: 'Test wiederholen',
+  speedtestApplied: 'Server ausgewählt: {server}',
+
+  subtitleShiftMinus: 'Versatz: −0.5 s',
+  subtitleShiftPlus: 'Versatz: +0.5 s',
+  subtitleShiftReset: 'Versatz zurücksetzen ({shift})',
+  subtitleSize: 'Größe',
+  subtitleSizeSmall: 'Klein',
+  subtitleSizeMedium: 'Mittel',
+  subtitleSizeLarge: 'Groß',
+  subtitleSizeXlarge: 'Sehr groß',
+  subtitleBg: 'Hintergrund',
+  subtitleBgTranslucent: 'Halbtransparent',
+  subtitleBgSolid: 'Undurchsichtig',
+  subtitleBgNone: 'Keiner',
+  subtitlePos: 'Position',
+  subtitlePosBottom: 'Standard',
+  subtitlePosLower: 'Tiefer',
+  subtitlePosRaised: 'Höher',
+
+  preferAc3: 'AC-3 bevorzugen (ac3default=1)',
+  apiMirror: 'API-Mirror',
+  apiMirrorDefault: 'Standard',
+  apiMirrorActive: 'Aktiver Host: {host}',
+  apiMirrorPlaceholder: 'https://api.example.com',
+  apiMirrorSave: 'Mirror speichern',
+  apiMirrorReset: 'Auf Standard zurücksetzen (api.service-kp.com)',
+  apiMirrorInvalid: 'Gültige http:// oder https:// URL eingeben',
+  apiMirrorSaved: 'API-Mirror gespeichert',
+  apiBlocked403: 'API-Host hat eine HTTP-403-Sperrseite (kein JSON) zurückgegeben. Prüfen Sie das Netzwerk oder konfigurieren Sie einen API-Mirror.',
+
+  liveBrokenLevelFallback: 'Einige Qualitätsstufen sind nicht verfügbar — Fallback-Stream aktiv',
 }
 
 const uk: Translations = {
@@ -1120,6 +1329,57 @@ const uk: Translations = {
   pinSideMenu: 'Не ховати бічну панель',
   freshMovies: 'Свіжі фільми',
   freshSeries: 'Свіжі серіали',
+
+  playerSettings: 'Вид і сервер',
+  displayMode: 'Масштаб екрана',
+  displayModeLetterbox: 'За розміром',
+  displayModeFullscreen: 'На весь екран',
+  displayModeAuto: 'Авто',
+  playerHevcHint: 'Може гальмувати на Samsung TV',
+  playerSettingsLoading: 'Завантаження налаштувань сервера…',
+  playerSettingsLoadError: 'Помилка завантаження налаштувань (повторити)',
+  playerSettingsApplying: 'Застосування налаштування та перезапуск потоку…',
+  playerDisplayModeNextReload: 'застосується при перезапуску',
+
+  speedtest: 'Тест швидкості серверів',
+  speedtestTitle: 'Тест швидкості CDN-серверів',
+  speedtestTesting: 'Перевірка…',
+  speedtestWaiting: 'Очікування…',
+  speedtestError: 'Помилка',
+  speedtestFastest: 'Найшвидший',
+  speedtestHint: 'OK — вибрати сервер   Назад — закрити',
+  speedtestRetest: 'Повторити тест',
+  speedtestApplied: 'Вибрано сервер: {server}',
+
+  subtitleShiftMinus: 'Зсув: −0.5 с',
+  subtitleShiftPlus: 'Зсув: +0.5 с',
+  subtitleShiftReset: 'Скинути зсув ({shift})',
+  subtitleSize: 'Розмір',
+  subtitleSizeSmall: 'Малий',
+  subtitleSizeMedium: 'Середній',
+  subtitleSizeLarge: 'Великий',
+  subtitleSizeXlarge: 'Дуже великий',
+  subtitleBg: 'Фон',
+  subtitleBgTranslucent: 'Напівпрозорий',
+  subtitleBgSolid: 'Суцільний',
+  subtitleBgNone: 'Без фону',
+  subtitlePos: 'Позиція',
+  subtitlePosBottom: 'Стандартна',
+  subtitlePosLower: 'Нижче',
+  subtitlePosRaised: 'Вище',
+
+  preferAc3: 'Пріоритет AC-3 (ac3default=1)',
+  apiMirror: 'Дзеркало API',
+  apiMirrorDefault: 'За замовчуванням',
+  apiMirrorActive: 'Активний хост: {host}',
+  apiMirrorPlaceholder: 'https://api.example.com',
+  apiMirrorSave: 'Зберегти дзеркало',
+  apiMirrorReset: 'Скинути за замовчуванням (api.service-kp.com)',
+  apiMirrorInvalid: 'Введіть коректний URL (http:// або https://)',
+  apiMirrorSaved: 'Дзеркало API збережено',
+  apiBlocked403: 'Сервер API повернув сторінку блокування HTTP 403 (не JSON). Перевірте мережу або налаштуйте дзеркало API в налаштуваннях.',
+
+  liveBrokenLevelFallback: 'Частина якості недоступна — перемкнено на запасний потік',
 }
 
 export const translations: Record<Language, Translations> = { en, ru, uk, de }

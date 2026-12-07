@@ -1,10 +1,90 @@
 import { isTizen } from '../platform/tizen'
-import { getTokens, saveTokens, saveLocalPlaybackProgress, Tokens } from '../storage'
+import {
+  getTokens,
+  saveTokens,
+  saveLocalPlaybackProgress,
+  getLocalSettings,
+  normalizeApiBaseUrl,
+  readStorage,
+  writeStorage,
+  removeStorage,
+  Tokens
+} from '../storage'
+import { getTranslations, isLanguage } from '../i18n/translations'
+import { detectSystemLanguage } from '../i18n/systemLanguage'
 import { getCached, setCache, createCacheKey, invalidateCache, cachedFetch, withInflight } from './cache'
 
-const BASE_URL = 'https://api.service-kp.com'
+export const DEFAULT_API_BASE_URL = 'https://api.service-kp.com'
+export const FAILOVER_PROBE_TIMEOUT_MS = 5000
+const LAST_GOOD_API_BASE_KEY = 'kpuppy_last_good_api_base'
 const CLIENT_ID = 'xbmc'
 const CLIENT_SECRET = import.meta.env.VITE_CLIENT_SECRET || 'cgg3gtifu46urtfp2zp1nqtba0k2ezxh'
+
+export { normalizeApiBaseUrl }
+
+let cachedLastGoodRaw: string | null | undefined = undefined
+let cachedLastGoodVal: string | null = null
+
+function getLastGoodApiBase(): string | null {
+  const raw = readStorage(LAST_GOOD_API_BASE_KEY)
+  if (raw === cachedLastGoodRaw) return cachedLastGoodVal
+  cachedLastGoodRaw = raw
+  cachedLastGoodVal = normalizeApiBaseUrl(raw) || null
+  return cachedLastGoodVal
+}
+
+export function setLastGoodApiBase(base: string | null): void {
+  const normalized = base ? (normalizeApiBaseUrl(base) || null) : null
+  if (normalized) {
+    writeStorage(LAST_GOOD_API_BASE_KEY, normalized)
+    cachedLastGoodRaw = normalized
+    cachedLastGoodVal = normalized
+  } else {
+    removeStorage(LAST_GOOD_API_BASE_KEY)
+    cachedLastGoodRaw = null
+    cachedLastGoodVal = null
+  }
+}
+
+export function resetApiBaseState(): void {
+  removeStorage(LAST_GOOD_API_BASE_KEY)
+  cachedLastGoodRaw = undefined
+  cachedLastGoodVal = null
+}
+
+export function getApiBaseCandidates(): string[] {
+  const configured = normalizeApiBaseUrl(getLocalSettings().apiBaseUrl)
+  if (!configured || configured === DEFAULT_API_BASE_URL) {
+    return [DEFAULT_API_BASE_URL]
+  }
+  const lastGood = getLastGoodApiBase()
+  if (lastGood === DEFAULT_API_BASE_URL) {
+    return [DEFAULT_API_BASE_URL, configured]
+  }
+  if (lastGood === configured) {
+    return [configured, DEFAULT_API_BASE_URL]
+  }
+  return [configured, DEFAULT_API_BASE_URL]
+}
+
+export function getActiveApiBaseUrl(): string {
+  return getApiBaseCandidates()[0]
+}
+
+function getNonJson403Message(): string {
+  const stored = readStorage('kpuppy_language')
+  const lang = isLanguage(stored) ? stored : detectSystemLanguage()
+  return getTranslations(lang).apiBlocked403
+}
+
+/** Detect ISP/WAF HTML or plain-text HTTP 403 block stubs vs JSON API errors. */
+export function isNonJsonForbiddenResponse(response: Pick<Response, 'status' | 'headers'>): boolean {
+  if (response.status !== 403) return false
+  const headers = response.headers
+  if (!headers || typeof headers.get !== 'function') return false
+  const contentType = headers.get('content-type') || ''
+  return !contentType.toLowerCase().includes('json')
+}
 
 let onAuthErrorCallback: (() => void) | null = null
 
@@ -309,7 +389,8 @@ export function buildItemsQuery(params: ItemsParams): string {
 export class ApiError extends Error {
   constructor(
     message: string,
-    public status: number
+    public status: number,
+    public isBlockPage = false
   ) {
     super(message)
     this.name = 'ApiError'
@@ -419,6 +500,58 @@ async function fetchWithTimeout(
   })
 }
 
+function buildApiUrl(base: string, path: string): string {
+  if (/^https?:\/\//i.test(path)) return path
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+  return `${base}${normalizedPath}`
+}
+
+async function fetchApiPath(
+  path: string,
+  options: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> {
+  const candidates = getApiBaseCandidates()
+  const multiHost = candidates.length > 1
+
+  for (let i = 0; i < candidates.length; i++) {
+    const base = candidates[i]
+    const hasFallback = i < candidates.length - 1
+    const attemptTimeout = multiHost ? Math.min(timeoutMs, FAILOVER_PROBE_TIMEOUT_MS) : timeoutMs
+    const url = buildApiUrl(base, path)
+
+    let response: Response
+    try {
+      response = await fetchWithTimeout(url, options, attemptTimeout)
+    } catch (err) {
+      if (options.signal?.aborted) throw err
+      const isFailoverError = !(err instanceof ApiError) || err.status === 408
+      if (hasFallback && isFailoverError) {
+        continue
+      }
+      throw err
+    }
+
+    if (isNonJsonForbiddenResponse(response)) {
+      if (hasFallback) {
+        continue
+      }
+      throw new ApiError(getNonJson403Message(), 403, true)
+    }
+
+    if (response.status >= 500 && hasFallback) {
+      continue
+    }
+
+    if (multiHost && response.ok) {
+      setLastGoodApiBase(base)
+    }
+    return response
+  }
+
+  throw new ApiError('All API hosts failed', 503)
+}
+
 function mapToMovieItem(item: Record<string, unknown>): MovieItem {
   return {
     id: item.id as number,
@@ -449,7 +582,7 @@ function mapToBookmarkFolder(folder: Record<string, unknown>): BookmarkFolder {
 export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
   const body = `grant_type=device_code&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}`
 
-  const response = await fetchWithTimeout(`${BASE_URL}/oauth2/device`, {
+  const response = await fetchApiPath('/oauth2/device', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body
@@ -471,7 +604,7 @@ export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
 
 export async function pollForToken(deviceCode: string): Promise<TokenResponse | null> {
   const body = `grant_type=device_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&code=${encodeURIComponent(deviceCode)}`
-  const response = await fetchWithTimeout(`${BASE_URL}/oauth2/device`, {
+  const response = await fetchApiPath('/oauth2/device', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded'
@@ -510,7 +643,7 @@ export async function pollForToken(deviceCode: string): Promise<TokenResponse | 
 
 export async function refreshAccessToken(refreshToken: string): Promise<TokenResponse> {
   const body = `grant_type=refresh_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&refresh_token=${encodeURIComponent(refreshToken)}`
-  const response = await fetchWithTimeout(`${BASE_URL}/oauth2/token`, {
+  const response = await fetchApiPath('/oauth2/token', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded'
@@ -579,7 +712,7 @@ async function ensureFreshTokens(): Promise<Tokens> {
   }
 }
 
-async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 20000, isRetry = false): Promise<Response> {
+async function authFetch(path: string, options: RequestInit = {}, timeoutMs = 20000, isRetry = false): Promise<Response> {
   const freshTokens = await ensureFreshTokens()
   const accessToken = freshTokens.access
 
@@ -595,7 +728,7 @@ async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 200
   }
   headers['Authorization'] = `Bearer ${accessToken}`
 
-  const response = await fetchWithTimeout(url, { ...options, headers }, timeoutMs)
+  const response = await fetchApiPath(path, { ...options, headers }, timeoutMs)
 
   if (response.status === 401) {
     if (!isRetry && freshTokens.refresh) {
@@ -608,7 +741,7 @@ async function authFetch(url: string, options: RequestInit = {}, timeoutMs = 200
         }
         throw err
       }
-      return authFetch(url, options, timeoutMs, true)
+      return authFetch(path, options, timeoutMs, true)
     }
     handleAuthError()
     throw new ApiError('Not authenticated', 401)
@@ -725,8 +858,8 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
   if (!baseItems) {
     baseItems = await withInflight(baseKey, async (isCurrent) => {
       const [moviesRes, serialsRes] = await Promise.all([
-        authFetch(`${BASE_URL}/v1/watching/movies?subscribed=1`),
-        authFetch(`${BASE_URL}/v1/watching/serials?subscribed=1`)
+        authFetch(`/v1/watching/movies?subscribed=1`),
+        authFetch(`/v1/watching/serials?subscribed=1`)
       ])
 
       if (!moviesRes.ok && !serialsRes.ok) {
@@ -762,7 +895,7 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`${BASE_URL}/v1/watching/serials?subscribed=1`)
+    const response = await authFetch(`/v1/watching/serials?subscribed=1`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch watching serials', response.status)
@@ -809,7 +942,7 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
 
   return withInflight(cacheKey, async (isCurrent) => {
     const query = buildItemsQuery(params)
-    const response = await authFetch(`${BASE_URL}/v1/items?${query}`)
+    const response = await authFetch(`/v1/items?${query}`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch items', response.status)
@@ -850,7 +983,7 @@ async function getItemsShortcut(
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
 
-    const response = await authFetch(`${BASE_URL}/v1/items/${path}?${searchParams}`)
+    const response = await authFetch(`/v1/items/${path}?${searchParams}`)
 
     if (!response.ok) {
       throw new ApiError(`Failed to fetch ${path} items`, response.status)
@@ -913,7 +1046,7 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
   if (params.page) searchParams.set('page', params.page.toString())
   if (params.perpage) searchParams.set('perpage', params.perpage.toString())
 
-  const response = await authFetch(`${BASE_URL}/v1/items/search?${searchParams}`)
+  const response = await authFetch(`/v1/items/search?${searchParams}`)
 
   if (!response.ok) {
     throw new ApiError('Failed to search items', response.status)
@@ -944,6 +1077,7 @@ export interface SelectOption {
   id: number
   label: string
   selected: number
+  location?: string
 }
 
 export interface DeviceSettings {
@@ -967,7 +1101,7 @@ export async function getDeviceInfo(): Promise<DeviceInfo> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`${BASE_URL}/v1/device/info`)
+    const response = await authFetch(`/v1/device/info`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch device info', response.status)
@@ -1006,7 +1140,7 @@ export interface UpdateSettingsParams {
 }
 
 export async function updateDeviceSettings(deviceId: number, settings: UpdateSettingsParams): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/device/${deviceId}/settings`, {
+  const response = await authFetch(`/v1/device/${deviceId}/settings`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(settings)
@@ -1036,7 +1170,7 @@ function getChromeHardwareLabel(): string {
 
 export async function registerDevice(): Promise<void> {
   return withInflight('device:register', async () => {
-    const response = await authFetch(`${BASE_URL}/v1/device/notify`, {
+    const response = await authFetch(`/v1/device/notify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1066,7 +1200,7 @@ export interface User {
 
 export async function getUser(): Promise<User> {
 
-  const response = await authFetch(`${BASE_URL}/v1/user`)
+  const response = await authFetch(`/v1/user`)
 
   if (!response.ok) {
     throw new ApiError('Failed to fetch user', response.status)
@@ -1131,7 +1265,7 @@ export async function getMediaLinks(mediaId: number | string, options?: { refres
   }
   const cacheKey = createCacheKey('media-links', mediaId)
   const fetchLinks = async (): Promise<MediaLinks> => {
-    const response = await authFetch(`${BASE_URL}/v1/items/media-links?mid=${mediaId}`)
+    const response = await authFetch(`/v1/items/media-links?mid=${mediaId}`)
     if (!response.ok) {
       throw new ApiError('Failed to fetch media links', response.status)
     }
@@ -1161,7 +1295,7 @@ export async function getItem(id: number): Promise<ItemDetails> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`${BASE_URL}/v1/items/${id}?nolinks=1`)
+    const response = await authFetch(`/v1/items/${id}?nolinks=1`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch item', response.status)
@@ -1308,7 +1442,7 @@ async function sendMarkTime(params: MarkTimeParams): Promise<void> {
   if (params.video !== undefined) searchParams.set('video', params.video.toString())
   if (params.season !== undefined) searchParams.set('season', params.season.toString())
 
-  const response = await authFetch(`${BASE_URL}/v1/watching/marktime?${searchParams}`)
+  const response = await authFetch(`/v1/watching/marktime?${searchParams}`)
   if (!response.ok) {
     throw new ApiError('Failed to mark playback time', response.status)
   }
@@ -1336,7 +1470,7 @@ export async function getWatchingProgress(
   if (video !== undefined) searchParams.set('video', video.toString())
   if (season !== undefined) searchParams.set('season', season.toString())
 
-  const response = await authFetch(`${BASE_URL}/v1/watching?${searchParams}`)
+  const response = await authFetch(`/v1/watching?${searchParams}`)
   if (!response.ok) return null
 
   const data = await response.json()
@@ -1382,7 +1516,7 @@ export async function toggleWatched(params: ToggleWatchedParams): Promise<void> 
   if (params.video !== undefined) searchParams.set('video', params.video.toString())
   if (params.season !== undefined) searchParams.set('season', params.season.toString())
 
-  await authFetch(`${BASE_URL}/v1/watching/toggle?${searchParams}`)
+  await authFetch(`/v1/watching/toggle?${searchParams}`)
   invalidateCache('watching'); invalidateCache('watching_v2')
   invalidateCache('watching_serials')
   invalidateCache('history')
@@ -1405,7 +1539,7 @@ export async function getBookmarkFolders(): Promise<BookmarkFolder[]> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`${BASE_URL}/v1/bookmarks`)
+    const response = await authFetch(`/v1/bookmarks`)
 
     if (!response.ok) {
       if (import.meta.env.DEV) console.error('Bookmarks API error:', response.status)
@@ -1444,7 +1578,7 @@ export async function getBookmarkItems(
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
 
-    const response = await authFetch(`${BASE_URL}/v1/bookmarks/${folderId}?${searchParams}`)
+    const response = await authFetch(`/v1/bookmarks/${folderId}?${searchParams}`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch bookmark items', response.status)
@@ -1470,7 +1604,7 @@ export async function getBookmarkItems(
 }
 
 export async function createBookmarkFolder(title: string): Promise<BookmarkFolder> {
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks/create`, {
+  const response = await authFetch(`/v1/bookmarks/create`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title })
@@ -1493,7 +1627,7 @@ export async function createBookmarkFolder(title: string): Promise<BookmarkFolde
 }
 
 export async function getItemFolders(itemId: number): Promise<BookmarkFolder[]> {
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks/get-item-folders?item=${itemId}`)
+  const response = await authFetch(`/v1/bookmarks/get-item-folders?item=${itemId}`)
 
   if (!response.ok) {
     throw new ApiError('Failed to fetch item folders', response.status)
@@ -1509,7 +1643,7 @@ export async function getItemFolders(itemId: number): Promise<BookmarkFolder[]> 
 }
 
 export async function addToBookmark(itemId: number, folderId: number): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks/add`, {
+  const response = await authFetch(`/v1/bookmarks/add`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ item: itemId, folder: folderId })
@@ -1524,7 +1658,7 @@ export async function addToBookmark(itemId: number, folderId: number): Promise<v
 }
 
 export async function removeFromBookmark(itemId: number, folderId: number): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks/remove-item`, {
+  const response = await authFetch(`/v1/bookmarks/remove-item`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ item: itemId, folder: folderId })
@@ -1539,7 +1673,7 @@ export async function removeFromBookmark(itemId: number, folderId: number): Prom
 }
 
 export async function deleteBookmarkFolder(folderId: number): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/bookmarks/remove-folder`, {
+  const response = await authFetch(`/v1/bookmarks/remove-folder`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ folder: folderId })
@@ -1559,7 +1693,7 @@ export async function getSimilarItems(id: number): Promise<MovieItem[]> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`${BASE_URL}/v1/items/similar?id=${id}`)
+    const response = await authFetch(`/v1/items/similar?id=${id}`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch similar items', response.status)
@@ -1599,7 +1733,7 @@ export async function getCollections(page = 1, perpage = 40): Promise<Collection
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
 
-    const response = await authFetch(`${BASE_URL}/v1/collections?${searchParams}`)
+    const response = await authFetch(`/v1/collections?${searchParams}`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch collections', response.status)
@@ -1634,7 +1768,7 @@ export async function getCollectionItems(id: number): Promise<MovieItem[]> {
   const cached = getCached<MovieItem[]>(cacheKey)
   if (cached) return cached
 
-  const response = await authFetch(`${BASE_URL}/v1/collections/view?id=${id}`)
+  const response = await authFetch(`/v1/collections/view?id=${id}`)
 
   if (!response.ok) {
     throw new ApiError('Failed to fetch collection items', response.status)
@@ -1674,7 +1808,7 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
     searchParams.set('page', page.toString())
     searchParams.set('perpage', Math.min(50, Math.max(1, perpage)).toString())
 
-    const response = await authFetch(`${BASE_URL}/v1/history?${searchParams}`)
+    const response = await authFetch(`/v1/history?${searchParams}`)
 
     if (!response.ok) {
       if (import.meta.env.DEV) console.error('History API error:', response.status)
@@ -1732,7 +1866,7 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
 }
 
 export async function clearHistoryForItem(itemId: number): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/history/clear-for-item`, {
+  const response = await authFetch(`/v1/history/clear-for-item`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: itemId })
@@ -1746,7 +1880,7 @@ export async function clearHistoryForItem(itemId: number): Promise<void> {
 }
 
 export async function toggleWatchlist(itemId: number): Promise<void> {
-  const response = await authFetch(`${BASE_URL}/v1/watching/togglewatchlist?id=${itemId}`, {
+  const response = await authFetch(`/v1/watching/togglewatchlist?id=${itemId}`, {
     method: 'POST'
   })
 
@@ -1771,7 +1905,7 @@ export async function isItemInWatchlist(itemId: number): Promise<boolean> {
 
 export async function getGenres(): Promise<Genre[]> {
   return cachedFetch('genres', async () => {
-    const response = await authFetch(`${BASE_URL}/v1/genres`)
+    const response = await authFetch(`/v1/genres`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch genres', response.status)
@@ -1789,7 +1923,7 @@ export async function getGenres(): Promise<Genre[]> {
 
 export async function getCountries(): Promise<Country[]> {
   return cachedFetch('countries', async () => {
-    const response = await authFetch(`${BASE_URL}/v1/countries`)
+    const response = await authFetch(`/v1/countries`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch countries', response.status)
@@ -1811,7 +1945,7 @@ export interface ContentType {
 
 export async function getContentTypes(): Promise<ContentType[]> {
   return cachedFetch('types', async () => {
-    const response = await authFetch(`${BASE_URL}/v1/types`)
+    const response = await authFetch(`/v1/types`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch content types', response.status)
@@ -1879,7 +2013,7 @@ export async function getTVChannels(options?: { refresh?: boolean; signal?: Abor
   }
 
   const fetchChannels = async (): Promise<TVChannel[]> => {
-    const response = await authFetch(`${BASE_URL}/v1/tv`)
+    const response = await authFetch(`/v1/tv`)
 
     if (!response.ok) {
       throw new ApiError('Failed to fetch TV channels', response.status)

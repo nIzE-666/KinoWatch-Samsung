@@ -1,6 +1,14 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
-import { getLocalPlaybackProgress } from '../../src/storage'
+import { getLocalPlaybackProgress, saveLocalSettings } from '../../src/storage'
 import {
+  DEFAULT_API_BASE_URL,
+  FAILOVER_PROBE_TIMEOUT_MS,
+  getActiveApiBaseUrl,
+  getApiBaseCandidates,
+  isNonJsonForbiddenResponse,
+  normalizeApiBaseUrl,
+  resetApiBaseState,
+  setLastGoodApiBase,
   requestDeviceCode,
   pollForToken,
   refreshAccessToken,
@@ -2858,6 +2866,121 @@ describe('kinopub API', () => {
       expect(isAuthFailure(new ApiError('err', 503))).toBe(false)
       expect(isAuthFailure(new TypeError('offline'))).toBe(false)
       setOnAuthError(null)
+    })
+  })
+
+  describe('API mirror failover and non-JSON HTTP 403 protection', () => {
+    beforeEach(() => {
+      resetApiBaseState()
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'valid-token',
+        refresh: 'valid-refresh',
+        expiresAt: Date.now() + 3600_000
+      }))
+    })
+
+    it('validates custom API mirror origins and strips trailing slashes', () => {
+      expect(normalizeApiBaseUrl('https://kp-mirror.example.com/')).toBe('https://kp-mirror.example.com')
+      expect(normalizeApiBaseUrl('http://192.168.0.10:8080/api///')).toBe('http://192.168.0.10:8080/api')
+      expect(normalizeApiBaseUrl('ftp://mirror.example.com')).toBeUndefined()
+      expect(normalizeApiBaseUrl('javascript:alert(1)')).toBeUndefined()
+      expect(getActiveApiBaseUrl()).toBe(DEFAULT_API_BASE_URL)
+      expect(getApiBaseCandidates()).toEqual([DEFAULT_API_BASE_URL])
+    })
+
+    it('detects non-JSON HTTP 403 block page without treating it as OAuth failure or clearing tokens', async () => {
+      const onAuthError = vi.fn()
+      setOnAuthError(onAuthError)
+      localStorage.setItem('kpuppy_language', 'ru')
+
+      const htmlHeaders = new Headers({ 'content-type': 'text/html; charset=utf-8' })
+      expect(isNonJsonForbiddenResponse({ status: 403, headers: htmlHeaders })).toBe(true)
+      expect(isNonJsonForbiddenResponse({ status: 403, headers: new Headers({ 'content-type': 'application/json' }) })).toBe(false)
+
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        headers: htmlHeaders
+      })
+
+      let caught: unknown
+      try {
+        await getTVChannels()
+      } catch (err) {
+        caught = err
+      }
+
+      expect(caught).toBeInstanceOf(ApiError)
+      expect((caught as ApiError).status).toBe(403)
+      expect((caught as ApiError).isBlockPage).toBe(true)
+      expect((caught as ApiError).message).toContain('403')
+      expect(isAuthFailure(caught)).toBe(false)
+      expect(onAuthError).not.toHaveBeenCalled()
+      expect(localStorage.getItem('kpuppy_tokens')).not.toBeNull()
+      setOnAuthError(null)
+    })
+
+    it('fails over to backup mirror on non-JSON 403 or 5xx and remembers working host', async () => {
+      saveLocalSettings({ apiBaseUrl: 'https://mirror.example.com/' })
+      setLastGoodApiBase(DEFAULT_API_BASE_URL)
+      expect(getApiBaseCandidates()).toEqual([DEFAULT_API_BASE_URL, 'https://mirror.example.com'])
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 403,
+          headers: new Headers({ 'content-type': 'text/html' })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ items: [{ id: 1, title: 'Ch1', stream: 'https://edge.test/ch1.m3u8' }] })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ items: [] })
+        })
+
+      const channels = await getTVChannels()
+      expect(channels).toHaveLength(1)
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/tv')
+      expect(mockFetch.mock.calls[1][0]).toBe('https://mirror.example.com/v1/tv')
+      expect(getActiveApiBaseUrl()).toBe('https://mirror.example.com')
+
+      // Subsequent request uses the remembered working mirror directly.
+      await getBookmarkFolders()
+      expect(mockFetch.mock.calls[2][0]).toBe('https://mirror.example.com/v1/bookmarks')
+    })
+
+    it('uses fast 5000ms probe timeout to failover when active host hangs', async () => {
+      vi.useFakeTimers()
+      saveLocalSettings({ apiBaseUrl: 'https://backup.example.com' })
+      setLastGoodApiBase(DEFAULT_API_BASE_URL)
+
+      mockFetch
+        .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+          const signal = init?.signal as AbortSignal | undefined
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        }))
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ items: [{ id: 7, title: 'Live 7', stream: 'https://edge.test/7.m3u8' }] })
+        })
+
+      const promise = getTVChannels()
+      await vi.advanceTimersByTimeAsync(FAILOVER_PROBE_TIMEOUT_MS + 50)
+      const channels = await promise
+
+      expect(channels).toHaveLength(1)
+      expect(mockFetch.mock.calls[0][0]).toBe('https://api.service-kp.com/v1/tv')
+      expect(mockFetch.mock.calls[1][0]).toBe('https://backup.example.com/v1/tv')
+      expect(getActiveApiBaseUrl()).toBe('https://backup.example.com')
+      vi.useRealTimers()
     })
   })
 })

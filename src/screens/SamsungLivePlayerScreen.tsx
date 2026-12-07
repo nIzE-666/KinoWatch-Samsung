@@ -8,8 +8,11 @@ import {
   canUseLiveMseHls,
   createTizenLiveHls,
   Hls,
+  isBrokenLevelHttpStatus,
   recoverLiveEdge,
-  seekIntoBuffered
+  seekIntoBuffered,
+  selectFallbackHlsLevel,
+  type HlsLevelLike
 } from '../player/mseHls'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
@@ -144,11 +147,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const reconnectTimerRef = useRef(0)
   const zapTimerRef = useRef(0)
   const healthyTimerRef = useRef(0)
+  const noticeTimerRef = useRef(0)
   const refreshAbortRef = useRef<AbortController | null>(null)
 
   const reconnectAttemptsRef = useRef(0)
   const fallbackTriedRef = useRef(false)
   const reconnectingRef = useRef(false)
+  const bannedLevelsRef = useRef<Set<number>>(new Set())
   const pausedRef = useRef(false)
   const pausedAtRef = useRef<number | null>(null)
   const playingRef = useRef(false)
@@ -166,6 +171,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     reconnectTimerRef.current = 0
     window.clearTimeout(healthyTimerRef.current)
     healthyTimerRef.current = 0
+    window.clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = 0
   }, [])
 
   const teardownMse = useCallback(() => {
@@ -307,6 +314,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     if (options?.resetAttempts) {
       reconnectAttemptsRef.current = 0
       fallbackTriedRef.current = false
+      bannedLevelsRef.current.clear()
     }
 
     // Strict HW-decoder serialization: always fully tear down any active engine first.
@@ -460,9 +468,57 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
 
       const onHlsError = (
         _event: string,
-        data: { fatal?: boolean; type?: string; details?: string; response?: { code?: number } }
+        data: {
+          fatal?: boolean
+          type?: string
+          details?: string
+          level?: number
+          frag?: { level?: number }
+          context?: { level?: number | null }
+          response?: { code?: number }
+        }
       ) => {
         if (seq !== sessionSeqRef.current) return
+        const httpCode = data.response?.code
+        const isLevelOrFragError = data.details === 'levelLoadError' || data.details === 'fragLoadError'
+        if (isLevelOrFragError && isBrokenLevelHttpStatus(httpCode)) {
+          const levels = (hls.levels || []) as HlsLevelLike[]
+          if (levels.length > 1) {
+            const rawLevel = typeof data.level === 'number' && data.level >= 0
+              ? data.level
+              : typeof data.frag?.level === 'number' && data.frag.level >= 0
+                ? data.frag.level
+                : typeof data.context?.level === 'number' && data.context.level >= 0
+                  ? data.context.level
+                  : (typeof hls.loadLevel === 'number' && hls.loadLevel >= 0 ? hls.loadLevel : hls.currentLevel)
+            const failingLevel = rawLevel >= 0 && rawLevel < levels.length ? rawLevel : 0
+            bannedLevelsRef.current.add(failingLevel)
+            const fallbackLevel = selectFallbackHlsLevel(levels, failingLevel, bannedLevelsRef.current)
+            if (fallbackLevel >= 0) {
+              hls.nextLevel = fallbackLevel
+              hls.loadLevel = fallbackLevel
+              hls.currentLevel = fallbackLevel
+              hls.startLoad()
+              lastProgressAtRef.current = Date.now()
+              bufferingSinceRef.current = Date.now()
+              playerDiagnostic('live-level-fallback', {
+                from: failingLevel,
+                to: fallbackLevel,
+                status: httpCode || 0
+              })
+              window.clearTimeout(noticeTimerRef.current)
+              setNotice(tRef.current.liveBrokenLevelFallback)
+              setVisible(true)
+              noticeTimerRef.current = window.setTimeout(() => {
+                noticeTimerRef.current = 0
+                if (seq === sessionSeqRef.current && mountedRef.current) {
+                  setNotice(prev => (prev === tRef.current.liveBrokenLevelFallback ? null : prev))
+                }
+              }, OVERLAY_AUTO_HIDE_MS)
+              return
+            }
+          }
+        }
         if (!data.fatal) {
           if (data.details === 'bufferStalledError' || data.details === 'bufferNudgeOnStall') {
             recoverLiveEdge(video)
@@ -470,7 +526,6 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           }
           return
         }
-        const httpCode = data.response?.code
         const forceRefresh = httpCode !== undefined && HTTP_REFRESH_CODES.has(httpCode)
         const isFormatError = Boolean(data.details && MSE_FORMAT_DETAILS.has(data.details))
           || (data.type !== Hls.ErrorTypes.NETWORK_ERROR && data.type !== Hls.ErrorTypes.MEDIA_ERROR)
@@ -693,6 +748,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   }, [teardownAll])
 
   const switchToChannel = useCallback((channel: TVChannel, index: number, debounceMs: number) => {
+    bannedLevelsRef.current.clear()
     const next: ActiveChannel = {
       id: channel.id,
       title: channel.title,

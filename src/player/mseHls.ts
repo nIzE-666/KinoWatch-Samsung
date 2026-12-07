@@ -190,4 +190,81 @@ export function isLivePlaybackStalled(video: HTMLVideoElement | null): boolean {
   return true
 }
 
+export interface HlsLevelLike {
+  height?: number
+  bitrate?: number
+}
+
+/** HTTP status codes indicating an individual HLS variant/level is broken on CDN. */
+export function isBrokenLevelHttpStatus(code?: number | null): boolean {
+  return code === 400 || code === 403 || code === 502
+}
+
+/**
+ * Pick the next non-banned HLS level when a variant fails to load.
+ * Prefers stepping down to a lower height/bitrate first; otherwise chooses the
+ * lowest remaining healthy level. Returns -1 when no fallback exists.
+ */
+export function selectFallbackHlsLevel(
+  levels: ReadonlyArray<HlsLevelLike> | null | undefined,
+  currentLevel: number,
+  bannedLevels: ReadonlySet<number>
+): number {
+  if (!levels || levels.length <= 1) return -1
+
+  const candidates: number[] = []
+  for (let i = 0; i < levels.length; i++) {
+    if (i !== currentLevel && !bannedLevels.has(i)) {
+      candidates.push(i)
+    }
+  }
+  if (!candidates.length) return -1
+
+  const current = currentLevel >= 0 && currentLevel < levels.length ? levels[currentLevel] : undefined
+  const currentHeight = current && typeof current.height === 'number' && current.height > 0 ? current.height : 0
+  const currentBitrate = current && typeof current.bitrate === 'number' && current.bitrate > 0 ? current.bitrate : 0
+
+  const lower = candidates.filter(idx => {
+    const level = levels[idx]
+    const h = level && typeof level.height === 'number' && level.height > 0 ? level.height : 0
+    const b = level && typeof level.bitrate === 'number' && level.bitrate > 0 ? level.bitrate : 0
+    if (currentHeight > 0 && h > 0) {
+      if (h < currentHeight) return true
+      if (h > currentHeight) return false
+    }
+    if (currentBitrate > 0 && b > 0) {
+      return b < currentBitrate
+    }
+    return currentLevel >= 0 && idx < currentLevel
+  })
+
+  if (lower.length > 0) {
+    lower.sort((a, b) => {
+      const la = levels[a]
+      const lb = levels[b]
+      const ha = la && typeof la.height === 'number' ? la.height : 0
+      const hb = lb && typeof lb.height === 'number' ? lb.height : 0
+      if (hb !== ha) return hb - ha
+      const ba = la && typeof la.bitrate === 'number' ? la.bitrate : 0
+      const bb = lb && typeof lb.bitrate === 'number' ? lb.bitrate : 0
+      if (bb !== ba) return bb - ba
+      return b - a
+    })
+    return lower[0]
+  }
+
+  candidates.sort((a, b) => {
+    const la = levels[a]
+    const lb = levels[b]
+    const ha = la && typeof la.height === 'number' && la.height > 0 ? la.height : Number.POSITIVE_INFINITY
+    const hb = lb && typeof lb.height === 'number' && lb.height > 0 ? lb.height : Number.POSITIVE_INFINITY
+    if (ha !== hb) return ha - hb
+    const ba = la && typeof la.bitrate === 'number' && la.bitrate > 0 ? la.bitrate : Number.POSITIVE_INFINITY
+    const bb = lb && typeof lb.bitrate === 'number' && lb.bitrate > 0 ? lb.bitrate : Number.POSITIVE_INFINITY
+    if (ba !== bb) return ba - bb
+    return a - b
+  })
+  return candidates[0]
+}
+
 export { Hls }

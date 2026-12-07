@@ -180,3 +180,165 @@
 .settings-select-check {
   font-size: 22px;
 }
+
+.settings-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: #1a1a1a;
+  border-radius: var(--radius-md);
+  border: 2px solid #e50914;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.85);
+  z-index: 120;
+  padding: 28px 32px;
+  min-width: 560px;
+  max-width: 780px;
+  max-height: 80%;
+  overflow-y: auto;
+}
+
+.settings-modal-title {
+  margin: 0 0 18px;
+  font-size: 28px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.settings-modal-hint {
+  margin: 16px 0 0;
+  font-size: 16px;
+  color: #b3b3b3;
+}
+
+.settings-speedtest-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-speedtest-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  background: #252525;
+  border: 2px solid transparent;
+  color: #ffffff;
+  font-size: 20px;
+  cursor: pointer;
+}
+
+.settings-speedtest-row:last-child {
+  margin-bottom: 0;
+}
+
+.settings-speedtest-row.focused {
+  background: #e50914;
+  border-color: #ffffff;
+}
+
+.settings-speedtest-row.selected:not(.focused) {
+  border-color: #e50914;
+}
+
+.settings-speedtest-name {
+  display: flex;
+  align-items: center;
+  margin-right: 20px;
+}
+
+.settings-speedtest-current {
+  margin-left: 8px;
+  font-weight: 700;
+}
+
+.settings-speedtest-badge {
+  display: inline-block;
+  margin-left: 12px;
+  padding: 2px 10px;
+  border-radius: 4px;
+  background: #2e7d32;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.settings-speedtest-metrics {
+  color: #e0e0e0;
+  font-size: 18px;
+  white-space: nowrap;
+}
+
+.settings-modal-actions {
+  margin-top: 18px;
+}
+
+.settings-modal-button {
+  display: block;
+  width: 100%;
+  padding: 14px 20px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  border: 2px solid transparent;
+  background: #2b2b2b;
+  color: #ffffff;
+  font-size: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-modal-button:last-child {
+  margin-bottom: 0;
+}
+
+.settings-modal-button.focused {
+  background: #e50914;
+  border-color: #ffffff;
+}
+
+.settings-modal-button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.settings-mirror-active {
+  margin: 0 0 14px;
+  font-size: 18px;
+  color: #cccccc;
+}
+
+.settings-mirror-input-wrap {
+  padding: 4px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  border: 2px solid #444444;
+  background: #121212;
+}
+
+.settings-mirror-input-wrap.focused {
+  border-color: #e50914;
+}
+
+.settings-mirror-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  font-size: 20px;
+  outline: none;
+}
+
+.settings-mirror-error {
+  margin: 0 0 14px;
+  font-size: 17px;
+  color: #ff6b6b;
+}
+
+.settings-mirror-buttons {
+  display: flex;
+  flex-direction: column;
+}

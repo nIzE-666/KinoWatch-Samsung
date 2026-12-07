@@ -1,5 +1,17 @@
 import { setScreensaver } from '../platform/tizen'
+import { isDisplayMode, type DisplayMode } from '../storage'
 import { playerDiagnostic, probeManifest } from './diagnostics'
+
+export type { DisplayMode }
+export const DISPLAY_MODE_METHODS: Record<DisplayMode, string> = {
+  letterbox: 'PLAYER_DISPLAY_MODE_LETTER_BOX',
+  fullscreen: 'PLAYER_DISPLAY_MODE_FULL_SCREEN',
+  auto: 'PLAYER_DISPLAY_MODE_AUTO_ASPECT_RATIO'
+}
+
+export function displayModeToAvplayMethod(mode: DisplayMode): string {
+  return isDisplayMode(mode) ? DISPLAY_MODE_METHODS[mode] : DISPLAY_MODE_METHODS.letterbox
+}
 
 export type AVPlayState = 'NONE' | 'IDLE' | 'READY' | 'PLAYING' | 'PAUSED'
 export interface AVPlayTrack { type: 'VIDEO' | 'AUDIO' | 'TEXT'; index: number; extra_info: string }
@@ -122,8 +134,32 @@ export class SamsungAVPlayer {
   private loaded = false
   private suspended = false
   private isLive = false
+  private displayMode: DisplayMode = 'letterbox'
 
   constructor(private api: AVPlayApi, private events: PlayerEvents) {}
+
+  getDisplayMode(): DisplayMode {
+    return this.displayMode
+  }
+
+  setDisplayMode(mode: DisplayMode): boolean {
+    const resolved: DisplayMode = isDisplayMode(mode) ? mode : 'letterbox'
+    this.displayMode = resolved
+    const method = displayModeToAvplayMethod(resolved)
+    const state = this.safeState()
+    if (!this.loaded || state === 'NONE') {
+      playerDiagnostic('display-mode', { mode: resolved, method, state, applied: false })
+      return true
+    }
+    try {
+      this.api.setDisplayMethod(method)
+      playerDiagnostic('display-mode', { mode: resolved, method, state, applied: true })
+      return true
+    } catch (error) {
+      playerDiagnostic('display-mode', { mode: resolved, method, state, applied: false, code: errorCode(error) })
+      return false
+    }
+  }
 
   private safeState(): AVPlayState {
     try {
@@ -213,7 +249,7 @@ export class SamsungAVPlayer {
         setupMethod = 'setDisplayRect'
         this.api.setDisplayRect(0, 0, 1920, 1080)
         setupMethod = 'setDisplayMethod'
-        this.api.setDisplayMethod('PLAYER_DISPLAY_MODE_LETTER_BOX')
+        this.api.setDisplayMethod(displayModeToAvplayMethod(this.displayMode))
         setupMethod = 'setListener'
         this.api.setListener({
           onbufferingstart: () => { if (current()) {

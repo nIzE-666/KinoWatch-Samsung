@@ -2,10 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact'
 import { SamsungPlayerScreen } from '../../src/screens/SamsungPlayerScreen'
 import { I18nProvider } from '../../src/i18n'
-import { getMediaLinks } from '../../src/api/kinopub'
+import { getDeviceInfo, getMediaLinks, updateDeviceSettings } from '../../src/api/kinopub'
+import { getLocalSettings, getSavedDisplayModePreference } from '../../src/storage'
 import type { AVPlayApi, AVPlayListener, AVPlayState } from '../../src/tizen/avplay'
 
-vi.mock('../../src/api/kinopub', () => ({ getMediaLinks: vi.fn() }))
+vi.mock('../../src/api/kinopub', () => ({
+  getMediaLinks: vi.fn(),
+  getDeviceInfo: vi.fn(),
+  updateDeviceSettings: vi.fn()
+}))
 
 describe('Samsung player recovery and remote controls', () => {
   let state: AVPlayState
@@ -43,6 +48,22 @@ describe('Samsung player recovery and remote controls', () => {
     vi.mocked(getMediaLinks).mockResolvedValue({
       files: [{ quality: '720p', url: { http: 'https://example.test/fresh.mp4' } }], subtitles: []
     })
+    vi.mocked(getDeviceInfo).mockResolvedValue({
+      id: 99,
+      settings: {
+        support4k: 1,
+        supportHevc: 0,
+        supportHdr: 0,
+        supportSsl: 1,
+        mixedPlaylist: 0,
+        serverLocation: [
+          { id: 1, label: 'Netherlands', selected: 1 },
+          { id: 2, label: 'Germany', selected: 0 }
+        ],
+        streamingType: []
+      }
+    })
+    vi.mocked(updateDeviceSettings).mockResolvedValue(undefined)
     Element.prototype.scrollIntoView = vi.fn()
   })
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
@@ -354,5 +375,158 @@ describe('Samsung player recovery and remote controls', () => {
     expect(screen.queryByRole('alert')).toBeNull()
     expect(state).toBe('PLAYING')
     expect(api.close).not.toHaveBeenCalled()
+  })
+
+  it('adjusts external subtitle delay live without reloading file and cycles subtitle style presets', async () => {
+    const srt = '1\n00:00:10,000 --> 00:00:12,000\nEarly Cue\n\n2\n00:00:12,500 --> 00:00:14,500\nShifted Cue'
+    const encoded = new TextEncoder().encode(srt)
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      arrayBuffer: async () => encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
+    }))
+    vi.stubGlobal('fetch', fetchSpy)
+
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Subtitled Movie"
+      itemId={777} mediaId={77}
+      subtitles={[{ lang: 'rus', shift: 0, embed: false, forced: false, file: 'ru.srt', url: 'https://example.test/ru.srt' }]}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    // Select external subtitle track: open panel (51), Down to Russian, Enter.
+    key(51)
+    key(40)
+    key(13)
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+
+    // At 12.2s, neither cue is active (cue 1 ends at 12.0s, cue 2 starts at 12.5s).
+    act(() => listener.oncurrentplaytime(12200))
+    expect(document.querySelector('.samsung-subtitle')).toBeNull()
+
+    // Reopen subtitles panel -> active track focused (index 1); move down to Delay: -0.5 s (index 2).
+    key(51)
+    key(40)
+    key(13) // userCueShift = -0.5 -> lookup at 12.2 - (-0.5) = 12.7s -> "Shifted Cue" immediately!
+    expect(document.querySelector('.player-panel')).not.toBeNull() // panel stays open
+    expect(document.querySelector('.samsung-subtitle')?.textContent).toBe('Shifted Cue')
+    expect(fetchSpy).toHaveBeenCalledTimes(1) // never refetched subtitle file
+
+    // Move down to Reset delay (index 4) and press Enter -> cue disappears again.
+    key(40)
+    key(40)
+    key(13)
+    expect(document.querySelector('.samsung-subtitle')).toBeNull()
+
+    // Shift again so subtitle is visible while previewing style presets.
+    key(38)
+    key(38)
+    key(13)
+    expect(document.querySelector('.samsung-subtitle')?.className).toContain('samsung-subtitle-size-medium')
+    expect(document.querySelector('.samsung-subtitle')?.className).toContain('samsung-subtitle-bg-translucent')
+    expect(document.querySelector('.samsung-subtitle')?.className).toContain('samsung-subtitle-pos-bottom')
+
+    // Move to Size (index 5), Background (index 6), Position (index 7) and cycle each.
+    key(40); key(40); key(40); key(13) // Size -> large
+    key(40); key(13) // Background -> solid
+    key(40); key(13) // Position -> lower
+
+    const subEl = document.querySelector('.samsung-subtitle')!
+    expect(subEl.className).toContain('samsung-subtitle-size-large')
+    expect(subEl.className).toContain('samsung-subtitle-bg-solid')
+    expect(subEl.className).toContain('samsung-subtitle-pos-lower')
+    expect(getLocalSettings()).toMatchObject({
+      subtitleSize: 'large',
+      subtitleBackground: 'solid',
+      subtitlePosition: 'lower'
+    })
+  })
+
+  it('lazily loads device settings in panel 5, applies display mode live without reload, and reloads at current position on CDN/HEVC change', async () => {
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Settings Movie"
+      itemId={888} mediaId={77} onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    // Zero startup latency: getDeviceInfo must NOT be called before opening panel 5.
+    expect(getDeviceInfo).not.toHaveBeenCalled()
+
+    act(() => listener.oncurrentplaytime(54000))
+    const opensBefore = vi.mocked(api.open).mock.calls.length
+
+    // Press '5' (keyCode 53) to open settings panel.
+    key(53)
+    await waitFor(() => expect(getDeviceInfo).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(document.querySelector('.samsung-settings-panel')?.textContent).toContain('Germany'))
+    expect(document.querySelector('.samsung-settings-panel')?.textContent).toContain('Samsung TV')
+
+    // Move down from Letterbox (0) to Full screen (1) and press Enter -> live apply, NO stream reload!
+    key(40)
+    key(13)
+    expect(api.setDisplayMethod).toHaveBeenLastCalledWith('PLAYER_DISPLAY_MODE_FULL_SCREEN')
+    expect(vi.mocked(api.open).mock.calls.length).toBe(opensBefore)
+    expect(getSavedDisplayModePreference(888)).toBe('fullscreen')
+    expect(getLocalSettings().displayMode).toBe('fullscreen')
+
+    // Navigate down to HEVC toggle (index 4: letterbox=0, fullscreen=1, auto=2, 4k=3, hevc=4) and press Enter.
+    key(40) // 2: auto
+    key(40) // 3: 4k
+    key(40) // 4: hevc
+    key(13)
+
+    await waitFor(() => expect(updateDeviceSettings).toHaveBeenCalledWith(99, { supportHevc: 1 }))
+    await waitFor(() => expect(getMediaLinks).toHaveBeenCalledWith(77, { refresh: true, signal: expect.any(AbortSignal) }))
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/fresh.mp4'))
+    expect(api.seekTo).toHaveBeenLastCalledWith(54000, expect.any(Function), expect.any(Function))
+
+    // Open panel 5 again and switch CDN server to Germany (index 7: 5=hdr, 6=Netherlands, 7=Germany).
+    vi.mocked(updateDeviceSettings).mockClear()
+    vi.mocked(getMediaLinks).mockClear()
+    key(53)
+    await waitFor(() => expect(document.querySelector('.samsung-settings-panel')?.textContent).toContain('Germany'))
+    // Focus starts on index 1 (fullscreen) -> 6 steps down to index 7 (Germany)
+    for (let i = 0; i < 6; i++) key(40)
+    key(13)
+
+    await waitFor(() => expect(updateDeviceSettings).toHaveBeenCalledWith(99, { serverLocation: 2 }))
+    await waitFor(() => expect(getMediaLinks).toHaveBeenCalledWith(77, { refresh: true, signal: expect.any(AbortSignal) }))
+  })
+
+  it('cancels pending getDeviceInfo cleanly when settings panel is closed before it resolves', async () => {
+    let resolveDeviceInfo: (info: Awaited<ReturnType<typeof getDeviceInfo>>) => void = () => {}
+    vi.mocked(getDeviceInfo).mockImplementationOnce(() => new Promise(resolve => {
+      resolveDeviceInfo = resolve
+    }))
+
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    key(53) // Open settings panel -> triggers lazy getDeviceInfo
+    expect(getDeviceInfo).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('.samsung-settings-panel')?.textContent).toContain('Loading server settings')
+
+    key(10009) // Close settings panel via Tizen Back before promise resolves
+    expect(document.querySelector('.samsung-settings-panel')).toBeNull()
+
+    await act(async () => {
+      resolveDeviceInfo({
+        id: 99,
+        settings: {
+          support4k: 1,
+          supportHevc: 0,
+          supportHdr: 0,
+          supportSsl: 1,
+          mixedPlaylist: 0,
+          serverLocation: [{ id: 1, label: 'Netherlands', selected: 1 }],
+          streamingType: []
+        }
+      })
+      await Promise.resolve()
+    })
+
+    // Panel stays closed and no error notice appears.
+    expect(document.querySelector('.samsung-settings-panel')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })

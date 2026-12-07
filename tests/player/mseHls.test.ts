@@ -23,10 +23,12 @@ import {
   collectLiveHlsDiagnostics,
   createLiveHls,
   createTizenLiveHls,
+  isBrokenLevelHttpStatus,
   isHlsPlaylistUrl,
   isLivePlaybackStalled,
   recoverLiveEdge,
   seekIntoBuffered,
+  selectFallbackHlsLevel,
   shouldPreferMseHls
 } from '../../src/player/mseHls'
 
@@ -177,5 +179,34 @@ describe('mseHls', () => {
     expect(lines.some(line => line.includes('Host: edge.example.test'))).toBe(true)
     // Must never leak URL path or query tokens.
     expect(lines.some(line => line.includes('secret123') || line.includes('fox/index.m3u8'))).toBe(false)
+  })
+
+  it('matches broken HLS variant HTTP status codes 400, 403, and 502', () => {
+    expect(isBrokenLevelHttpStatus(400)).toBe(true)
+    expect(isBrokenLevelHttpStatus(403)).toBe(true)
+    expect(isBrokenLevelHttpStatus(502)).toBe(true)
+    expect(isBrokenLevelHttpStatus(200)).toBe(false)
+    expect(isBrokenLevelHttpStatus(404)).toBe(false)
+    expect(isBrokenLevelHttpStatus(500)).toBe(false)
+    expect(isBrokenLevelHttpStatus(undefined)).toBe(false)
+  })
+
+  it('selects fallback HLS level preferring lower height/bitrate before higher remaining levels', () => {
+    const levels = [
+      { height: 480, bitrate: 1_000_000 },
+      { height: 720, bitrate: 2_500_000 },
+      { height: 1080, bitrate: 5_000_000 }
+    ]
+
+    // 1080p fails -> step down to 720p first
+    expect(selectFallbackHlsLevel(levels, 2, new Set([2]))).toBe(1)
+    // 1080p and 720p fail -> step down to 480p
+    expect(selectFallbackHlsLevel(levels, 1, new Set([2, 1]))).toBe(0)
+    // All levels banned -> -1
+    expect(selectFallbackHlsLevel(levels, 0, new Set([2, 1, 0]))).toBe(-1)
+    // Lowest 480p fails -> pick next lowest remaining healthy level (720p)
+    expect(selectFallbackHlsLevel(levels, 0, new Set([0]))).toBe(1)
+    // Single level -> -1
+    expect(selectFallbackHlsLevel([{ height: 720 }], 0, new Set([0]))).toBe(-1)
   })
 })

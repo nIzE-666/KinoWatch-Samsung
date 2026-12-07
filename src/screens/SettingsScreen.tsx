@@ -1,11 +1,39 @@
-import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
-import { getDeviceInfo, updateDeviceSettings, DeviceSettings, SelectOption } from '../api/kinopub'
-import { getLocalSettings, saveLocalSettings, VideoQuality, PlayerType } from '../storage'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks'
+import {
+  DEFAULT_API_BASE_URL,
+  getActiveApiBaseUrl,
+  getDeviceInfo,
+  setLastGoodApiBase,
+  updateDeviceSettings,
+  DeviceSettings,
+  SelectOption
+} from '../api/kinopub'
+import { invalidateCache } from '../api/cache'
+import {
+  findFastestSpeedtestResult,
+  runSpeedtest,
+  type SpeedtestResult
+} from '../api/speedtest'
+import {
+  getLocalSettings,
+  normalizeApiBaseUrl,
+  saveLocalSettings,
+  VideoQuality,
+  PlayerType
+} from '../storage'
 import { applyPreferredDeviceDefaults } from '../preferredDefaults'
 import { LoadingState } from '../components/LoadingSpinner'
 import { useKeyboardNavigation } from '../hooks'
 import { useI18n, Language } from '../i18n'
 import '../styles/settings.css'
+
+function extractHostLabel(url: string): string {
+  try {
+    return new URL(url).host || url
+  } catch {
+    return url
+  }
+}
 
 const QUALITY_OPTIONS: { id: VideoQuality; labelKey: keyof typeof import('../i18n/translations').translations.en }[] = [
   { id: 'auto', labelKey: 'qualityAuto' },
@@ -42,10 +70,13 @@ const ALL_SETTINGS: SettingItem[] = [
   { id: 'supportSsl', labelKey: 'supportSsl', type: 'toggle', key: 'supportSsl', section: 'client' },
   { id: 'mixedPlaylist', labelKey: 'mixedPlaylist', type: 'toggle', key: 'mixedPlaylist', section: 'client' },
   { id: 'serverLocation', labelKey: 'server', type: 'select', key: 'serverLocation', section: 'client' },
+  { id: 'speedtest', labelKey: 'speedtest', type: 'action', section: 'client' },
   { id: 'streamingType', labelKey: 'streaming', type: 'select', key: 'streamingType', section: 'client' },
   { id: 'applyRecommended', labelKey: 'applyRecommendedSettings', type: 'action', section: 'client' },
   { id: 'quality', labelKey: 'quality', type: 'select', section: 'local' },
   { id: 'player', labelKey: 'player', type: 'select', section: 'local' },
+  { id: 'preferAc3', labelKey: 'preferAc3', type: 'toggle', section: 'local' },
+  { id: 'apiMirror', labelKey: 'apiMirror', type: 'action', section: 'local' },
   { id: 'showContinueWatching', labelKey: 'showContinueWatching', type: 'toggle', section: 'local' },
   { id: 'pinSideMenu', labelKey: 'pinSideMenu', type: 'toggle', section: 'local' },
   { id: 'language', labelKey: 'language', type: 'language', section: 'local' },
@@ -59,6 +90,8 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [settings, setSettings] = useState<DeviceSettings | null>(null)
   const [quality, setQuality] = useState<VideoQuality>(() => getLocalSettings().defaultQuality)
   const [playerType, setPlayerType] = useState<PlayerType>(() => getLocalSettings().playerType)
+  const [preferAc3, setPreferAc3] = useState<boolean>(() => Boolean(getLocalSettings().preferAc3))
+  const [apiBaseUrl, setApiBaseUrl] = useState<string | undefined>(() => getLocalSettings().apiBaseUrl)
   const [showContinueWatching, setShowContinueWatching] = useState<boolean>(() => getLocalSettings().showContinueWatching)
   const [pinSideMenu, setPinSideMenu] = useState<boolean>(() => getLocalSettings().pinSideMenu)
   const [focusedCol, setFocusedCol] = useState(0)
@@ -66,6 +99,39 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [expandedSelect, setExpandedSelect] = useState<string | null>(null)
   const [selectFocusIndex, setSelectFocusIndex] = useState(0)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+
+  // CDN speedtest modal state
+  const [speedtestOpen, setSpeedtestOpen] = useState(false)
+  const [speedtestRunning, setSpeedtestRunning] = useState(false)
+  const [speedtestResults, setSpeedtestResults] = useState<SpeedtestResult[]>([])
+  const [speedtestFocusIndex, setSpeedtestFocusIndex] = useState(0)
+  const speedtestAbortRef = useRef<AbortController | null>(null)
+
+  // API mirror modal state
+  const [mirrorOpen, setMirrorOpen] = useState(false)
+  const [mirrorDraft, setMirrorDraft] = useState('')
+  const [mirrorError, setMirrorError] = useState<string | null>(null)
+  const [mirrorFocusIndex, setMirrorFocusIndex] = useState(0)
+  const mirrorInputRef = useRef<HTMLInputElement | null>(null)
+
+  const abortSpeedtest = useCallback(() => {
+    speedtestAbortRef.current?.abort()
+    speedtestAbortRef.current = null
+    setSpeedtestRunning(false)
+  }, [])
+
+  useEffect(() => {
+    if (!isActive) {
+      abortSpeedtest()
+    }
+  }, [isActive, abortSpeedtest])
+
+  useEffect(() => {
+    return () => {
+      speedtestAbortRef.current?.abort()
+      speedtestAbortRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
     async function loadSettings() {
@@ -96,10 +162,15 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
 
   const servers = settings?.serverLocation || []
   const streamingTypes = settings?.streamingType || []
+  const fastestResult = useMemo(() => findFastestSpeedtestResult(speedtestResults), [speedtestResults])
+  const activeApiBase = typeof getActiveApiBaseUrl === 'function'
+    ? getActiveApiBaseUrl()
+    : (apiBaseUrl || DEFAULT_API_BASE_URL || 'https://api.service-kp.com')
+  const activeApiHost = extractHostLabel(activeApiBase)
 
   const columns = useMemo(() => {
     const visible = ALL_SETTINGS.filter(item => {
-      if (item.key === 'serverLocation' && servers.length === 0) return false
+      if ((item.key === 'serverLocation' || item.id === 'speedtest') && servers.length === 0) return false
       if (item.key === 'streamingType' && streamingTypes.length === 0) return false
       return true
     })
@@ -108,6 +179,94 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       visible.filter(s => s.section === 'local'),
     ]
   }, [servers.length, streamingTypes.length])
+
+  const startSpeedtest = useCallback(() => {
+    if (!servers.length) return
+    abortSpeedtest()
+    const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
+    speedtestAbortRef.current = abort
+    setSpeedtestOpen(true)
+    setSpeedtestRunning(true)
+    setSpeedtestFocusIndex(0)
+    setSpeedtestResults(servers.map(server => ({
+      serverId: server.id,
+      label: server.label,
+      region: null,
+      status: 'pending',
+      latencyMs: null,
+      speedMbps: null,
+      bytesRead: 0
+    })))
+    void runSpeedtest(servers, {
+      signal: abort ? abort.signal : undefined,
+      onProgress: (result, index) => {
+        if (speedtestAbortRef.current !== abort) return
+        setSpeedtestResults(prev => prev.map((entry, idx) => (idx === index ? result : entry)))
+      }
+    }).finally(() => {
+      if (speedtestAbortRef.current === abort) {
+        speedtestAbortRef.current = null
+        setSpeedtestRunning(false)
+      }
+    })
+  }, [servers, abortSpeedtest])
+
+  const closeSpeedtest = useCallback(() => {
+    abortSpeedtest()
+    setSpeedtestOpen(false)
+  }, [abortSpeedtest])
+
+  const applySpeedtestServer = useCallback((serverIndex: number) => {
+    const chosen = servers[serverIndex]
+    if (!chosen || !settings) return
+    abortSpeedtest()
+    const newOptions = servers.map(o => ({
+      ...o,
+      selected: o.id === chosen.id ? 1 : 0
+    }))
+    setSettings({ ...settings, serverLocation: newOptions })
+    void saveSettingChange('serverLocation', chosen.id)
+    setStatusMessage(t.speedtestApplied.replace('{server}', chosen.label))
+    setSpeedtestOpen(false)
+  }, [servers, settings, abortSpeedtest, saveSettingChange, t.speedtestApplied])
+
+  const openMirrorModal = useCallback(() => {
+    setMirrorDraft(apiBaseUrl || '')
+    setMirrorError(null)
+    setMirrorFocusIndex(0)
+    setMirrorOpen(true)
+  }, [apiBaseUrl])
+
+  const closeMirrorModal = useCallback(() => {
+    mirrorInputRef.current?.blur()
+    setMirrorOpen(false)
+    setMirrorError(null)
+  }, [])
+
+  const handleSaveMirror = useCallback(() => {
+    const normalized = typeof normalizeApiBaseUrl === 'function'
+      ? normalizeApiBaseUrl(mirrorDraft)
+      : (/^https?:\/\/[^/\s]+/i.test(mirrorDraft.trim()) ? mirrorDraft.trim().replace(/\/+$/, '') : undefined)
+    if (!normalized) {
+      setMirrorError(t.apiMirrorInvalid)
+      return
+    }
+    saveLocalSettings({ apiBaseUrl: normalized })
+    if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(normalized)
+    invalidateCache()
+    setApiBaseUrl(normalized)
+    setStatusMessage(t.apiMirrorSaved)
+    closeMirrorModal()
+  }, [mirrorDraft, t.apiMirrorInvalid, t.apiMirrorSaved, closeMirrorModal])
+
+  const handleResetMirror = useCallback(() => {
+    saveLocalSettings({ apiBaseUrl: undefined })
+    if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(null)
+    invalidateCache()
+    setApiBaseUrl(undefined)
+    setStatusMessage(t.apiMirrorSaved)
+    closeMirrorModal()
+  }, [t.apiMirrorSaved, closeMirrorModal])
 
   const getSelectOptions = (key: string): SelectOption[] => {
     if (key === 'serverLocation') return servers
@@ -169,6 +328,14 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [expandedSelect, selectFocusIndex, languages, settings, saveSettingChange, setLanguage])
 
   const activateItem = useCallback((item: SettingItem) => {
+    if (item.type === 'action' && item.id === 'speedtest') {
+      startSpeedtest()
+      return
+    }
+    if (item.type === 'action' && item.id === 'apiMirror') {
+      openMirrorModal()
+      return
+    }
     if (item.type === 'action' && item.id === 'applyRecommended') {
       setSaving(true)
       setStatusMessage(null)
@@ -187,7 +354,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       })()
       return
     }
-    if (item.type === 'toggle' && item.id === 'showContinueWatching') {
+    if (item.type === 'toggle' && item.id === 'preferAc3') {
+      const newValue = !preferAc3
+      setPreferAc3(newValue)
+      saveLocalSettings({ preferAc3: newValue })
+    } else if (item.type === 'toggle' && item.id === 'showContinueWatching') {
       const newValue = !showContinueWatching
       setShowContinueWatching(newValue)
       saveLocalSettings({ showContinueWatching: newValue })
@@ -212,7 +383,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setSelectFocusIndex(Math.max(0, selectedIdx))
       setExpandedSelect('language')
     }
-  }, [settings, saveSettingChange, showContinueWatching, pinSideMenu, t.recommendedSettingsApplied])
+  }, [settings, saveSettingChange, preferAc3, showContinueWatching, pinSideMenu, startSpeedtest, openMirrorModal, t.recommendedSettingsApplied])
 
   const handleActivateItem = useCallback(() => {
     const currentItem = columns[focusedCol]?.[focusedRow]
@@ -221,6 +392,45 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [columns, focusedCol, focusedRow, activateItem])
 
   const handlers = useMemo(() => {
+    if (speedtestOpen) {
+      const maxIndex = servers.length // 0..servers.length-1 are servers, servers.length is Retest
+      return {
+        onUp: () => setSpeedtestFocusIndex(prev => Math.max(0, prev - 1)),
+        onDown: () => setSpeedtestFocusIndex(prev => Math.min(maxIndex, prev + 1)),
+        onEnter: () => {
+          if (speedtestFocusIndex < servers.length) {
+            applySpeedtestServer(speedtestFocusIndex)
+          } else {
+            startSpeedtest()
+          }
+        },
+        onBack: closeSpeedtest
+      }
+    }
+    if (mirrorOpen) {
+      return {
+        onUp: () => {
+          mirrorInputRef.current?.blur()
+          setMirrorFocusIndex(prev => Math.max(0, prev - 1))
+        },
+        onDown: () => {
+          mirrorInputRef.current?.blur()
+          setMirrorFocusIndex(prev => Math.min(3, prev + 1))
+        },
+        onEnter: () => {
+          if (mirrorFocusIndex === 0) {
+            mirrorInputRef.current?.focus()
+          } else if (mirrorFocusIndex === 1) {
+            handleSaveMirror()
+          } else if (mirrorFocusIndex === 2) {
+            handleResetMirror()
+          } else {
+            closeMirrorModal()
+          }
+        },
+        onBack: closeMirrorModal
+      }
+    }
     if (expandedSelect) {
       const options = getSelectOptions(expandedSelect)
       return {
@@ -253,7 +463,26 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       onEnter: handleActivateItem,
       onBack: onNavigateToMenu
     }
-  }, [expandedSelect, focusedCol, focusedRow, columns, onNavigateToMenu, handleSelectOption, handleActivateItem])
+  }, [
+    speedtestOpen,
+    speedtestFocusIndex,
+    servers.length,
+    applySpeedtestServer,
+    startSpeedtest,
+    closeSpeedtest,
+    mirrorOpen,
+    mirrorFocusIndex,
+    handleSaveMirror,
+    handleResetMirror,
+    closeMirrorModal,
+    expandedSelect,
+    focusedCol,
+    focusedRow,
+    columns,
+    onNavigateToMenu,
+    handleSelectOption,
+    handleActivateItem
+  ])
 
   const loadingHandlers = useMemo(() => ({
     onLeft: onNavigateToMenu,
@@ -289,6 +518,16 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         }}
       >
         <span class="settings-item-label">{t[item.labelKey]}</span>
+        {item.type === 'toggle' && item.id === 'preferAc3' && (
+          <div class={`settings-toggle ${preferAc3 ? 'on' : 'off'}`}>
+            <div class="settings-toggle-track">
+              <div class="settings-toggle-thumb" />
+            </div>
+            <span class="settings-toggle-text">
+              {preferAc3 ? t.on : t.off}
+            </span>
+          </div>
+        )}
         {item.type === 'toggle' && item.id === 'showContinueWatching' && (
           <div class={`settings-toggle ${showContinueWatching ? 'on' : 'off'}`}>
             <div class="settings-toggle-track">
@@ -335,6 +574,9 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         )}
         {item.type === 'action' && (
           <div class="settings-select">
+            {item.id === 'apiMirror' && (
+              <span class="settings-select-value">{activeApiHost}</span>
+            )}
             <span class="settings-select-arrow">▶</span>
           </div>
         )}
@@ -391,6 +633,115 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                 {option.selected === 1 && <span class="settings-select-check">✓</span>}
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {speedtestOpen && (
+        <div class="settings-modal settings-speedtest-modal" role="dialog" aria-label={t.speedtestTitle}>
+          <h3 class="settings-modal-title">{t.speedtestTitle}</h3>
+          <div class="settings-speedtest-list">
+            {servers.map((server, index) => {
+              const result = speedtestResults[index]
+              const isFastest = Boolean(fastestResult && fastestResult.serverId === server.id)
+              const isFocused = speedtestFocusIndex === index
+              return (
+                <div
+                  key={server.id}
+                  class={`settings-speedtest-row ${isFocused ? 'focused' : ''} ${server.selected === 1 ? 'selected' : ''}`}
+                  onMouseEnter={() => setSpeedtestFocusIndex(index)}
+                  onClick={() => applySpeedtestServer(index)}
+                >
+                  <span class="settings-speedtest-name">
+                    {server.label}
+                    {server.selected === 1 && <span class="settings-speedtest-current"> ✓</span>}
+                    {isFastest && <span class="settings-speedtest-badge">{t.speedtestFastest}</span>}
+                  </span>
+                  <span class="settings-speedtest-metrics">
+                    {!result || result.status === 'pending'
+                      ? t.speedtestWaiting
+                      : result.status === 'running'
+                        ? t.speedtestTesting
+                        : result.status === 'done'
+                          ? `${result.latencyMs ?? 0} ms · ${(result.speedMbps ?? 0).toFixed(1)} Mbps`
+                          : t.speedtestError}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+          <div class="settings-modal-actions">
+            <button
+              type="button"
+              class={`settings-modal-button ${speedtestFocusIndex === servers.length ? 'focused' : ''}`}
+              disabled={speedtestRunning}
+              onMouseEnter={() => setSpeedtestFocusIndex(servers.length)}
+              onClick={startSpeedtest}
+            >
+              {t.speedtestRetest}
+            </button>
+          </div>
+          <p class="settings-modal-hint">{t.speedtestHint}</p>
+        </div>
+      )}
+
+      {mirrorOpen && (
+        <div class="settings-modal settings-mirror-modal" role="dialog" aria-label={t.apiMirror}>
+          <h3 class="settings-modal-title">{t.apiMirror}</h3>
+          <p class="settings-mirror-active">{t.apiMirrorActive.replace('{host}', activeApiHost)}</p>
+          <div
+            class={`settings-mirror-input-wrap ${mirrorFocusIndex === 0 ? 'focused' : ''}`}
+            onMouseEnter={() => setMirrorFocusIndex(0)}
+            onClick={() => {
+              setMirrorFocusIndex(0)
+              mirrorInputRef.current?.focus()
+            }}
+          >
+            <input
+              ref={mirrorInputRef}
+              type="url"
+              class="settings-mirror-input"
+              value={mirrorDraft}
+              placeholder={t.apiMirrorPlaceholder}
+              onInput={(e) => {
+                setMirrorDraft((e.target as HTMLInputElement).value)
+                setMirrorError(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.keyCode === 13) {
+                  e.preventDefault()
+                  mirrorInputRef.current?.blur()
+                  setMirrorFocusIndex(1)
+                }
+              }}
+            />
+          </div>
+          {mirrorError && <p class="settings-mirror-error" role="alert">{mirrorError}</p>}
+          <div class="settings-mirror-buttons">
+            <button
+              type="button"
+              class={`settings-modal-button ${mirrorFocusIndex === 1 ? 'focused' : ''}`}
+              onMouseEnter={() => setMirrorFocusIndex(1)}
+              onClick={handleSaveMirror}
+            >
+              {t.apiMirrorSave}
+            </button>
+            <button
+              type="button"
+              class={`settings-modal-button ${mirrorFocusIndex === 2 ? 'focused' : ''}`}
+              onMouseEnter={() => setMirrorFocusIndex(2)}
+              onClick={handleResetMirror}
+            >
+              {t.apiMirrorReset}
+            </button>
+            <button
+              type="button"
+              class={`settings-modal-button ${mirrorFocusIndex === 3 ? 'focused' : ''}`}
+              onMouseEnter={() => setMirrorFocusIndex(3)}
+              onClick={closeMirrorModal}
+            >
+              {t.cancel}
+            </button>
           </div>
         </div>
       )}

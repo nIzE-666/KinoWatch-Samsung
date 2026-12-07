@@ -1,20 +1,52 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks'
 import type { PlaybackProgressTarget, PlayerProps } from './PlayerScreen'
-import { getMediaLinks, type Subtitle, type VideoFile } from '../api/kinopub'
+import {
+  getDeviceInfo,
+  getMediaLinks,
+  updateDeviceSettings,
+  type DeviceInfo,
+  type Subtitle,
+  type UpdateSettingsParams,
+  type VideoFile
+} from '../api/kinopub'
+import { invalidateCache } from '../api/cache'
 import { extractAvplayErrorCode, SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
 import { streamCandidates } from '../tizen/streamCandidates'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import { loadSubtitleCues, subtitleAt, type SubtitleCue } from '../tizen/subtitleCues'
 import { getAvailableQualities, getStreamUrl, withHlsAudioIndex } from '../platform/media'
-import { findSubtitleIndex, getAudioTrackName, getSavedSubtitlePreference, saveAudioPreference, saveSubtitlePreference } from '../storage'
+import {
+  findSubtitleIndex,
+  getAudioTrackName,
+  getLocalSettings,
+  getSavedDisplayModePreference,
+  getSavedSubtitlePreference,
+  isDisplayMode,
+  saveAudioPreference,
+  saveDisplayModePreference,
+  saveLocalSettings,
+  saveSubtitlePreference,
+  type DisplayMode,
+  type SubtitleBackground,
+  type SubtitlePosition,
+  type SubtitleSize
+} from '../storage'
 import { sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
 import '../styles/player.css'
 import '../styles/samsung-player.css'
 
-type Panel = 'quality' | 'audio' | 'subtitles' | 'episodes'
-interface Choice { label: string; apply: () => void }
+type Panel = 'quality' | 'audio' | 'subtitles' | 'episodes' | 'settings'
+interface Choice {
+  id?: string
+  label: string
+  hint?: string
+  active?: boolean
+  keepOpen?: boolean
+  disabled?: boolean
+  apply: () => void
+}
 interface EpisodeChoice extends Choice { seasonNumber: number; episodeNumber: number }
 
 const SEEK_DEBOUNCE_MS = 450
@@ -22,6 +54,42 @@ const MAX_RECOVERY_ATTEMPTS = 2
 const STABLE_PLAYBACK_TICKS_FOR_RESET = 5
 const BUFFER_THROTTLE_MS = 200
 const BUFFER_THROTTLE_STEP = 5
+const SUBTITLE_SHIFT_STEP = 0.5
+const SUBTITLE_SHIFT_MIN = -30
+const SUBTITLE_SHIFT_MAX = 30
+const TRANSIENT_NOTICE_MS = 3000
+
+const SUBTITLE_SIZES: SubtitleSize[] = ['small', 'medium', 'large', 'xlarge']
+const SUBTITLE_BACKGROUNDS: SubtitleBackground[] = ['translucent', 'solid', 'none']
+const SUBTITLE_POSITIONS: SubtitlePosition[] = ['bottom', 'lower', 'raised']
+
+function resolveInitialDisplayMode(itemId?: number): DisplayMode {
+  const saved = itemId ? getSavedDisplayModePreference(itemId) : null
+  if (saved) return saved
+  const local = getLocalSettings().displayMode
+  return isDisplayMode(local) ? local : 'letterbox'
+}
+
+function resolveSubtitleSize(): SubtitleSize {
+  const value = getLocalSettings().subtitleSize
+  return value && SUBTITLE_SIZES.includes(value) ? value : 'medium'
+}
+
+function resolveSubtitleBackground(): SubtitleBackground {
+  const value = getLocalSettings().subtitleBackground
+  return value && SUBTITLE_BACKGROUNDS.includes(value) ? value : 'translucent'
+}
+
+function resolveSubtitlePosition(): SubtitlePosition {
+  const value = getLocalSettings().subtitlePosition
+  return value && SUBTITLE_POSITIONS.includes(value) ? value : 'bottom'
+}
+
+function formatSubtitleShift(shift: number, secondShort: string): string {
+  if (shift === 0) return `0.0 ${secondShort}`
+  const sign = shift > 0 ? '+' : '\u2212'
+  return `${sign}${Math.abs(shift).toFixed(1)} ${secondShort}`
+}
 
 const RECOVERABLE_ERROR_CODES = new Set([
   'PLAYER_ERROR_CONNECTION_FAILED',
@@ -97,7 +165,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const stableSeconds = useRef(0)
   const selectedQuality = useRef(props.initialQuality || '')
   const cues = useRef<SubtitleCue[]>([])
-  const cueShift = useRef(0)
+  const baseCueShift = useRef(0)
+  const userCueShiftRef = useRef(0)
   const subtitleAbort = useRef<AbortController | null>(null)
   const nativeSubtitle = useRef<number | null>(null)
   const subtitleRestoredForEpisode = useRef(false)
@@ -111,6 +180,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const lastBufferPercent = useRef(0)
   const lastBufferUpdateAt = useRef(0)
   const recoverRef = useRef<(message: string, pausedOverride?: boolean) => void>(() => {})
+  const noticeTimerRef = useRef(0)
+  const deviceInfoSeq = useRef(0)
+  const deviceSavingRef = useRef(false)
 
   const [currentTime, setCurrentTime] = useState(props.startTime || 0)
   const [duration, setDuration] = useState(0)
@@ -121,7 +193,18 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const [bufferPercent, setBufferPercent] = useState(0)
   const [live, setLive] = useState(false)
   const [tracks, setTracks] = useState<AVPlayTrack[]>([])
+  const [availableFiles, setAvailableFiles] = useState<VideoFile[]>(() => props.files || [])
   const [subtitle, setSubtitle] = useState('')
+  const [userCueShift, setUserCueShift] = useState(0)
+  const [subtitleSize, setSubtitleSize] = useState<SubtitleSize>(resolveSubtitleSize)
+  const [subtitleBackground, setSubtitleBackground] = useState<SubtitleBackground>(resolveSubtitleBackground)
+  const [subtitlePosition, setSubtitlePosition] = useState<SubtitlePosition>(resolveSubtitlePosition)
+  const [displayMode, setDisplayModeState] = useState<DisplayMode>(() => resolveInitialDisplayMode(props.itemId))
+  const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null)
+  const [deviceInfoLoading, setDeviceInfoLoading] = useState(false)
+  const [deviceInfoError, setDeviceInfoError] = useState(false)
+  const [deviceSaving, setDeviceSaving] = useState(false)
+  const [settingsReloadTick, setSettingsReloadTick] = useState(0)
   const [visible, setVisible] = useState(true)
   const [toolbar, setToolbar] = useState(false)
   const [buttonIndex, setButtonIndex] = useState(0)
@@ -134,10 +217,26 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
+  const clearNoticeTimer = useCallback(() => {
+    window.clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = 0
+  }, [])
+
+  const showTransientNotice = useCallback((message: string, durationMs = TRANSIENT_NOTICE_MS) => {
+    clearNoticeTimer()
+    setNotice(message)
+    setVisible(true)
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = 0
+      setNotice(null)
+    }, durationMs)
+  }, [clearNoticeTimer])
+
   const reportError = useCallback((err: unknown) => {
+    clearNoticeTimer()
     setNotice(err instanceof Error ? err.message : tRef.current.playerSettingError)
     setVisible(true)
-  }, [])
+  }, [clearNoticeTimer])
 
   const clearPendingSeek = useCallback(() => {
     window.clearTimeout(seekTimer.current)
@@ -168,11 +267,18 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     latest.current.onBack()
   }, [clearPendingSeek, flush])
 
-  const reload = useCallback(async (url: string, position: number, paused = !playing.current, refresh = false) => {
+  const reload = useCallback(async (
+    url: string,
+    position: number,
+    paused = !playing.current,
+    refresh = false,
+    initialNotice: string | null = null
+  ) => {
     const player = session.current
     if (!player) return
     const sequence = ++loadSequence.current
     clearPendingSeek()
+    clearNoticeTimer()
     window.clearTimeout(recoveryTimer.current)
     refreshAbort.current?.abort()
     stream.current = url
@@ -180,7 +286,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     restoreFailed.current = false
     stableSeconds.current = 0
     setError(null)
-    setNotice(null)
+    setNotice(initialNotice)
+    if (initialNotice) setVisible(true)
     lastBufferBusy.current = true
     setBuffering(true)
     loading.current = true
@@ -193,13 +300,20 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         if (sequence !== loadSequence.current) return
         if (links.files.length) {
           resolvedFiles.current = links.files
+          setAvailableFiles(links.files)
+          const refreshedQualities = getAvailableQualities(links.files)
+          if (selectedQuality.current && !refreshedQualities.includes(selectedQuality.current) && refreshedQualities[0]) {
+            selectedQuality.current = refreshedQualities[0]
+            setQuality(refreshedQualities[0])
+          }
           url = getStreamUrl(links.files, selectedQuality.current, latest.current.streamingType) || url
         }
       } catch { /* A temporary API failure can still be retried with the existing link. */ }
       finally { window.clearTimeout(timer) }
     }
     if (sequence !== loadSequence.current) return
-    const options = streamCandidates(url, resolvedFiles.current, selectedQuality.current, audioSelection.current)
+    const preferAc3 = Boolean(getLocalSettings().preferAc3)
+    const options = streamCandidates(url, resolvedFiles.current, selectedQuality.current, audioSelection.current, preferAc3)
     if (!options.length) {
       loading.current = false
       lastBufferBusy.current = false
@@ -263,7 +377,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setVisible(true)
       }
     }
-  }, [clearPendingSeek, reportError])
+  }, [clearPendingSeek, clearNoticeTimer, reportError])
 
   const recoverConnection = useCallback((message: string, pausedOverride?: boolean) => {
     if (loading.current) return // Preparation failures are handled by format fallback.
@@ -317,13 +431,19 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     lastDisplayedSecond.current = -1
     audioSelection.current = props.initialAudioIndex || 0
     resolvedFiles.current = props.files || []
+    setAvailableFiles(props.files || [])
     recoveryAttempts.current = 0
     stableSeconds.current = 0
     selectedQuality.current = props.initialQuality || ''
     cues.current = []
+    baseCueShift.current = 0
+    userCueShiftRef.current = 0
     nativeSubtitle.current = null
     subtitleRestoredForEpisode.current = false
+    const initialMode = resolveInitialDisplayMode(props.itemId)
+    setDisplayModeState(initialMode)
     clearPendingSeek()
+    clearNoticeTimer()
     lastBufferBusy.current = true
     lastBufferPercent.current = 0
     lastBufferUpdateAt.current = 0
@@ -331,6 +451,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     setQuality(props.initialQuality || '')
     setAudioIndex(audioSelection.current)
     setSubtitleIndex(-1)
+    setUserCueShift(0)
     setSubtitle('')
     setPanel(null)
     setTracks([])
@@ -362,7 +483,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
             void getMediaLinks(latest.current.nextEpisodeMediaId).catch(() => {})
           }
         }
-        setSubtitle(subtitleAt(cues.current, seconds - cueShift.current))
+        setSubtitle(subtitleAt(cues.current, seconds - (baseCueShift.current + userCueShiftRef.current)))
       },
       onBuffering: (busy, percent) => {
         const now = Date.now()
@@ -396,6 +517,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       onWarning: message => { setNotice(message); setVisible(true) }
     })
     session.current = player
+    player.setDisplayMode(initialMode)
     void reload(props.url, props.startTime || 0, false)
     const lifecycle = () => {
       if (document.hidden) {
@@ -426,7 +548,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     window.addEventListener('pagehide', flushSession)
     return () => {
       loadSequence.current++
+      deviceInfoSeq.current++
       clearPendingSeek()
+      clearNoticeTimer()
       window.clearTimeout(recoveryTimer.current)
       refreshAbort.current?.abort()
       if (!skipCleanupFlush.current) {
@@ -441,7 +565,33 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       document.body.classList.remove('avplay-active')
       document.documentElement.classList.remove('avplay-active')
     }
-  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flushWithTarget, recoverConnection, clearPendingSeek])
+  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flushWithTarget, recoverConnection, clearPendingSeek, clearNoticeTimer])
+
+  useEffect(() => {
+    if (panel !== 'settings') {
+      deviceInfoSeq.current += 1
+      setDeviceInfoLoading(false)
+      return
+    }
+    const seq = ++deviceInfoSeq.current
+    setDeviceInfoLoading(true)
+    setDeviceInfoError(false)
+    void getDeviceInfo().then(
+      info => {
+        if (seq !== deviceInfoSeq.current) return
+        setDeviceInfo(info)
+        setDeviceInfoLoading(false)
+      },
+      () => {
+        if (seq !== deviceInfoSeq.current) return
+        setDeviceInfoLoading(false)
+        setDeviceInfoError(true)
+      }
+    )
+    return () => {
+      deviceInfoSeq.current += 1
+    }
+  }, [panel, settingsReloadTick])
 
   useEffect(() => {
     if (!visible || panel || toolbar || !isPlaying || error || buffering) return
@@ -527,11 +677,123 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     } catch (toggleError) { reportError(toggleError) }
   }
 
-  const qualities = useMemo(() => getAvailableQualities(props.files), [props.files])
+  const qualities = useMemo(() => getAvailableQualities(availableFiles), [availableFiles])
   const externalSubs = useMemo(() => sortSubtitleTracks((props.subtitles || []).filter(sub => !!sub.url)), [props.subtitles])
   const nativeSubs = tracks.filter(track => track.type === 'TEXT')
   const nativeAudios = tracks.filter(track => track.type === 'AUDIO')
   const audios = props.audios || []
+  const activeExternalSubtitle = subtitleIndex >= 0 && subtitleIndex < externalSubs.length
+
+  const displayModeLabel = (mode: DisplayMode): string => (
+    mode === 'fullscreen'
+      ? t.displayModeFullscreen
+      : mode === 'auto'
+        ? t.displayModeAuto
+        : t.displayModeLetterbox
+  )
+
+  const subtitleSizeLabel = (size: SubtitleSize): string => (
+    size === 'small'
+      ? t.subtitleSizeSmall
+      : size === 'large'
+        ? t.subtitleSizeLarge
+        : size === 'xlarge'
+          ? t.subtitleSizeXlarge
+          : t.subtitleSizeMedium
+  )
+
+  const subtitleBgLabel = (bg: SubtitleBackground): string => (
+    bg === 'solid'
+      ? t.subtitleBgSolid
+      : bg === 'none'
+        ? t.subtitleBgNone
+        : t.subtitleBgTranslucent
+  )
+
+  const subtitlePosLabel = (pos: SubtitlePosition): string => (
+    pos === 'lower'
+      ? t.subtitlePosLower
+      : pos === 'raised'
+        ? t.subtitlePosRaised
+        : t.subtitlePosBottom
+  )
+
+  const chooseDisplayMode = (mode: DisplayMode) => {
+    setDisplayModeState(mode)
+    saveLocalSettings({ displayMode: mode })
+    if (latest.current.itemId) {
+      saveDisplayModePreference(latest.current.itemId, mode)
+    }
+    const applied = session.current?.setDisplayMode(mode)
+    const label = displayModeLabel(mode)
+    showTransientNotice(
+      applied === false
+        ? `${t.displayMode}: ${label} (${t.playerDisplayModeNextReload})`
+        : `${t.displayMode}: ${label}`
+    )
+  }
+
+  const applyDeviceSettingChange = (
+    patch: UpdateSettingsParams,
+    optimistic: (prev: DeviceInfo) => DeviceInfo
+  ) => {
+    if (!deviceInfo || deviceSavingRef.current) return
+    deviceSavingRef.current = true
+    setDeviceSaving(true)
+    const targetId = deviceInfo.id
+    const resumeAt = time.current
+    const keepPaused = !playing.current
+    void (async () => {
+      try {
+        await updateDeviceSettings(targetId, patch)
+        invalidateCache('device:info')
+        invalidateCache('media-links:')
+        setDeviceInfo(prev => (prev ? optimistic(prev) : prev))
+        setPanel(null)
+        flush()
+        void reload(stream.current, resumeAt, keepPaused, true, tRef.current.playerSettingsApplying)
+      } catch (err) {
+        reportError(err)
+      } finally {
+        deviceSavingRef.current = false
+        setDeviceSaving(false)
+      }
+    })()
+  }
+
+  const adjustSubtitleShift = (delta: number) => {
+    const next = Math.max(
+      SUBTITLE_SHIFT_MIN,
+      Math.min(SUBTITLE_SHIFT_MAX, Math.round((userCueShiftRef.current + delta) * 10) / 10)
+    )
+    userCueShiftRef.current = next
+    setUserCueShift(next)
+    setSubtitle(subtitleAt(cues.current, time.current - (baseCueShift.current + next)))
+  }
+
+  const resetSubtitleShift = () => {
+    userCueShiftRef.current = 0
+    setUserCueShift(0)
+    setSubtitle(subtitleAt(cues.current, time.current - baseCueShift.current))
+  }
+
+  const cycleSubtitleSize = () => {
+    const next = SUBTITLE_SIZES[(SUBTITLE_SIZES.indexOf(subtitleSize) + 1) % SUBTITLE_SIZES.length]
+    setSubtitleSize(next)
+    saveLocalSettings({ subtitleSize: next })
+  }
+
+  const cycleSubtitleBackground = () => {
+    const next = SUBTITLE_BACKGROUNDS[(SUBTITLE_BACKGROUNDS.indexOf(subtitleBackground) + 1) % SUBTITLE_BACKGROUNDS.length]
+    setSubtitleBackground(next)
+    saveLocalSettings({ subtitleBackground: next })
+  }
+
+  const cycleSubtitlePosition = () => {
+    const next = SUBTITLE_POSITIONS[(SUBTITLE_POSITIONS.indexOf(subtitlePosition) + 1) % SUBTITLE_POSITIONS.length]
+    setSubtitlePosition(next)
+    saveLocalSettings({ subtitlePosition: next })
+  }
 
   const chooseQuality = (selected: string) => {
     let url = getStreamUrl(resolvedFiles.current, selected, props.streamingType, { preferClassicHls: props.streamingType !== 'hls4' })
@@ -588,8 +850,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           const loaded = await loadSubtitleCues(external.url, abort.signal)
           if (abort.signal.aborted) return
           cues.current = loaded
-          cueShift.current = external.shift || 0
+          baseCueShift.current = external.shift || 0
           setSubtitleIndex(index)
+          setSubtitle(subtitleAt(loaded, time.current - (baseCueShift.current + userCueShiftRef.current)))
           setNotice(null)
           if (persist && latest.current.itemId) {
             saveSubtitlePreference(latest.current.itemId, {
@@ -639,14 +902,179 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     return list
   }, [])
 
+  const settingsChoices: Choice[] = [
+    {
+      id: 'display-letterbox',
+      label: `${t.displayMode}: ${t.displayModeLetterbox}`,
+      active: displayMode === 'letterbox',
+      keepOpen: true,
+      apply: () => chooseDisplayMode('letterbox')
+    },
+    {
+      id: 'display-fullscreen',
+      label: `${t.displayMode}: ${t.displayModeFullscreen}`,
+      active: displayMode === 'fullscreen',
+      keepOpen: true,
+      apply: () => chooseDisplayMode('fullscreen')
+    },
+    {
+      id: 'display-auto',
+      label: `${t.displayMode}: ${t.displayModeAuto}`,
+      active: displayMode === 'auto',
+      keepOpen: true,
+      apply: () => chooseDisplayMode('auto')
+    },
+    ...(deviceInfoLoading
+      ? [{
+          id: 'device-loading',
+          label: t.playerSettingsLoading,
+          disabled: true,
+          keepOpen: true,
+          apply: () => {}
+        }]
+      : deviceInfoError
+        ? [{
+            id: 'device-error',
+            label: t.playerSettingsLoadError,
+            keepOpen: true,
+            apply: () => setSettingsReloadTick(n => n + 1)
+          }]
+        : deviceInfo
+          ? [
+              {
+                id: 'flag-4k',
+                label: `${t.support4k}: ${deviceInfo.settings.support4k ? t.on : t.off}`,
+                active: Boolean(deviceInfo.settings.support4k),
+                keepOpen: true,
+                disabled: deviceSaving,
+                apply: () => {
+                  const next = deviceInfo.settings.support4k ? 0 : 1
+                  applyDeviceSettingChange(
+                    { support4k: next },
+                    prev => ({ ...prev, settings: { ...prev.settings, support4k: next } })
+                  )
+                }
+              },
+              {
+                id: 'flag-hevc',
+                label: `${t.supportHevc}: ${deviceInfo.settings.supportHevc ? t.on : t.off}`,
+                hint: t.playerHevcHint,
+                active: Boolean(deviceInfo.settings.supportHevc),
+                keepOpen: true,
+                disabled: deviceSaving,
+                apply: () => {
+                  const next = deviceInfo.settings.supportHevc ? 0 : 1
+                  applyDeviceSettingChange(
+                    { supportHevc: next },
+                    prev => ({ ...prev, settings: { ...prev.settings, supportHevc: next } })
+                  )
+                }
+              },
+              {
+                id: 'flag-hdr',
+                label: `${t.supportHdr}: ${deviceInfo.settings.supportHdr ? t.on : t.off}`,
+                active: Boolean(deviceInfo.settings.supportHdr),
+                keepOpen: true,
+                disabled: deviceSaving,
+                apply: () => {
+                  const next = deviceInfo.settings.supportHdr ? 0 : 1
+                  applyDeviceSettingChange(
+                    { supportHdr: next },
+                    prev => ({ ...prev, settings: { ...prev.settings, supportHdr: next } })
+                  )
+                }
+              },
+              ...deviceInfo.settings.serverLocation.map(server => ({
+                id: `server-${server.id}`,
+                label: `${t.server}: ${server.label}`,
+                active: server.selected === 1,
+                keepOpen: true,
+                disabled: deviceSaving,
+                apply: () => {
+                  if (server.selected === 1) {
+                    setPanel(null)
+                    return
+                  }
+                  applyDeviceSettingChange(
+                    { serverLocation: server.id },
+                    prev => ({
+                      ...prev,
+                      settings: {
+                        ...prev.settings,
+                        serverLocation: prev.settings.serverLocation.map(opt => ({
+                          ...opt,
+                          selected: opt.id === server.id ? 1 : 0
+                        }))
+                      }
+                    })
+                  )
+                }
+              }))
+            ]
+          : [])
+  ]
+
   const choices: Record<Panel, Choice[]> = {
-    quality: qualities.map(value => ({ label: value, apply: () => chooseQuality(value) })),
+    quality: qualities.map(value => ({ id: `q-${value}`, label: value, active: value === quality, apply: () => chooseQuality(value) })),
     audio: (audios.length ? audios.map(getAudioTrackName) : nativeAudios.map(trackLabel))
-      .map((label, index) => ({ label, apply: () => chooseAudio(index) })),
-    subtitles: [{ label: t.subtitlesOff, apply: () => void chooseSubtitle(-1) },
-      ...externalSubs.map((sub, index) => ({ label: subtitleLanguageLabel(sub.lang, sub.forced), apply: () => void chooseSubtitle(index) })),
-      ...nativeSubs.map((track, index) => ({ label: trackLabel(track), apply: () => void chooseSubtitle(externalSubs.length + index) }))],
-    episodes: episodeChoices
+      .map((label, index) => ({ id: `a-${index}`, label, active: index === audioIndex, apply: () => chooseAudio(index) })),
+    subtitles: [
+      { id: 'sub-off', label: t.subtitlesOff, active: subtitleIndex === -1, apply: () => void chooseSubtitle(-1) },
+      ...externalSubs.map((sub, index) => ({
+        id: `sub-ext-${index}`,
+        label: subtitleLanguageLabel(sub.lang, sub.forced),
+        active: subtitleIndex === index,
+        apply: () => void chooseSubtitle(index)
+      })),
+      ...nativeSubs.map((track, index) => ({
+        id: `sub-nat-${track.index}`,
+        label: trackLabel(track),
+        active: subtitleIndex === externalSubs.length + index,
+        apply: () => void chooseSubtitle(externalSubs.length + index)
+      })),
+      ...(activeExternalSubtitle
+        ? [
+            {
+              id: 'sub-shift-minus',
+              label: t.subtitleShiftMinus,
+              keepOpen: true,
+              apply: () => adjustSubtitleShift(-SUBTITLE_SHIFT_STEP)
+            },
+            {
+              id: 'sub-shift-plus',
+              label: t.subtitleShiftPlus,
+              keepOpen: true,
+              apply: () => adjustSubtitleShift(SUBTITLE_SHIFT_STEP)
+            },
+            {
+              id: 'sub-shift-reset',
+              label: t.subtitleShiftReset.replace('{shift}', formatSubtitleShift(userCueShift, t.secondShort)),
+              keepOpen: true,
+              apply: () => resetSubtitleShift()
+            }
+          ]
+        : []),
+      {
+        id: 'sub-style-size',
+        label: `${t.subtitleSize}: ${subtitleSizeLabel(subtitleSize)}`,
+        keepOpen: true,
+        apply: cycleSubtitleSize
+      },
+      {
+        id: 'sub-style-bg',
+        label: `${t.subtitleBg}: ${subtitleBgLabel(subtitleBackground)}`,
+        keepOpen: true,
+        apply: cycleSubtitleBackground
+      },
+      {
+        id: 'sub-style-pos',
+        label: `${t.subtitlePos}: ${subtitlePosLabel(subtitlePosition)}`,
+        keepOpen: true,
+        apply: cycleSubtitlePosition
+      }
+    ],
+    episodes: episodeChoices,
+    settings: settingsChoices
   }
   const openPanel = (target: Panel) => {
     if (!choices[target].length) { setNotice(t.playerNoOptions); setVisible(true); return }
@@ -663,25 +1091,40 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         && choice.episodeNumber === props.episode
       )
       nextIndex = Math.max(0, currentEpisodeIdx)
+    } else if (target === 'settings') {
+      nextIndex = displayMode === 'fullscreen' ? 1 : displayMode === 'auto' ? 2 : 0
     }
     setChoiceIndex(nextIndex)
     setPanel(target)
     setVisible(true)
   }
   const buttons: Choice[] = [
-    { label: isPlaying ? `Ⅱ ${t.pause}` : `▶ ${t.play}`, apply: toggle },
-    { label: `1 · ${quality || t.quality}`, apply: () => openPanel('quality') },
-    { label: `2 · ${t.audio}`, apply: () => openPanel('audio') },
-    { label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
-    ...(choices.episodes.length ? [{ label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
-    ...(props.onPlayPreviousEpisode ? [{ label: `◀ ${t.previousEpisode}`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayPreviousEpisode?.() } }] : []),
-    ...(props.onPlayNextEpisode ? [{ label: `${t.nextEpisode} ▶`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayNextEpisode?.() } }] : [])
+    { id: 'btn-play', label: isPlaying ? `Ⅱ ${t.pause}` : `▶ ${t.play}`, apply: toggle },
+    { id: 'btn-quality', label: `1 · ${quality || t.quality}`, apply: () => openPanel('quality') },
+    { id: 'btn-audio', label: `2 · ${t.audio}`, apply: () => openPanel('audio') },
+    { id: 'btn-subtitles', label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
+    ...(choices.episodes.length ? [{ id: 'btn-episodes', label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
+    { id: 'btn-settings', label: `5 · ${t.playerSettings}`, apply: () => openPanel('settings') },
+    ...(props.onPlayPreviousEpisode ? [{ id: 'btn-prev', label: `◀ ${t.previousEpisode}`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayPreviousEpisode?.() } }] : []),
+    ...(props.onPlayNextEpisode ? [{ id: 'btn-next', label: `${t.nextEpisode} ▶`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayNextEpisode?.() } }] : [])
   ]
   const safeButtonIndex = Math.min(buttonIndex, Math.max(0, buttons.length - 1))
+  const activePanelLength = panel ? choices[panel].length : 0
 
   useEffect(() => {
     setButtonIndex(prev => Math.min(prev, Math.max(0, buttons.length - 1)))
   }, [buttons.length])
+
+  useEffect(() => {
+    if (!panel || activePanelLength <= 0) return
+    setChoiceIndex(prev => Math.min(prev, activePanelLength - 1))
+  }, [panel, activePanelLength])
+
+  const activatePanelChoice = (choice?: Choice) => {
+    if (!choice || choice.disabled) return
+    choice.apply()
+    if (!choice.keepOpen) setPanel(null)
+  }
 
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {})
   keydownRef.current = (event: KeyboardEvent) => {
@@ -693,6 +1136,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     else if (key === KEY_CODES.GREEN || key === 50) openPanel('audio')
     else if (key === KEY_CODES.YELLOW || key === 51) openPanel('subtitles')
     else if (key === KEY_CODES.BLUE || key === 52) openPanel('episodes')
+    else if (key === 53) openPanel('settings')
     else if (key === KEY_CODES.PLAY_PAUSE || key === KEY_CODES.TIZEN_PLAY_PAUSE || key === 32) toggle()
     else if (key === KEY_CODES.PLAY) {
       if (restoreFailed.current) {
@@ -708,8 +1152,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     else if (key === KEY_CODES.FAST_FORWARD) seek(30)
     else if (panel) {
       if (key === KEY_CODES.UP) setChoiceIndex(Math.max(0, choiceIndex - 1))
-      else if (key === KEY_CODES.DOWN) setChoiceIndex(Math.min(choices[panel].length - 1, choiceIndex + 1))
-      else if (key === KEY_CODES.ENTER) { choices[panel][choiceIndex]?.apply(); setPanel(null) }
+      else if (key === KEY_CODES.DOWN) setChoiceIndex(Math.min(Math.max(0, choices[panel].length - 1), choiceIndex + 1))
+      else if (key === KEY_CODES.ENTER) activatePanelChoice(choices[panel][choiceIndex])
       else return
     } else if (key === KEY_CODES.UP) { setVisible(true); setToolbar(true); setButtonIndex(0) }
     else if (key === KEY_CODES.DOWN) { setToolbar(false); setVisible(false) }
@@ -741,11 +1185,21 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const endsAtText = !live && duration > 0
     ? t.playerEndsAt.replace('{time}', formatClockTime(new Date(clockNow + Math.max(0, duration - currentTime) * 1000)))
     : null
+  const panelTitleKey = panel === 'quality'
+    ? 'quality'
+    : panel === 'audio'
+      ? 'audio'
+      : panel === 'subtitles'
+        ? 'subtitles'
+        : panel === 'episodes'
+          ? 'episodes'
+          : 'playerSettings'
+  const subtitleClass = `samsung-subtitle samsung-subtitle-size-${subtitleSize} samsung-subtitle-bg-${subtitleBackground} samsung-subtitle-pos-${subtitlePosition}`
 
   return <div class="player-screen samsung-player">
     <object class="samsung-video" type="application/avplayer" aria-label="Samsung AVPlay" />
     {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />{t.loading} {bufferPercent}%</div>}
-    {subtitle && <div class="samsung-subtitle">{subtitle}</div>}
+    {subtitle && <div class={subtitleClass}><span class="samsung-subtitle-text">{subtitle}</span></div>}
     {(visible || error || notice) && <div class="player-overlay">
       <div class="player-top">
         <h1 class="player-title">{props.title}</h1>
@@ -764,12 +1218,28 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         )}
         <div class="player-progress-bar"><div class="player-progress-current" style={{ width: `${duration > 0 ? Math.min(100, currentTime / duration * 100) : 0}%` }} /></div>
         <div class="player-time"><span>{formatTime(currentTime)}</span><span>{live ? 'LIVE' : formatTime(duration)}</span></div>
-        <div class="samsung-controls">{buttons.map((button, index) => <button type="button" class={toolbar && index === safeButtonIndex ? 'focused' : ''} onClick={button.apply} key={button.label}>{button.label}</button>)}</div>
+        <div class="samsung-controls">{buttons.map((button, index) => <button type="button" class={toolbar && index === safeButtonIndex ? 'focused' : ''} onClick={button.apply} key={button.id || button.label}>{button.label}</button>)}</div>
         <p class="samsung-help">{t.playerRemoteHelp}</p>
       </div>
     </div>}
-    {panel && <div class="player-panel"><h2 class="player-panel-title">{t[panel === 'quality' ? 'quality' : panel === 'audio' ? 'audio' : panel === 'subtitles' ? 'subtitles' : 'episodes']}</h2>
-      <div class="player-panel-list">{choices[panel].map((choice, index) => <button type="button" key={`${index}-${choice.label}`} class={`player-panel-item${index === choiceIndex ? ' selected focused' : ''}`} onClick={() => { choice.apply(); setPanel(null) }}>{choice.label}</button>)}</div>
+    {panel && <div class={`player-panel${panel === 'settings' ? ' samsung-settings-panel' : ''}`}><h2 class="player-panel-title">{t[panelTitleKey]}</h2>
+      <div class="player-panel-list">{choices[panel].map((choice, index) => (
+        <button
+          type="button"
+          key={choice.id || `${index}-${choice.label}`}
+          class={`player-panel-item${index === choiceIndex ? ' selected focused' : ''}${choice.active ? ' is-active-option' : ''}${choice.disabled ? ' player-panel-item-muted' : ''}`}
+          disabled={choice.disabled}
+          onClick={() => { setChoiceIndex(index); activatePanelChoice(choice) }}
+        >
+          <span class="samsung-panel-item-body">
+            <span class="samsung-panel-item-row">
+              <span class="samsung-panel-item-label">{choice.label}</span>
+              {choice.active && <span class="samsung-panel-item-check" aria-hidden="true">✓</span>}
+            </span>
+            {choice.hint && <span class="samsung-panel-item-hint">{choice.hint}</span>}
+          </span>
+        </button>
+      ))}</div>
     </div>}
   </div>
 }

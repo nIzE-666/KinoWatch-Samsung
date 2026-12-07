@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preac
 import { SamsungPlaybackScreen } from '../../src/screens/SamsungPlaybackScreen'
 import { I18nProvider } from '../../src/i18n'
 import { getMediaLinks } from '../../src/api/kinopub'
+import { saveLocalSettings } from '../../src/storage'
 
 vi.mock('../../src/api/kinopub', () => ({ getMediaLinks: vi.fn() }))
 vi.mock('../../src/screens/SamsungPlayerScreen', () => ({
@@ -24,6 +25,7 @@ describe('Samsung MP4 compatibility player', () => {
     onBack={onBack} /></I18nProvider>)
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
     vi.useFakeTimers({ shouldAdvanceTime: true })
     vi.stubGlobal('webapis', { avplay: { open } })
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
@@ -119,5 +121,27 @@ describe('Samsung MP4 compatibility player', () => {
     expect(liveEl).not.toBeNull()
     expect(liveEl?.getAttribute('data-live-player')).toBe('https://edge.test/live.m3u8')
     expect(liveEl?.textContent).toBe('Match TV')
+  })
+
+  it('appends ac3default=1 to native HLS URL only when preferAc3 is enabled', () => {
+    const { unmount } = render(<I18nProvider><SamsungPlaybackScreen
+      url={hlsAndMp4Files[0].url.hls}
+      files={hlsAndMp4Files}
+      initialQuality="720p"
+      title="Test"
+      onBack={onBack}
+    /></I18nProvider>)
+    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/720.m3u8')
+    unmount()
+
+    saveLocalSettings({ preferAc3: true })
+    render(<I18nProvider><SamsungPlaybackScreen
+      url={hlsAndMp4Files[0].url.hls}
+      files={hlsAndMp4Files}
+      initialQuality="720p"
+      title="Test"
+      onBack={onBack}
+    /></I18nProvider>)
+    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/720.m3u8?ac3default=1')
   })
 })

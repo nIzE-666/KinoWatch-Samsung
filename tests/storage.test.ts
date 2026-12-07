@@ -1,5 +1,19 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { saveTokens, getTokens, clearTokens, isAuthenticated, Tokens, saveLocalPlaybackProgress, getLocalPlaybackProgress } from '../src/storage'
+import {
+  saveTokens,
+  getTokens,
+  clearTokens,
+  isAuthenticated,
+  Tokens,
+  saveLocalPlaybackProgress,
+  getLocalPlaybackProgress,
+  getSavedDisplayModePreference,
+  saveDisplayModePreference,
+  DISPLAY_MODE_PREF_LIMIT,
+  normalizeApiBaseUrl,
+  saveLocalSettings,
+  getLocalSettings
+} from '../src/storage'
 
 describe('storage', () => {
   beforeEach(() => {
@@ -146,6 +160,33 @@ describe('storage', () => {
       saveLocalPlaybackProgress(10, 200, 2, 1)
       expect(getLocalPlaybackProgress(10, 1)).toBe(100)
       expect(getLocalPlaybackProgress(10, 2, 1)).toBe(200)
+    })
+  })
+
+  describe('display mode per-item preferences and API base normalization', () => {
+    it('stores per-item display mode overrides and evicts oldest beyond LRU cap', () => {
+      localStorage.clear()
+      saveDisplayModePreference(101, 'fullscreen')
+      expect(getSavedDisplayModePreference(101)).toBe('fullscreen')
+
+      for (let id = 1; id <= DISPLAY_MODE_PREF_LIMIT + 5; id++) {
+        saveDisplayModePreference(id, 'auto')
+      }
+      expect(getSavedDisplayModePreference(1)).toBeNull()
+      expect(getSavedDisplayModePreference(DISPLAY_MODE_PREF_LIMIT + 5)).toBe('auto')
+    })
+
+    it('normalizes valid http(s) apiBaseUrl and drops invalid values', () => {
+      expect(normalizeApiBaseUrl('https://mirror.example.com///')).toBe('https://mirror.example.com')
+      expect(normalizeApiBaseUrl('http://10.0.0.5:8080/kp/')).toBe('http://10.0.0.5:8080/kp')
+      expect(normalizeApiBaseUrl('ftp://invalid.example')).toBeUndefined()
+      expect(normalizeApiBaseUrl('not-a-url')).toBeUndefined()
+
+      saveLocalSettings({ apiBaseUrl: 'https://mirror.example.com/' })
+      expect(getLocalSettings().apiBaseUrl).toBe('https://mirror.example.com')
+
+      saveLocalSettings({ apiBaseUrl: undefined })
+      expect(getLocalSettings().apiBaseUrl).toBeUndefined()
     })
   })
 })

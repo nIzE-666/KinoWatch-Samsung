@@ -18,6 +18,8 @@ class MockHlsInstance {
   destroy = vi.fn()
   levels: unknown[] = []
   currentLevel = 0
+  nextLevel = -1
+  loadLevel = -1
   autoLevelEnabled = true
 
   constructor() {
@@ -418,6 +420,77 @@ describe('SamsungLivePlayerScreen', () => {
     key(KEY_CODES.PLAY)
 
     await waitFor(() => expect(refreshTVChannelUrl).toHaveBeenCalledWith(1, expect.any(AbortSignal)))
+    await waitFor(() => expect(hlsInstances.length).toBe(2))
+  })
+
+  it('bans broken HLS levels on 400/403/502 and switches to fallback level before reconnecting', async () => {
+    render(
+      <I18nProvider>
+        <SamsungLivePlayerScreen
+          url={channels[0].url}
+          title={channels[0].title}
+          channelId={channels[0].id}
+          channels={channels}
+          channelIndex={0}
+          onBack={onBack}
+        />
+      </I18nProvider>
+    )
+
+    await waitFor(() => expect(hlsInstances.length).toBe(1))
+    const hls = hlsInstances[0]
+    hls.levels = [
+      { height: 480, bitrate: 1_000_000 },
+      { height: 720, bitrate: 2_500_000 },
+      { height: 1080, bitrate: 5_000_000 }
+    ]
+    hls.currentLevel = 2
+    hls.loadLevel = 2
+
+    // 502 on 1080p level -> bans level 2, switches to 720p (index 1) without destroying HLS or reconnecting.
+    act(() => {
+      hls.emit('hlsError', {
+        fatal: true,
+        type: 'networkError',
+        details: 'levelLoadError',
+        level: 2,
+        response: { code: 502 }
+      })
+    })
+    expect(hls.nextLevel).toBe(1)
+    expect(hls.loadLevel).toBe(1)
+    expect(hls.currentLevel).toBe(1)
+    expect(hls.startLoad).toHaveBeenCalledTimes(1)
+    expect(hls.destroy).not.toHaveBeenCalled()
+    expect(document.querySelector('.samsung-message')?.textContent).toContain('fallback stream')
+
+    // 403 on 720p frag -> bans level 1, switches to 480p (index 0).
+    act(() => {
+      hls.emit('hlsError', {
+        fatal: true,
+        type: 'networkError',
+        details: 'fragLoadError',
+        frag: { level: 1 },
+        response: { code: 403 }
+      })
+    })
+    expect(hls.nextLevel).toBe(0)
+    expect(hls.loadLevel).toBe(0)
+    expect(hls.startLoad).toHaveBeenCalledTimes(2)
+    expect(hls.destroy).not.toHaveBeenCalled()
+
+    // 400 on final remaining 480p level -> all levels exhausted -> escalates to reconnect!
+    act(() => {
+      hls.emit('hlsError', {
+        fatal: true,
+        type: 'networkError',
+        details: 'levelLoadError',
+        level: 0,
+        response: { code: 400 }
+      })
+    })
+    expect(hls.destroy).toHaveBeenCalledOnce()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
     await waitFor(() => expect(hlsInstances.length).toBe(2))
   })
 })

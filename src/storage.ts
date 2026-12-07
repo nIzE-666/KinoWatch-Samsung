@@ -13,6 +13,10 @@ export interface Tokens {
 
 export type VideoQuality = '2160p' | '1080p' | '720p' | '480p' | 'auto'
 export type PlayerType = 'native' | 'builtin'
+export type DisplayMode = 'letterbox' | 'fullscreen' | 'auto'
+export type SubtitleSize = 'small' | 'medium' | 'large' | 'xlarge'
+export type SubtitleBackground = 'translucent' | 'solid' | 'none'
+export type SubtitlePosition = 'bottom' | 'lower' | 'raised'
 
 export interface LocalSettings {
   defaultQuality: VideoQuality
@@ -20,6 +24,31 @@ export interface LocalSettings {
   showContinueWatching: boolean
   /** Keep side menu labels visible even when focus is in content. */
   pinSideMenu: boolean
+  displayMode?: DisplayMode
+  subtitleSize?: SubtitleSize
+  subtitleBackground?: SubtitleBackground
+  subtitlePosition?: SubtitlePosition
+  preferAc3?: boolean
+  apiBaseUrl?: string
+}
+
+export function isDisplayMode(value: unknown): value is DisplayMode {
+  return value === 'letterbox' || value === 'fullscreen' || value === 'auto'
+}
+
+export function normalizeApiBaseUrl(raw?: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    if (!parsed.hostname) return undefined
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    return `${parsed.origin}${pathname}`
+  } catch {
+    return undefined
+  }
 }
 
 const DEFAULT_SETTINGS: LocalSettings = {
@@ -87,7 +116,15 @@ export function getLocalSettings(): LocalSettings {
 
 export function saveLocalSettings(settings: Partial<LocalSettings>): void {
   const current = getLocalSettings()
-  const next = { ...current, ...settings }
+  const next: LocalSettings = { ...current, ...settings }
+  if ('apiBaseUrl' in settings) {
+    const normalized = normalizeApiBaseUrl(settings.apiBaseUrl)
+    if (normalized) {
+      next.apiBaseUrl = normalized
+    } else {
+      delete next.apiBaseUrl
+    }
+  }
   const raw = JSON.stringify(next)
   writeStorage(SETTINGS_KEY, raw)
   cachedSettingsRaw = raw
@@ -485,4 +522,46 @@ export function findSubtitleIndex(
   const extIdx = findExternal()
   if (extIdx >= 0) return extIdx
   return findNative()
+}
+
+const DISPLAY_MODE_PREF_PREFIX = 'kpuppy_display_mode_'
+const DISPLAY_MODE_PREF_INDEX_KEY = 'kpuppy_display_mode_index'
+export const DISPLAY_MODE_PREF_LIMIT = 100
+
+function readDisplayModePrefIndex(): number[] {
+  const data = readStorage(DISPLAY_MODE_PREF_INDEX_KEY)
+  if (!data) return []
+  try {
+    const parsed = JSON.parse(data)
+    return Array.isArray(parsed) ? parsed.filter((id): id is number => typeof id === 'number') : []
+  } catch {
+    return []
+  }
+}
+
+export function getSavedDisplayModePreference(itemId: number): DisplayMode | null {
+  if (itemId <= 0) return null
+  const data = readStorage(`${DISPLAY_MODE_PREF_PREFIX}${itemId}`)
+  if (!data) return null
+  if (isDisplayMode(data)) return data
+  try {
+    const parsed = JSON.parse(data)
+    return isDisplayMode(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function saveDisplayModePreference(itemId: number, mode: DisplayMode): void {
+  if (itemId <= 0 || !isDisplayMode(mode)) return
+  writeStorage(`${DISPLAY_MODE_PREF_PREFIX}${itemId}`, JSON.stringify(mode))
+  const index = readDisplayModePrefIndex().filter(id => id !== itemId)
+  index.push(itemId)
+  if (index.length > DISPLAY_MODE_PREF_LIMIT) {
+    const evicted = index.splice(0, index.length - DISPLAY_MODE_PREF_LIMIT)
+    for (const oldId of evicted) {
+      removeStorage(`${DISPLAY_MODE_PREF_PREFIX}${oldId}`)
+    }
+  }
+  writeStorage(DISPLAY_MODE_PREF_INDEX_KEY, JSON.stringify(index))
 }

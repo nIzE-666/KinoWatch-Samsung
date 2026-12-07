@@ -18,8 +18,16 @@ export function parseSubtitleCues(text: string): SubtitleCue[] {
     if (!match) continue
     const start = timestamp(match[1])
     const end = timestamp(match[2])
-    const body = lines.slice(timing + 1).join('\n').replace(/<[^>]*>/g, '')
+    const body = lines.slice(timing + 1).join('\n')
+      .replace(/\{\\[^}]*\}/g, '')
+      .replace(/\\[Nn]/g, '\n')
+      .replace(/\\h/g, '\u00A0')
+      .replace(/<[^>]*>/g, '')
       .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ')
+      .split('\n')
+      .map(line => line.replace(/^[ \t]+|[ \t]+$/g, ''))
+      .filter(line => line.length > 0)
+      .join('\n')
     if (Number.isFinite(start) && end > start && body) cues.push({ start, end, text: body })
   }
   return cues.sort((a, b) => a.start - b.start)

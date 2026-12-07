@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SamsungAVPlayer, type AVPlayApi, type AVPlayListener, type AVPlayState } from '../../src/tizen/avplay'
+import {
+  DISPLAY_MODE_METHODS,
+  displayModeToAvplayMethod,
+  SamsungAVPlayer,
+  type AVPlayApi,
+  type AVPlayListener,
+  type AVPlayState
+} from '../../src/tizen/avplay'
 
 describe('Samsung AVPlay', () => {
   let api: AVPlayApi
@@ -372,5 +379,40 @@ describe('Samsung AVPlay', () => {
       throw err
     })
     expect(() => player.selectSubtitle(1)).toThrow('AVPlay(setSelectTrack): TypeMismatchError')
+  })
+
+  it('maps display modes to Samsung AVPlay constants, applies on load and live, and catches live errors safely', async () => {
+    expect(displayModeToAvplayMethod('letterbox')).toBe(DISPLAY_MODE_METHODS.letterbox)
+    expect(displayModeToAvplayMethod('fullscreen')).toBe('PLAYER_DISPLAY_MODE_FULL_SCREEN')
+    expect(displayModeToAvplayMethod('auto')).toBe('PLAYER_DISPLAY_MODE_AUTO_ASPECT_RATIO')
+
+    const player = new SamsungAVPlayer(api, events)
+    // Setting mode before load stores it without touching AVPlay in NONE state.
+    expect(player.setDisplayMode('fullscreen')).toBe(true)
+    expect(player.getDisplayMode()).toBe('fullscreen')
+    expect(api.setDisplayMethod).not.toHaveBeenCalled()
+
+    const firstLoad = player.load('https://example.test/movie.m3u8')
+    prepare()
+    await firstLoad
+    expect(api.setDisplayMethod).toHaveBeenCalledWith('PLAYER_DISPLAY_MODE_FULL_SCREEN')
+
+    // Live switch while PLAYING applies immediately.
+    expect(player.setDisplayMode('auto')).toBe(true)
+    expect(api.setDisplayMethod).toHaveBeenLastCalledWith('PLAYER_DISPLAY_MODE_AUTO_ASPECT_RATIO')
+
+    // Firmware error on live switch is caught cleanly and returns false without crashing.
+    vi.mocked(api.setDisplayMethod).mockImplementationOnce(() => {
+      throw new Error('InvalidStateError')
+    })
+    expect(player.setDisplayMode('letterbox')).toBe(false)
+    expect(player.getDisplayMode()).toBe('letterbox')
+    expect(events.onError).not.toHaveBeenCalled()
+
+    // Stored mode is still applied on the next load.
+    const secondLoad = player.load('https://example.test/movie2.m3u8')
+    prepare()
+    await secondLoad
+    expect(api.setDisplayMethod).toHaveBeenLastCalledWith('PLAYER_DISPLAY_MODE_LETTER_BOX')
   })
 })

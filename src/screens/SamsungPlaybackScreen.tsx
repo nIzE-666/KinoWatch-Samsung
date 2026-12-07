@@ -3,7 +3,9 @@ import { getMediaLinks } from '../api/kinopub'
 import { getAvailableQualities } from '../platform/media'
 import { setScreensaver } from '../platform/tizen'
 import { safeHostname } from '../tizen/avplay'
+import { withAc3Default } from '../tizen/streamCandidates'
 import { playerDiagnostic, probeManifest } from '../tizen/diagnostics'
+import { getLocalSettings } from '../storage'
 import { useI18n } from '../i18n'
 import { PlayerScreen, type PlayerProps } from './PlayerScreen'
 import { SamsungPlayerScreen } from './SamsungPlayerScreen'
@@ -114,8 +116,12 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     )
   }
 
-  // Prefer HLS (hls4 -> hls2 -> hls -> .m3u8) in AVPlay before HTML MP4 fallback.
-  if (nativeHlsUrl) return <SamsungPlayerScreen {...props} url={nativeHlsUrl} streamingType={nativeStreamingType} />
+  // Prefer HLS (hls4 -> hls -> hls2 -> .m3u8) in AVPlay before HTML MP4 fallback.
+  if (nativeHlsUrl) {
+    const preferAc3 = Boolean(getLocalSettings().preferAc3)
+    const resolvedNativeUrl = withAc3Default(nativeHlsUrl, preferAc3)
+    return <SamsungPlayerScreen {...props} url={resolvedNativeUrl} streamingType={nativeStreamingType} />
+  }
   if (!source) return <SamsungPlayerScreen {...props} />
   return <>
     <PlayerScreen {...props} {...restart} key={`${props.url}:${restart.count}`}

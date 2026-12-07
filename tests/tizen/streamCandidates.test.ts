@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { streamCandidates, liveStreamCandidates } from '../../src/tizen/streamCandidates'
+import { streamCandidates, liveStreamCandidates, withAc3Default } from '../../src/tizen/streamCandidates'
 
 describe('Samsung format fallback', () => {
   it('prefers HLS streams before HTTP MP4 and keeps selected HLS audio', () => {
@@ -56,5 +56,44 @@ describe('Samsung format fallback', () => {
     expect(liveStreamCandidates('https://cdn.test/live.m3u8')).toEqual(['https://cdn.test/live.m3u8'])
     expect(liveStreamCandidates('file:///local.m3u8')).toEqual([])
     expect(liveStreamCandidates('')).toEqual([])
+  })
+
+  it('appends ac3default=1 idempotently only when enabled', () => {
+    expect(withAc3Default('https://example.test/master.m3u8', false)).toBe('https://example.test/master.m3u8')
+    expect(withAc3Default('https://example.test/master.m3u8', true)).toBe('https://example.test/master.m3u8?ac3default=1')
+    expect(withAc3Default('https://example.test/master.m3u8?token=xyz', true)).toBe('https://example.test/master.m3u8?token=xyz&ac3default=1')
+    expect(withAc3Default('https://example.test/master.m3u8?ac3default=1', true)).toBe('https://example.test/master.m3u8?ac3default=1')
+    expect(withAc3Default('https://example.test/master.m3u8?token=xyz&ac3default=1', true)).toBe('https://example.test/master.m3u8?token=xyz&ac3default=1')
+    expect(withAc3Default('https://example.test/master.m3u8#frag', true)).toBe('https://example.test/master.m3u8?ac3default=1#frag')
+  })
+
+  it('keeps streamCandidates unchanged by default and applies ac3default=1 only to HLS candidates when opted in', () => {
+    const urls = {
+      hls4: 'https://example.test/hls4/master.m3u8?token=1',
+      hls: 'https://example.test/hls/master-v1a1.m3u8',
+      http: 'https://example.test/movie.mp4'
+    }
+    expect(streamCandidates(urls.hls4, [{ quality: '1080p', url: urls }], '1080p', 1)).toEqual([
+      'https://example.test/hls4/master.m3u8?token=1',
+      'https://example.test/hls/master-v1a2.m3u8',
+      'https://example.test/movie.mp4'
+    ])
+    expect(streamCandidates(urls.hls4, [{ quality: '1080p', url: urls }], '1080p', 1, true)).toEqual([
+      'https://example.test/hls4/master.m3u8?token=1&ac3default=1',
+      'https://example.test/hls/master-v1a2.m3u8?ac3default=1',
+      'https://example.test/movie.mp4'
+    ])
+    // Already suffixed primary does not duplicate HLS4 or ac3default=1
+    expect(streamCandidates(
+      'https://example.test/hls4/master.m3u8?token=1&ac3default=1',
+      [{ quality: '1080p', url: urls }],
+      '1080p',
+      0,
+      true
+    )).toEqual([
+      'https://example.test/hls4/master.m3u8?token=1&ac3default=1',
+      'https://example.test/hls/master-v1a1.m3u8?ac3default=1',
+      'https://example.test/movie.mp4'
+    ])
   })
 })

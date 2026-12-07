@@ -174,6 +174,42 @@ Samsung fork Live TV (Tizen 5.5), P0/P1 resilience & upstream port pass
     `?.`/`??`; `dist/index.html` `0` `crossorigin` and `0` `type="module"`).
     Real-TV VOD re-test on UE43TU7090UXRU pending next device session.
 
+Samsung fork Stage 1 (v2.32 Priority 1 port: player quick settings, subtitles,
+CDN speedtest, network & MSE resilience, **2026-12-07**, PC-verified before TV
+re-test):
+- In-player quick settings (`SamsungPlayerScreen`, `avplay.ts`, `storage.ts`):
+  added 5th toolbar panel (`5`, keyCode `53`) with live AVPlay display-mode
+  switching (`letterbox` / `fullscreen` / `auto`, no stream reload, default +
+  100-entry LRU per-item persistence) and lazy `getDeviceInfo()` (fetched only
+  on panel open, cancelled on close/unmount — zero startup latency) for
+  `serverLocation`, `support4k`, `supportHevc` (with Samsung TV warning), and
+  `supportHdr`, reloading at current position via `getMediaLinks(..., refresh)`.
+- Low-memory CDN speedtest (`src/api/speedtest.ts`, `SettingsScreen.tsx`):
+  sequential `cdntogo.net` test (`ckSize=4`, ~4 MB, 8 s `AbortController`
+  timeout, 4.5 s transfer cap) streaming chunks via `ReadableStream.getReader()`
+  and discarding immediately (no large JS heap buffering), with `arrayBuffer()`
+  fallback, full abort cleanup on Back/leave, fastest-node badge, and one-press
+  server application.
+- Subtitles & AC-3 (`subtitleCues.ts`, `SamsungPlayerScreen.tsx`,
+  `streamCandidates.ts`, `SamsungPlaybackScreen.tsx`): stripped ASS/SSA
+  override blocks (`{\\...}`), mapped `\N`/`\n`/`\h`, added live `±0.5 s`
+  delay offset (clamped `[-30, 30] s`, applied without refetching file),
+  persisted Chrome-69-safe subtitle size/background/position presets with live
+  preview, and added opt-in `preferAc3` (`?ac3default=1`, default off).
+- Network & Live TV MSE resilience (`kinopub.ts`, `mseHls.ts`,
+  `SamsungLivePlayerScreen.tsx`): added validated custom/backup API mirror
+  setting with `lastGoodApiBase` failover (5000 ms probe on timeout, `5xx`, or
+  non-JSON `403`), protected tokens from logout on non-JSON `403` ISP/WAF block
+  pages, and added per-channel `hls.js` broken-level exclusion (`400`/`403`/
+  `502`) preferring lower variants before escalating to reconnect/AVPlay.
+- Automated baseline (PC): **796 passing tests** across **59 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings, 0 warnings in modified CSS), production bundle
+  **678 212 bytes (678.21 kB)**, gzip **203.39 kB** (`0` `aspect-ratio:`, `0`
+  flexbox `gap:`, `0` `:has(`, `0` `inset:`, ES2019 AST-verified `0` `?.`/`??`;
+  `dist/index.html` `0` `crossorigin` and `0` `type="module"`). Real-TV
+  verification on UE43TU7090UXRU pending coordinator packaging and TV session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
