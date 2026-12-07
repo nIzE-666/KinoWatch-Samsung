@@ -331,5 +331,23 @@ describe('SettingsScreen', () => {
       fireEvent.keyDown(document, { keyCode: 10009 })
       expect(document.querySelector('.settings-menu-modal')).toBeNull()
     })
+
+    it('toggles enableIntroSkip, autoSkipIntro, and showEpisodeSchedule settings', async () => {
+      renderWithI18n(<SettingsScreen onNavigateToMenu={mockNavigateToMenu} isActive={true} />)
+      await waitFor(() => {
+        expect(screen.getByText('Skip intros (IntroDB)')).toBeDefined()
+        expect(screen.getByText('Auto-skip intro')).toBeDefined()
+        expect(screen.getByText('Episode schedule (TVMaze)')).toBeDefined()
+      })
+
+      fireEvent.click(screen.getByText('Skip intros (IntroDB)'))
+      expect(storage.saveLocalSettings).toHaveBeenCalledWith({ enableIntroSkip: false })
+
+      fireEvent.click(screen.getByText('Auto-skip intro'))
+      expect(storage.saveLocalSettings).toHaveBeenCalledWith({ autoSkipIntro: true })
+
+      fireEvent.click(screen.getByText('Episode schedule (TVMaze)'))
+      expect(storage.saveLocalSettings).toHaveBeenCalledWith({ showEpisodeSchedule: false })
+    })
   })
 })

@@ -3137,5 +3137,33 @@ describe('kinopub API', () => {
       expect(mockFetch.mock.calls[2][0]).toBe('https://api.service-kp.com/v1/device/unlink')
       expect(mockFetch.mock.calls[2][1].method).toBe('POST')
     })
+
+    it('preserves raw imdb identifier on getItem responses', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          item: {
+            id: 555,
+            imdb: 903747,
+            title: 'Breaking Bad',
+            type: 'serial',
+            year: 2008,
+            plot: 'Plot',
+            posters: { small: '', medium: '', big: '' },
+            rating: 9.5,
+            imdb_rating: 9.5,
+            kinopoisk_rating: 8.9,
+            views: 1000,
+            countries: [],
+            genres: [],
+            seasons: []
+          }
+        })
+      })
+
+      const details = await getItem(555)
+      expect(details.imdb).toBe(903747)
+    })
   })
 })

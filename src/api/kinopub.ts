@@ -303,6 +303,7 @@ export interface Season {
 
 export interface ItemDetails extends MovieItem {
   sid?: string
+  imdb?: number | string | null
   directors: Person[]
   actors: Person[]
   countries: Country[]
@@ -1409,6 +1410,7 @@ export async function getItem(id: number): Promise<ItemDetails> {
     const result: ItemDetails = {
       id: item.id,
       ...(typeof item.sid === 'string' && item.sid.trim() ? { sid: item.sid.trim() } : {}),
+      ...(item.imdb !== undefined ? { imdb: item.imdb as number | string | null } : {}),
       title: item.title,
       type: item.type,
       ...(typeof item.subtype === 'string' && item.subtype ? { subtype: item.subtype } : {}),

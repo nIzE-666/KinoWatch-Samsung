@@ -89,6 +89,7 @@ export interface PlayerProps {
   startTime?: number
   initialAudioIndex?: number
   itemId?: number
+  imdbId?: string | null
   mediaId?: number | string
   nextEpisodeMediaId?: number | string
   preferHttp?: boolean

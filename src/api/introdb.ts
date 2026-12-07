@@ -1,0 +1,275 @@
+import { readStorage, removeStorage, writeStorage } from '../storage'
+import { formatImdbId } from '../utils/imdb'
+
+export const INTRODB_API_BASE = 'https://api.introdb.app'
+export const INTRODB_TIMEOUT_MS = 5000
+export const INTRODB_CACHE_MAX_ENTRIES = 100
+export const INTRODB_HIT_TTL_MS = 14 * 24 * 60 * 60 * 1000
+export const INTRODB_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+const INTRODB_CACHE_STORAGE_KEY = 'kpuppy_introdb_cache'
+
+export type IntroDbSegmentKind = 'intro' | 'recap' | 'outro'
+
+export interface IntroDbSegmentRange {
+  startSec: number
+  endSec: number
+  confidence?: number
+}
+
+export interface IntroDbSegments {
+  imdbId: string
+  isMovie: boolean
+  season?: number
+  episode?: number
+  intro: IntroDbSegmentRange | null
+  recap: IntroDbSegmentRange | null
+  outro: IntroDbSegmentRange | null
+  postCredits: IntroDbSegmentRange | null
+}
+
+export interface ActiveSkipSegment {
+  kind: IntroDbSegmentKind
+  startSec: number
+  endSec: number
+}
+
+export interface FetchIntroDbParams {
+  imdbId: string | number | null | undefined
+  isMovie?: boolean
+  season?: number
+  episode?: number
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+interface IntroDbCacheEntry {
+  data: IntroDbSegments | null
+  expiresAt: number
+  updatedAt: number
+}
+
+let memoryCache: Map<string, IntroDbCacheEntry> | null = null
+
+function parseSegmentRange(raw: unknown): IntroDbSegmentRange | null {
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+  const startSec = typeof record.start_sec === 'number' && Number.isFinite(record.start_sec)
+    ? record.start_sec
+    : (typeof record.start_ms === 'number' && Number.isFinite(record.start_ms) ? record.start_ms / 1000 : NaN)
+  const endSec = typeof record.end_sec === 'number' && Number.isFinite(record.end_sec)
+    ? record.end_sec
+    : (typeof record.end_ms === 'number' && Number.isFinite(record.end_ms) ? record.end_ms / 1000 : NaN)
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) return null
+  if (startSec < 0 || endSec - startSec < 1) return null
+  const confidence = typeof record.confidence === 'number' && Number.isFinite(record.confidence)
+    ? record.confidence
+    : undefined
+  return confidence !== undefined
+    ? { startSec, endSec, confidence }
+    : { startSec, endSec }
+}
+
+function hasAnySegment(segments: IntroDbSegments): boolean {
+  return Boolean(segments.intro || segments.recap || segments.outro || segments.postCredits)
+}
+
+function buildCacheKey(imdbId: string, isMovie: boolean, season?: number, episode?: number): string {
+  return isMovie ? `${imdbId}:movie` : `${imdbId}:s${season ?? 0}e${episode ?? 0}`
+}
+
+function loadCache(): Map<string, IntroDbCacheEntry> {
+  if (memoryCache) return memoryCache
+  const map = new Map<string, IntroDbCacheEntry>()
+  const raw = readStorage(INTRODB_CACHE_STORAGE_KEY)
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, IntroDbCacheEntry>
+      if (parsed && typeof parsed === 'object') {
+        const now = Date.now()
+        const entries = Object.entries(parsed)
+          .filter(([, entry]) => entry && typeof entry.expiresAt === 'number' && entry.expiresAt > now)
+          .sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0))
+        const trimmed = entries.length > INTRODB_CACHE_MAX_ENTRIES
+          ? entries.slice(entries.length - INTRODB_CACHE_MAX_ENTRIES)
+          : entries
+        for (const [key, entry] of trimmed) {
+          map.set(key, entry)
+        }
+      }
+    } catch {
+      // Ignore corrupt cache payload
+    }
+  }
+  memoryCache = map
+  return map
+}
+
+function persistCache(map: Map<string, IntroDbCacheEntry>): void {
+  const now = Date.now()
+  for (const [key, entry] of map.entries()) {
+    if (entry.expiresAt <= now) map.delete(key)
+  }
+  while (map.size > INTRODB_CACHE_MAX_ENTRIES) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey === undefined) break
+    map.delete(oldestKey)
+  }
+  const serialized: Record<string, IntroDbCacheEntry> = {}
+  for (const [key, entry] of map.entries()) {
+    serialized[key] = entry
+  }
+  writeStorage(INTRODB_CACHE_STORAGE_KEY, JSON.stringify(serialized))
+}
+
+function getCachedEntry(key: string): { hit: boolean; value: IntroDbSegments | null } {
+  const cache = loadCache()
+  const entry = cache.get(key)
+  if (!entry) return { hit: false, value: null }
+  const now = Date.now()
+  if (entry.expiresAt <= now) {
+    cache.delete(key)
+    return { hit: false, value: null }
+  }
+  // Touch LRU order in memory.
+  cache.delete(key)
+  cache.set(key, { ...entry, updatedAt: now })
+  return { hit: true, value: entry.data }
+}
+
+function setCachedEntry(key: string, value: IntroDbSegments | null, ttlMs: number): void {
+  const cache = loadCache()
+  const now = Date.now()
+  cache.delete(key)
+  cache.set(key, {
+    data: value,
+    expiresAt: now + ttlMs,
+    updatedAt: now
+  })
+  persistCache(cache)
+}
+
+export function clearIntroDbCache(): void {
+  memoryCache = null
+  removeStorage(INTRODB_CACHE_STORAGE_KEY)
+}
+
+export function buildIntroDbUrl(imdbId: string, isMovie: boolean, season?: number, episode?: number): string {
+  const encodedId = encodeURIComponent(imdbId)
+  if (isMovie) {
+    return `${INTRODB_API_BASE}/segments?imdb_id=${encodedId}&is_movie=true`
+  }
+  return `${INTRODB_API_BASE}/segments?imdb_id=${encodedId}&season=${encodeURIComponent(String(season ?? 1))}&episode=${encodeURIComponent(String(episode ?? 1))}`
+}
+
+/**
+ * Fetch intro/recap/outro timestamps directly from IntroDB.
+ * Strictly non-blocking, 5000 ms timeout, LRU + localStorage negative/positive cache,
+ * and 100% silent (returns null) on offline, timeout, 404, or parse errors.
+ */
+export async function fetchIntroDbSegments(params: FetchIntroDbParams): Promise<IntroDbSegments | null> {
+  const imdbId = formatImdbId(params.imdbId)
+  if (!imdbId) return null
+
+  const isMovie = params.isMovie === true || (params.season === undefined && params.episode === undefined)
+  if (!isMovie) {
+    if (typeof params.season !== 'number' || typeof params.episode !== 'number' || params.season < 0 || params.episode <= 0) {
+      return null
+    }
+  }
+
+  const cacheKey = buildCacheKey(imdbId, isMovie, params.season, params.episode)
+  const cached = getCachedEntry(cacheKey)
+  if (cached.hit) return cached.value
+
+  if (params.signal?.aborted) return null
+
+  const timeoutMs = params.timeoutMs ?? INTRODB_TIMEOUT_MS
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  let onExternalAbort: (() => void) | null = null
+  if (controller && params.signal) {
+    onExternalAbort = () => controller.abort()
+    params.signal.addEventListener('abort', onExternalAbort)
+  }
+
+  let timer = 0
+  if (controller) {
+    timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  }
+
+  try {
+    const url = buildIntroDbUrl(imdbId, isMovie, params.season, params.episode)
+    const response = await fetch(url, {
+      method: 'GET',
+      signal: controller ? controller.signal : params.signal
+    })
+
+    if (response.status === 404) {
+      setCachedEntry(cacheKey, null, INTRODB_NEGATIVE_TTL_MS)
+      return null
+    }
+
+    if (!response.ok) {
+      return null
+    }
+
+    const raw = (await response.json()) as Record<string, unknown>
+    if (!raw || typeof raw !== 'object') return null
+
+    const segments: IntroDbSegments = {
+      imdbId,
+      isMovie,
+      ...(isMovie ? {} : { season: params.season, episode: params.episode }),
+      intro: raw.no_intro === true ? null : parseSegmentRange(raw.intro),
+      recap: raw.no_recap === true ? null : parseSegmentRange(raw.recap),
+      outro: raw.no_outro === true ? null : parseSegmentRange(raw.outro),
+      postCredits: parseSegmentRange(raw.post_credits)
+    }
+
+    if (!hasAnySegment(segments)) {
+      setCachedEntry(cacheKey, null, INTRODB_NEGATIVE_TTL_MS)
+      return null
+    }
+
+    setCachedEntry(cacheKey, segments, INTRODB_HIT_TTL_MS)
+    return segments
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timer)
+    if (params.signal && onExternalAbort) {
+      params.signal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+}
+
+/**
+ * Determine if the current playback position lies inside an actionable skip window.
+ * Matches when `currentSeconds >= startSec && currentSeconds < endSec - 0.5`.
+ */
+export function findActiveSkipSegment(
+  segments: IntroDbSegments | null | undefined,
+  currentSeconds: number
+): ActiveSkipSegment | null {
+  if (!segments || !Number.isFinite(currentSeconds) || currentSeconds < 0) return null
+
+  const candidates: Array<{ kind: IntroDbSegmentKind; range: IntroDbSegmentRange | null }> = [
+    { kind: 'recap', range: segments.recap },
+    { kind: 'intro', range: segments.intro },
+    { kind: 'outro', range: segments.outro }
+  ]
+
+  for (const candidate of candidates) {
+    const range = candidate.range
+    if (!range) continue
+    if (currentSeconds >= range.startSec && currentSeconds < range.endSec - 0.5) {
+      return {
+        kind: candidate.kind,
+        startSec: range.startSec,
+        endSec: range.endSec
+      }
+    }
+  }
+
+  return null
+}

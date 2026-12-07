@@ -276,3 +276,80 @@
   color: #ffffff;
   margin-bottom: 16px;
 }
+
+.seasons-notice {
+  margin: 0 0 14px;
+  padding: 10px 16px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+  font-size: 18px;
+}
+
+.seasons-upcoming-section {
+  flex-shrink: 0;
+  margin: 0 0 18px;
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.seasons-upcoming-title {
+  margin: 0 0 10px;
+  font-size: 18px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.seasons-upcoming-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.seasons-upcoming-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(255, 255, 255, 0.58);
+  font: inherit;
+  font-size: 18px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.seasons-upcoming-row:last-child {
+  margin-bottom: 0;
+}
+
+.seasons-upcoming-code {
+  flex-shrink: 0;
+  margin-right: 12px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.seasons-upcoming-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-right: 12px;
+}
+
+.seasons-upcoming-date {
+  flex-shrink: 0;
+  font-size: 16px;
+  color: rgba(255, 255, 255, 0.55);
+  white-space: nowrap;
+}

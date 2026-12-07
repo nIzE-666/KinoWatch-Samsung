@@ -1,12 +1,16 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
 import { getItem, toggleWatched, clearHistoryForSeason, ItemDetails } from '../api/kinopub'
+import { fetchTvMazeSchedule, getUpcomingEpisodesForSeason, type TvMazeEpisode } from '../api/tvmaze'
 import { EpisodeRow } from '../components/EpisodeRow'
 import { EpisodeCard } from '../components/EpisodeCard'
 import { VirtualGrid } from '../components/VirtualGrid'
 import { useKeyboardNavigation, useScrollToFocused, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { useI18n } from '../i18n'
+import { getLocalSettings } from '../storage'
 import { getContinueAction } from '../utils/episodes'
+import { formatShortIsoDate } from '../utils/formatDate'
+import { formatImdbId } from '../utils/imdb'
 import '../styles/seasons.css'
 import '../styles/category.css'
 
@@ -30,7 +34,7 @@ interface SeasonsScreenProps {
 }
 
 export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActive }: SeasonsScreenProps) {
-  const { t } = useI18n()
+  const { t, language } = useI18n()
   const [item, setItem] = useState<ItemDetails | null>(null)
   const [loading, setLoading] = useState(true)
   const [focusedRow, setFocusedRow] = useState(0)
@@ -38,6 +42,9 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const [confirmClearSeasonRow, setConfirmClearSeasonRow] = useState<number | null>(null)
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
   const [clearingSeason, setClearingSeason] = useState(false)
+  const [scheduleEpisodes, setScheduleEpisodes] = useState<TvMazeEpisode[]>([])
+  const [unairedNotice, setUnairedNotice] = useState<string | null>(null)
+  const noticeTimerRef = useRef(0)
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -79,6 +86,44 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       cancelled = true
     }
   }, [itemId])
+
+  const loadedItemId = item?.id ?? null
+  const loadedImdbId = formatImdbId(item?.imdb)
+
+  useEffect(() => {
+    setScheduleEpisodes([])
+    if (!loadedItemId || !loadedImdbId) return
+    if (getLocalSettings().showEpisodeSchedule === false) return
+
+    let cancelled = false
+    const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
+
+    void fetchTvMazeSchedule(loadedImdbId, { signal: abort ? abort.signal : undefined }).then(schedule => {
+      if (cancelled || !schedule) return
+      setScheduleEpisodes(schedule.episodes)
+    }).catch(() => {})
+
+    return () => {
+      cancelled = true
+      abort?.abort()
+    }
+  }, [loadedItemId, loadedImdbId])
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(noticeTimerRef.current)
+    }
+  }, [])
+
+  const showUnairedEpisodeNotice = useCallback((airdate: string) => {
+    window.clearTimeout(noticeTimerRef.current)
+    const formatted = formatShortIsoDate(airdate, language)
+    setUnairedNotice(t.episodeNotAiredYet.replace('{date}', formatted))
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = 0
+      setUnairedNotice(null)
+    }, 3000)
+  }, [language, t.episodeNotAiredYet])
 
   const seasons = item?.seasons || []
   const seasonsRef = useRef(seasons)
@@ -367,6 +412,44 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     focusedEpisode && (focusedEpisode.watched === 1 || focusedEpisode.watching?.status === 1)
   )
   const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
+  const upcomingForSelectedSeason = useMemo(() => {
+    if (!focusedSeason || scheduleEpisodes.length === 0) return []
+    return getUpcomingEpisodesForSeason(
+      scheduleEpisodes,
+      focusedSeason.number,
+      focusedSeason.episodes.map(ep => ep.number)
+    )
+  }, [focusedSeason, scheduleEpisodes])
+
+  const upcomingSection = upcomingForSelectedSeason.length > 0 && focusedSeason ? (
+    <div class="seasons-upcoming-section" aria-label={t.upcomingInSeason.replace('{season}', String(focusedSeason.number))}>
+      <h3 class="seasons-upcoming-title">
+        {t.upcomingInSeason.replace('{season}', String(focusedSeason.number))}
+      </h3>
+      <div class="seasons-upcoming-list">
+        {upcomingForSelectedSeason.map(ep => {
+          const formattedDate = formatShortIsoDate(ep.airdate, language)
+          const whenText = ep.daysUntil <= 0
+            ? t.scheduleToday
+            : ep.daysUntil === 1
+              ? t.scheduleTomorrow
+              : t.scheduleInDays.replace('{days}', String(ep.daysUntil))
+          return (
+            <button
+              key={`upcoming-${ep.season}-${ep.number}`}
+              type="button"
+              class="seasons-upcoming-row"
+              onClick={() => showUnairedEpisodeNotice(ep.airdate)}
+            >
+              <span class="seasons-upcoming-code">S{ep.season}E{ep.number}</span>
+              <span class="seasons-upcoming-name">{ep.name || `${t.episode} ${ep.number}`}</span>
+              <span class="seasons-upcoming-date">{formattedDate} · {whenText}</span>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  ) : null
 
   const clearSeasonDialog = confirmTargetSeason ? (
     <div class="history-dialog-overlay" role="dialog" aria-modal="true" aria-label={t.clearSeasonHistory}>
@@ -444,6 +527,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     return (
       <div class="category-screen">
         {seasonsHeader}
+        {unairedNotice && <div class="seasons-notice" role="status">{unairedNotice}</div>}
+        {upcomingSection}
         {seasons.map((season, seasonIndex) => (
           <div key={season.number}>
             {seasons.length > 1 && (
@@ -481,6 +566,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   return (
     <div class="seasons-screen">
       {seasonsHeader}
+      {unairedNotice && <div class="seasons-notice" role="status">{unairedNotice}</div>}
+      {upcomingSection}
 
       <div class="seasons-container" ref={containerRef}>
         {seasons.map((season, rowIndex) => (

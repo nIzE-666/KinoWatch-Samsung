@@ -65,6 +65,9 @@ export interface LocalSettings {
   hideAnime?: boolean
   hiddenMenuItems?: string[]
   showActorPortraits?: boolean
+  enableIntroSkip?: boolean
+  autoSkipIntro?: boolean
+  showEpisodeSchedule?: boolean
 }
 
 export function isDisplayMode(value: unknown): value is DisplayMode {

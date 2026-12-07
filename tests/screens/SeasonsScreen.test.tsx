@@ -1,15 +1,24 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, cleanup, act } from '@testing-library/preact'
+import { render, screen, waitFor, cleanup, act, fireEvent } from '@testing-library/preact'
 import { h } from 'preact'
 import { SeasonsScreen } from '../../src/screens/SeasonsScreen'
 import { I18nProvider } from '../../src/i18n/context'
 import * as kinopub from '../../src/api/kinopub'
+import * as tvmaze from '../../src/api/tvmaze'
 
 vi.mock('../../src/api/kinopub', () => ({
   getItem: vi.fn(),
   toggleWatched: vi.fn(),
   clearHistoryForSeason: vi.fn(),
 }))
+
+vi.mock('../../src/api/tvmaze', async () => {
+  const actual = await vi.importActual<typeof import('../../src/api/tvmaze')>('../../src/api/tvmaze')
+  return {
+    ...actual,
+    fetchTvMazeSchedule: vi.fn(() => Promise.resolve(null))
+  }
+})
 
 function renderWithI18n(component: preact.ComponentChild) {
   return render(
@@ -91,6 +100,7 @@ describe('SeasonsScreen', () => {
     vi.mocked(kinopub.getItem).mockResolvedValue(mockSeriesDetails)
     vi.mocked(kinopub.toggleWatched).mockResolvedValue(undefined)
     vi.mocked(kinopub.clearHistoryForSeason).mockResolvedValue(undefined)
+    vi.mocked(tvmaze.fetchTvMazeSchedule).mockResolvedValue(null)
   })
 
   afterEach(() => {
@@ -288,6 +298,56 @@ describe('SeasonsScreen', () => {
       await waitFor(() => {
         expect(kinopub.clearHistoryForSeason).toHaveBeenCalledWith(501)
       })
+    })
+  })
+
+  describe('TVMaze upcoming unaired episodes', () => {
+    it('shows dimmed upcoming episodes for the focused season and never triggers playback on click', async () => {
+      const futureDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000)
+      const isoDate = `${futureDate.getUTCFullYear()}-${String(futureDate.getUTCMonth() + 1).padStart(2, '0')}-${String(futureDate.getUTCDate()).padStart(2, '0')}`
+      vi.mocked(kinopub.getItem).mockResolvedValueOnce({
+        ...mockSeriesDetails,
+        imdb: 903747
+      })
+      vi.mocked(tvmaze.fetchTvMazeSchedule).mockResolvedValueOnce({
+        imdbId: 'tt0903747',
+        showId: 169,
+        name: 'Test Series',
+        status: 'Running',
+        episodes: [
+          { id: 1, season: 1, number: 2, name: 'Already In KinoPub', airdate: isoDate, airstamp: null },
+          { id: 2, season: 1, number: 3, name: 'Future Ep 3', airdate: isoDate, airstamp: null }
+        ]
+      })
+
+      renderWithI18n(<SeasonsScreen {...mockProps} />)
+
+      await waitFor(() => {
+        const rows = document.querySelectorAll('.seasons-upcoming-row')
+        expect(rows).toHaveLength(1)
+        expect(rows[0].textContent).toContain('S1E3')
+        expect(rows[0].textContent).toContain('Future Ep 3')
+      })
+
+      fireEvent.click(document.querySelector('.seasons-upcoming-row') as HTMLElement)
+      expect(mockProps.onPlay).not.toHaveBeenCalled()
+      expect(document.querySelector('.seasons-notice')?.textContent).toContain('Episode airs on')
+    })
+
+    it('stays silent when TVMaze fails', async () => {
+      vi.mocked(kinopub.getItem).mockResolvedValueOnce({
+        ...mockSeriesDetails,
+        imdb: 903747
+      })
+      vi.mocked(tvmaze.fetchTvMazeSchedule).mockRejectedValueOnce(new Error('Network error'))
+
+      renderWithI18n(<SeasonsScreen {...mockProps} />)
+
+      await waitFor(() => {
+        expect(screen.getByText('Test Series')).toBeDefined()
+      })
+      expect(document.querySelector('.seasons-upcoming-section')).toBeNull()
+      expect(screen.queryByRole('alert')).toBeNull()
     })
   })
 })

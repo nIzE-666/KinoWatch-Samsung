@@ -328,6 +328,22 @@ export interface Translations {
   menuSections: string
   menuSectionsHint: string
   showActorPortraits: string
+
+  // Stage 3: IntroDB skip & TVMaze episode schedule
+  enableIntroSkip: string
+  autoSkipIntro: string
+  showEpisodeSchedule: string
+  skipIntro: string
+  skipRecap: string
+  skipOutroNext: string
+  skipOutroCredits: string
+  introSkipped: string
+  nextEpisodeSchedule: string
+  scheduleToday: string
+  scheduleTomorrow: string
+  scheduleInDays: string
+  upcomingInSeason: string
+  episodeNotAiredYet: string
 }
 
 const en: Translations = {
@@ -620,6 +636,21 @@ const en: Translations = {
   menuSections: 'Menu sections',
   menuSectionsHint: 'Home, Settings, and Profile are always visible.',
   showActorPortraits: 'Actor portraits',
+
+  enableIntroSkip: 'Skip intros (IntroDB)',
+  autoSkipIntro: 'Auto-skip intro',
+  showEpisodeSchedule: 'Episode schedule (TVMaze)',
+  skipIntro: 'Skip intro (OK)',
+  skipRecap: 'Skip recap (OK)',
+  skipOutroNext: 'Next episode (OK)',
+  skipOutroCredits: 'Skip credits (OK)',
+  introSkipped: 'Intro skipped',
+  nextEpisodeSchedule: 'Next episode: S{season}E{episode} — {date} ({when})',
+  scheduleToday: 'Today',
+  scheduleTomorrow: 'Tomorrow',
+  scheduleInDays: 'in {days}d',
+  upcomingInSeason: 'Upcoming in Season {season}',
+  episodeNotAiredYet: 'Episode airs on {date}',
 }
 
 const ru: Translations = {
@@ -912,6 +943,21 @@ const ru: Translations = {
   menuSections: 'Разделы меню',
   menuSectionsHint: 'Главная, Настройки и Профиль всегда отображаются.',
   showActorPortraits: 'Портреты актёров',
+
+  enableIntroSkip: 'Пропуск заставок (IntroDB)',
+  autoSkipIntro: 'Автопропуск заставки',
+  showEpisodeSchedule: 'Расписание серий (TVMaze)',
+  skipIntro: 'Пропустить заставку (OK)',
+  skipRecap: 'Пропустить повтор (OK)',
+  skipOutroNext: 'Следующая серия (OK)',
+  skipOutroCredits: 'Пропустить титры (OK)',
+  introSkipped: 'Заставка пропущена',
+  nextEpisodeSchedule: 'Следующая серия: S{season}E{episode} — {date} ({when})',
+  scheduleToday: 'Сегодня',
+  scheduleTomorrow: 'Завтра',
+  scheduleInDays: 'через {days} дн.',
+  upcomingInSeason: 'Скоро в сезоне {season}',
+  episodeNotAiredYet: 'Серия ещё не вышла ({date})',
 }
 
 const de: Translations = {
@@ -1204,6 +1250,21 @@ const de: Translations = {
   menuSections: 'Menübereiche',
   menuSectionsHint: 'Startseite, Einstellungen und Profil bleiben immer sichtbar.',
   showActorPortraits: 'Schauspieler-Porträts',
+
+  enableIntroSkip: 'Intros überspringen (IntroDB)',
+  autoSkipIntro: 'Intro automatisch überspringen',
+  showEpisodeSchedule: 'Folgenplan (TVMaze)',
+  skipIntro: 'Intro überspringen (OK)',
+  skipRecap: 'Rückblick überspringen (OK)',
+  skipOutroNext: 'Nächste Folge (OK)',
+  skipOutroCredits: 'Abspann überspringen (OK)',
+  introSkipped: 'Intro übersprungen',
+  nextEpisodeSchedule: 'Nächste Folge: S{season}E{episode} — {date} ({when})',
+  scheduleToday: 'Heute',
+  scheduleTomorrow: 'Morgen',
+  scheduleInDays: 'in {days} T.',
+  upcomingInSeason: 'Demnächst in Staffel {season}',
+  episodeNotAiredYet: 'Folge erscheint am {date}',
 }
 
 const uk: Translations = {
@@ -1496,6 +1557,21 @@ const uk: Translations = {
   menuSections: 'Розділи меню',
   menuSectionsHint: 'Головна, Налаштування та Профіль завжди відображаються.',
   showActorPortraits: 'Портрети акторів',
+
+  enableIntroSkip: 'Пропуск заставок (IntroDB)',
+  autoSkipIntro: 'Автопропуск заставки',
+  showEpisodeSchedule: 'Розклад серій (TVMaze)',
+  skipIntro: 'Пропустити заставку (OK)',
+  skipRecap: 'Пропустити повтор (OK)',
+  skipOutroNext: 'Наступна серія (OK)',
+  skipOutroCredits: 'Пропустити титри (OK)',
+  introSkipped: 'Заставку пропущено',
+  nextEpisodeSchedule: 'Наступна серія: S{season}E{episode} — {date} ({when})',
+  scheduleToday: 'Сьогодні',
+  scheduleTomorrow: 'Завтра',
+  scheduleInDays: 'через {days} дн.',
+  upcomingInSeason: 'Незабаром у сезоні {season}',
+  episodeNotAiredYet: 'Серія ще не вийшла ({date})',
 }
 
 export const translations: Record<Language, Translations> = { en, ru, uk, de }

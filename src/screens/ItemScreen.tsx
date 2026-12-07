@@ -25,7 +25,9 @@ import { ItemDetails } from '../components/ItemDetails'
 import { SimilarItems } from '../components/SimilarItems'
 import { FolderDialog } from '../components/FolderDialog'
 import { countPlayableEpisodes, getContinueAction, pickRandomEpisode, type EpisodeNavigationTarget } from '../utils/episodes'
-import { formatUnixDate } from '../utils/formatDate'
+import { formatShortIsoDate, formatUnixDate } from '../utils/formatDate'
+import { formatImdbId } from '../utils/imdb'
+import { fetchTvMazeSchedule, findNextUpcomingEpisode, type UpcomingEpisodeInfo } from '../api/tvmaze'
 import { findVideoByNumber, hasVideoVersions, pickDefaultVideo, videoVersionLabel } from '../utils/videoVersions'
 import { getAvailableQualities } from '../webos/player'
 import thumbUpIcon from '../assets/thumb-up.svg'
@@ -224,6 +226,8 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const [state, dispatch] = useReducer(itemScreenReducer, initialState)
   const { item, loading, error, focusArea, selectedQuality, selectedVideoNumber, dropdownFocusIndex, similarItems, similarFocusIndex, metaFocusIndex, watchlistLoading, showFolderDialog, folders, itemFolderIds, folderFocusIndex, isWatching, watchingToggleLoading, detailsExpanded } = state
   const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
+  const [showEpisodeSchedule, setShowEpisodeSchedule] = useState<boolean>(() => getLocalSettings().showEpisodeSchedule !== false)
+  const [nextUpcomingEpisode, setNextUpcomingEpisode] = useState<UpcomingEpisodeInfo | null>(null)
   const [fallbackTrailerUrl, setFallbackTrailerUrl] = useState<string | null>(null)
   const [showCommentsModal, setShowCommentsModal] = useState(false)
   const [comments, setComments] = useState<ItemComment[]>([])
@@ -241,7 +245,11 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const feedbackTimerRef = useRef(0)
 
   useEffect(() => {
-    const syncSettings = () => setShowActorPortraits(getLocalSettings().showActorPortraits !== false)
+    const syncSettings = () => {
+      const next = getLocalSettings()
+      setShowActorPortraits(next.showActorPortraits !== false)
+      setShowEpisodeSchedule(next.showEpisodeSchedule !== false)
+    }
     window.addEventListener('kpuppy-settings-changed', syncSettings)
     return () => window.removeEventListener('kpuppy-settings-changed', syncSettings)
   }, [])
@@ -662,7 +670,30 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     setVoteLoading(false)
     setUserVote(null)
     setFeedbackNotice(null)
+    setNextUpcomingEpisode(null)
   }, [itemId])
+
+  const loadedItemId = item?.id ?? null
+  const itemHasSeasons = Boolean(item?.seasons && item.seasons.length > 0)
+  const itemImdbId = formatImdbId(item?.imdb)
+
+  useEffect(() => {
+    setNextUpcomingEpisode(null)
+    if (!loadedItemId || !itemHasSeasons || !itemImdbId || !showEpisodeSchedule) return
+
+    let cancelled = false
+    const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
+
+    void fetchTvMazeSchedule(itemImdbId, { signal: abort ? abort.signal : undefined }).then(schedule => {
+      if (cancelled || !schedule) return
+      setNextUpcomingEpisode(findNextUpcomingEpisode(schedule.episodes))
+    }).catch(() => {})
+
+    return () => {
+      cancelled = true
+      abort?.abort()
+    }
+  }, [loadedItemId, itemHasSeasons, itemImdbId, showEpisodeSchedule])
 
   const resolvedTrailerUrl = item?.trailer?.url || fallbackTrailerUrl
   const canPickRandomEpisode = useMemo(
@@ -1125,6 +1156,23 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
               {duration && <span class="item-duration">{duration}</span>}
               <span class="item-type">{itemTypeLabel}</span>
             </div>
+
+            {nextUpcomingEpisode && (
+              <div class="item-next-episode-badge">
+                {t.nextEpisodeSchedule
+                  .replace('{season}', String(nextUpcomingEpisode.season))
+                  .replace('{episode}', String(nextUpcomingEpisode.number))
+                  .replace('{date}', formatShortIsoDate(nextUpcomingEpisode.airdate, language))
+                  .replace(
+                    '{when}',
+                    nextUpcomingEpisode.daysUntil <= 0
+                      ? t.scheduleToday
+                      : nextUpcomingEpisode.daysUntil === 1
+                        ? t.scheduleTomorrow
+                        : t.scheduleInDays.replace('{days}', String(nextUpcomingEpisode.daysUntil))
+                  )}
+              </div>
+            )}
 
             {genres.length > 0 && (
               <div class="item-genres">

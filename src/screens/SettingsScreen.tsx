@@ -82,6 +82,9 @@ const ALL_SETTINGS: SettingItem[] = [
   { id: 'showContinueWatching', labelKey: 'showContinueWatching', type: 'toggle', section: 'local' },
   { id: 'hideAnime', labelKey: 'hideAnime', type: 'toggle', section: 'local' },
   { id: 'showActorPortraits', labelKey: 'showActorPortraits', type: 'toggle', section: 'local' },
+  { id: 'enableIntroSkip', labelKey: 'enableIntroSkip', type: 'toggle', section: 'local' },
+  { id: 'autoSkipIntro', labelKey: 'autoSkipIntro', type: 'toggle', section: 'local' },
+  { id: 'showEpisodeSchedule', labelKey: 'showEpisodeSchedule', type: 'toggle', section: 'local' },
   { id: 'pinSideMenu', labelKey: 'pinSideMenu', type: 'toggle', section: 'local' },
   { id: 'menuSections', labelKey: 'menuSections', type: 'action', section: 'local' },
   { id: 'language', labelKey: 'language', type: 'language', section: 'local' },
@@ -110,6 +113,9 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [showContinueWatching, setShowContinueWatching] = useState<boolean>(() => getLocalSettings().showContinueWatching)
   const [hideAnime, setHideAnime] = useState<boolean>(() => Boolean(getLocalSettings().hideAnime))
   const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
+  const [enableIntroSkip, setEnableIntroSkip] = useState<boolean>(() => getLocalSettings().enableIntroSkip !== false)
+  const [autoSkipIntro, setAutoSkipIntro] = useState<boolean>(() => Boolean(getLocalSettings().autoSkipIntro))
+  const [showEpisodeSchedule, setShowEpisodeSchedule] = useState<boolean>(() => getLocalSettings().showEpisodeSchedule !== false)
   const [pinSideMenu, setPinSideMenu] = useState<boolean>(() => getLocalSettings().pinSideMenu)
   const [hiddenMenuItems, setHiddenMenuItems] = useState<string[]>(() => normalizeHiddenMenuList(getLocalSettings().hiddenMenuItems))
   const [focusedCol, setFocusedCol] = useState(0)
@@ -429,6 +435,18 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       const newValue = !showActorPortraits
       setShowActorPortraits(newValue)
       saveLocalSettings({ showActorPortraits: newValue })
+    } else if (item.type === 'toggle' && item.id === 'enableIntroSkip') {
+      const newValue = !enableIntroSkip
+      setEnableIntroSkip(newValue)
+      saveLocalSettings({ enableIntroSkip: newValue })
+    } else if (item.type === 'toggle' && item.id === 'autoSkipIntro') {
+      const newValue = !autoSkipIntro
+      setAutoSkipIntro(newValue)
+      saveLocalSettings({ autoSkipIntro: newValue })
+    } else if (item.type === 'toggle' && item.id === 'showEpisodeSchedule') {
+      const newValue = !showEpisodeSchedule
+      setShowEpisodeSchedule(newValue)
+      saveLocalSettings({ showEpisodeSchedule: newValue })
     } else if (item.type === 'toggle' && item.id === 'pinSideMenu') {
       const newValue = !pinSideMenu
       setPinSideMenu(newValue)
@@ -450,7 +468,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setSelectFocusIndex(Math.max(0, selectedIdx))
       setExpandedSelect('language')
     }
-  }, [settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied])
+  }, [settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied])
 
   const handleActivateItem = useCallback(() => {
     const currentItem = columns[focusedCol]?.[focusedRow]
@@ -637,6 +655,36 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             </div>
             <span class="settings-toggle-text">
               {showActorPortraits ? t.on : t.off}
+            </span>
+          </div>
+        )}
+        {item.type === 'toggle' && item.id === 'enableIntroSkip' && (
+          <div class={`settings-toggle ${enableIntroSkip ? 'on' : 'off'}`}>
+            <div class="settings-toggle-track">
+              <div class="settings-toggle-thumb" />
+            </div>
+            <span class="settings-toggle-text">
+              {enableIntroSkip ? t.on : t.off}
+            </span>
+          </div>
+        )}
+        {item.type === 'toggle' && item.id === 'autoSkipIntro' && (
+          <div class={`settings-toggle ${autoSkipIntro ? 'on' : 'off'}`}>
+            <div class="settings-toggle-track">
+              <div class="settings-toggle-thumb" />
+            </div>
+            <span class="settings-toggle-text">
+              {autoSkipIntro ? t.on : t.off}
+            </span>
+          </div>
+        )}
+        {item.type === 'toggle' && item.id === 'showEpisodeSchedule' && (
+          <div class={`settings-toggle ${showEpisodeSchedule ? 'on' : 'off'}`}>
+            <div class="settings-toggle-track">
+              <div class="settings-toggle-thumb" />
+            </div>
+            <span class="settings-toggle-text">
+              {showEpisodeSchedule ? t.on : t.off}
             </span>
           </div>
         )}

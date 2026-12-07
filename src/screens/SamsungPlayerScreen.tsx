@@ -10,6 +10,12 @@ import {
   type VideoFile
 } from '../api/kinopub'
 import { invalidateCache } from '../api/cache'
+import {
+  fetchIntroDbSegments,
+  findActiveSkipSegment,
+  type ActiveSkipSegment,
+  type IntroDbSegments
+} from '../api/introdb'
 import { extractAvplayErrorCode, SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
 import { streamCandidates } from '../tizen/streamCandidates'
 import { playerDiagnostic } from '../tizen/diagnostics'
@@ -183,8 +189,13 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const noticeTimerRef = useRef(0)
   const deviceInfoSeq = useRef(0)
   const deviceSavingRef = useRef(false)
+  const introSegmentsRef = useRef<IntroDbSegments | null>(null)
+  const handledSkipKeysRef = useRef<Set<string>>(new Set())
+  const activeSkipRef = useRef<ActiveSkipSegment | null>(null)
+  const evaluateSkipRef = useRef<(seconds: number) => void>(() => {})
 
   const [currentTime, setCurrentTime] = useState(props.startTime || 0)
+  const [activeSkip, setActiveSkip] = useState<ActiveSkipSegment | null>(null)
   const [duration, setDuration] = useState(0)
   const [seekDelta, setSeekDelta] = useState<number | null>(null)
   const [clockNow, setClockNow] = useState(() => Date.now())
@@ -255,6 +266,88 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   }, [])
 
   const flush = useCallback(() => flushWithTarget(activeTarget.current), [flushWithTarget])
+
+  const clearActiveSkip = useCallback(() => {
+    if (activeSkipRef.current !== null) {
+      activeSkipRef.current = null
+      setActiveSkip(null)
+    }
+  }, [])
+
+  const performSkipSeek = useCallback((targetSec: number, noticeMessage?: string) => {
+    const player = session.current
+    if (!player || liveRef.current) return
+    clearPendingSeek()
+    const maxTime = durationRef.current > 0 ? Math.max(0, durationRef.current - 1) : targetSec
+    const clamped = Math.max(0, Math.min(targetSec, maxTime))
+    time.current = clamped
+    lastDisplayedSecond.current = Math.floor(clamped)
+    setCurrentTime(clamped)
+    if (noticeMessage) showTransientNotice(noticeMessage)
+    void player.seek(clamped).then(
+      performed => {
+        if (performed) flush()
+      },
+      reportError
+    )
+  }, [clearPendingSeek, flush, reportError, showTransientNotice])
+
+  const executeSkipSegment = useCallback((seg: ActiveSkipSegment) => {
+    const segKey = `${seg.kind}:${Math.round(seg.startSec)}-${Math.round(seg.endSec)}`
+    handledSkipKeysRef.current.add(segKey)
+    clearActiveSkip()
+    if (seg.kind === 'outro' && latest.current.onPlayNextEpisode) {
+      flush()
+      skipCleanupFlush.current = true
+      latest.current.onPlayNextEpisode()
+      return
+    }
+    performSkipSeek(seg.endSec)
+  }, [clearActiveSkip, flush, performSkipSeek])
+
+  const dismissSkipSegment = useCallback(() => {
+    const current = activeSkipRef.current
+    if (current) {
+      const segKey = `${current.kind}:${Math.round(current.startSec)}-${Math.round(current.endSec)}`
+      handledSkipKeysRef.current.add(segKey)
+    }
+    clearActiveSkip()
+  }, [clearActiveSkip])
+
+  const evaluateSkipAt = useCallback((seconds: number) => {
+    const segments = introSegmentsRef.current
+    if (!segments || liveRef.current || loading.current) {
+      clearActiveSkip()
+      return
+    }
+    const seg = findActiveSkipSegment(segments, seconds)
+    if (!seg) {
+      clearActiveSkip()
+      return
+    }
+    if (seg.kind === 'outro' && !latest.current.onPlayNextEpisode && !segments.postCredits) {
+      clearActiveSkip()
+      return
+    }
+    const segKey = `${seg.kind}:${Math.round(seg.startSec)}-${Math.round(seg.endSec)}`
+    if (handledSkipKeysRef.current.has(segKey)) {
+      clearActiveSkip()
+      return
+    }
+    if (seg.kind === 'intro' && Boolean(getLocalSettings().autoSkipIntro)) {
+      handledSkipKeysRef.current.add(segKey)
+      clearActiveSkip()
+      performSkipSeek(seg.endSec, tRef.current.introSkipped)
+      return
+    }
+    const prev = activeSkipRef.current
+    if (!prev || prev.kind !== seg.kind || prev.startSec !== seg.startSec || prev.endSec !== seg.endSec) {
+      activeSkipRef.current = seg
+      setActiveSkip(seg)
+    }
+  }, [clearActiveSkip, performSkipSeek])
+
+  evaluateSkipRef.current = evaluateSkipAt
 
   const leave = useCallback(() => {
     loadSequence.current++
@@ -482,6 +575,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
             prefetchedNextRef.current = true
             void getMediaLinks(latest.current.nextEpisodeMediaId).catch(() => {})
           }
+          evaluateSkipRef.current(seconds)
         }
         setSubtitle(subtitleAt(cues.current, seconds - (baseCueShift.current + userCueShiftRef.current)))
       },
@@ -566,6 +660,36 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       document.documentElement.classList.remove('avplay-active')
     }
   }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flushWithTarget, recoverConnection, clearPendingSeek, clearNoticeTimer])
+
+  useEffect(() => {
+    introSegmentsRef.current = null
+    handledSkipKeysRef.current = new Set()
+    clearActiveSkip()
+
+    if (props.isLive || !props.imdbId) return
+    if (getLocalSettings().enableIntroSkip === false) return
+
+    const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const isMovie = props.season === undefined
+    let cancelled = false
+
+    void fetchIntroDbSegments({
+      imdbId: props.imdbId,
+      isMovie,
+      season: props.season,
+      episode: props.episode,
+      signal: abort ? abort.signal : undefined
+    }).then(segments => {
+      if (cancelled || liveRef.current || !segments) return
+      introSegmentsRef.current = segments
+      evaluateSkipRef.current(time.current)
+    }).catch(() => {})
+
+    return () => {
+      cancelled = true
+      abort?.abort()
+    }
+  }, [props.imdbId, props.season, props.episode, props.url, props.isLive, clearActiveSkip])
 
   useEffect(() => {
     if (panel !== 'settings') {
@@ -1129,8 +1253,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {})
   keydownRef.current = (event: KeyboardEvent) => {
     const key = event.keyCode
+    const skipPromptVisible = Boolean(activeSkipRef.current && !toolbar && !panel && !error)
     if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
       if (panel) setPanel(null)
+      else if (skipPromptVisible) dismissSkipSegment()
       else leave()
     } else if (key === KEY_CODES.RED || key === 49) openPanel('quality')
     else if (key === KEY_CODES.GREEN || key === 50) openPanel('audio')
@@ -1163,6 +1289,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       else seek(delta * 10)
     } else if (key === KEY_CODES.ENTER) {
       if (toolbar) buttons[safeButtonIndex]?.apply()
+      else if (skipPromptVisible && activeSkipRef.current) executeSkipSegment(activeSkipRef.current)
       else toggle()
     } else if (key === 457) { setVisible(true); setToolbar(true) }
     else return
@@ -1195,11 +1322,29 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           ? 'episodes'
           : 'playerSettings'
   const subtitleClass = `samsung-subtitle samsung-subtitle-size-${subtitleSize} samsung-subtitle-bg-${subtitleBackground} samsung-subtitle-pos-${subtitlePosition}`
+  const skipPromptLabel = activeSkip
+    ? activeSkip.kind === 'intro'
+      ? t.skipIntro
+      : activeSkip.kind === 'recap'
+        ? t.skipRecap
+        : props.onPlayNextEpisode
+          ? t.skipOutroNext
+          : t.skipOutroCredits
+    : null
 
   return <div class="player-screen samsung-player">
     <object class="samsung-video" type="application/avplayer" aria-label="Samsung AVPlay" />
     {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />{t.loading} {bufferPercent}%</div>}
     {subtitle && <div class={subtitleClass}><span class="samsung-subtitle-text">{subtitle}</span></div>}
+    {activeSkip && skipPromptLabel && !panel && !toolbar && !error && (
+      <button
+        type="button"
+        class="samsung-skip-prompt"
+        onClick={() => executeSkipSegment(activeSkip)}
+      >
+        {skipPromptLabel}
+      </button>
+    )}
     {(visible || error || notice) && <div class="player-overlay">
       <div class="player-top">
         <h1 class="player-title">{props.title}</h1>

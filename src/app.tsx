@@ -32,6 +32,7 @@ import { platformBack } from './platform/service'
 import { mergeResumeTime } from './utils/watching'
 import { buildSeasonsSummary, getEpisodeNeighbors, type EpisodeNavigationTarget, type SeasonSummary } from './utils/episodes'
 import { buildVideosSummary, findVideoByNumber } from './utils/videoVersions'
+import { formatImdbId } from './utils/imdb'
 import { useI18n } from './i18n'
 import { Translations } from './i18n/translations'
 import './styles/global.css'
@@ -54,6 +55,7 @@ interface PlayerState {
   streamingType?: string
   initialQuality?: string
   itemId: number
+  imdbId?: string | null
   mediaId?: number | string
   nextEpisodeMediaId?: number | string
   /** Episode/video number for Kinopub marktime API */
@@ -711,6 +713,7 @@ export function App() {
             streamingType,
             initialQuality,
             itemId,
+            imdbId: formatImdbId(item.imdb),
             mediaId,
             nextEpisodeMediaId,
             video: videoNumber,
@@ -989,6 +992,7 @@ export function App() {
               startTime={state.player.startTime}
               initialAudioIndex={state.player.initialAudioIndex}
               itemId={state.player.itemId}
+              imdbId={state.player.imdbId}
               mediaId={state.player.mediaId}
               nextEpisodeMediaId={state.player.nextEpisodeMediaId}
               isLive={state.player.isLive}

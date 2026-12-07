@@ -4,6 +4,7 @@ import { h } from 'preact'
 import { ItemScreen } from '../../src/screens/ItemScreen'
 import { I18nProvider } from '../../src/i18n/context'
 import * as kinopub from '../../src/api/kinopub'
+import * as tvmaze from '../../src/api/tvmaze'
 import * as storage from '../../src/storage'
 
 vi.mock('../../src/api/kinopub', () => ({
@@ -24,6 +25,14 @@ vi.mock('../../src/api/kinopub', () => ({
 vi.mock('../../src/storage', () => ({
   getLocalSettings: vi.fn(() => ({ defaultQuality: 'auto', playerType: 'native', language: 'en' })),
 }))
+
+vi.mock('../../src/api/tvmaze', async () => {
+  const actual = await vi.importActual<typeof import('../../src/api/tvmaze')>('../../src/api/tvmaze')
+  return {
+    ...actual,
+    fetchTvMazeSchedule: vi.fn(() => Promise.resolve(null))
+  }
+})
 
 function renderWithI18n(component: preact.ComponentChild) {
   return render(
@@ -114,6 +123,7 @@ describe('ItemScreen', () => {
     vi.mocked(kinopub.getItemComments).mockResolvedValue([])
     vi.mocked(kinopub.voteItem).mockResolvedValue({ voted: true, alreadyVoted: false })
     vi.mocked(kinopub.getItemTrailer).mockResolvedValue(null)
+    vi.mocked(tvmaze.fetchTvMazeSchedule).mockResolvedValue(null)
   })
 
   afterEach(() => {
@@ -758,6 +768,57 @@ describe('ItemScreen', () => {
         expect(document.querySelector('.item-summary-details')).not.toBeNull()
       })
       expect(document.querySelectorAll('.item-actor-avatar-img')).toHaveLength(0)
+    })
+  })
+
+  describe('TVMaze upcoming episode schedule', () => {
+    it('shows upcoming episode badge for series with valid IMDb ID and stays silent on failure', async () => {
+      const futureDate = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000)
+      const isoDate = `${futureDate.getUTCFullYear()}-${String(futureDate.getUTCMonth() + 1).padStart(2, '0')}-${String(futureDate.getUTCDate()).padStart(2, '0')}`
+      vi.mocked(storage.getLocalSettings).mockReturnValue({
+        defaultQuality: 'auto',
+        playerType: 'native',
+        showContinueWatching: true,
+        pinSideMenu: false,
+        showEpisodeSchedule: true
+      })
+      vi.mocked(kinopub.getItem).mockResolvedValueOnce({
+        ...mockSeriesDetails,
+        imdb: 903747
+      })
+      vi.mocked(tvmaze.fetchTvMazeSchedule).mockResolvedValueOnce({
+        imdbId: 'tt0903747',
+        showId: 169,
+        name: 'Test Series',
+        status: 'Running',
+        episodes: [
+          { id: 9, season: 2, number: 5, name: 'Upcoming', airdate: isoDate, airstamp: null }
+        ]
+      })
+
+      renderWithI18n(<ItemScreen {...mockProps} itemId={2} />)
+
+      await waitFor(() => {
+        expect(tvmaze.fetchTvMazeSchedule).toHaveBeenCalledWith('tt0903747', expect.any(Object))
+        const badge = document.querySelector('.item-next-episode-badge')
+        expect(badge).not.toBeNull()
+        expect(badge?.textContent).toContain('S2E5')
+      })
+
+      // Failure remains completely silent without breaking the item screen.
+      cleanup()
+      vi.mocked(kinopub.getItem).mockResolvedValueOnce({
+        ...mockSeriesDetails,
+        imdb: 903747
+      })
+      vi.mocked(tvmaze.fetchTvMazeSchedule).mockRejectedValueOnce(new Error('Offline'))
+
+      renderWithI18n(<ItemScreen {...mockProps} itemId={2} />)
+      await waitFor(() => {
+        expect(screen.getAllByText('Test Series').length).toBeGreaterThan(0)
+      })
+      expect(document.querySelector('.item-next-episode-badge')).toBeNull()
+      expect(screen.queryByRole('alert')).toBeNull()
     })
   })
 })

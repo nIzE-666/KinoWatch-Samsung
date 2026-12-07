@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { SamsungPlayerScreen } from '../../src/screens/SamsungPlayerScreen'
 import { I18nProvider } from '../../src/i18n'
 import { getDeviceInfo, getMediaLinks, updateDeviceSettings } from '../../src/api/kinopub'
-import { getLocalSettings, getSavedDisplayModePreference } from '../../src/storage'
+import { fetchIntroDbSegments } from '../../src/api/introdb'
+import { getLocalSettings, getSavedDisplayModePreference, saveLocalSettings } from '../../src/storage'
 import type { AVPlayApi, AVPlayListener, AVPlayState } from '../../src/tizen/avplay'
 
 vi.mock('../../src/api/kinopub', () => ({
@@ -11,6 +12,14 @@ vi.mock('../../src/api/kinopub', () => ({
   getDeviceInfo: vi.fn(),
   updateDeviceSettings: vi.fn()
 }))
+
+vi.mock('../../src/api/introdb', async () => {
+  const actual = await vi.importActual<typeof import('../../src/api/introdb')>('../../src/api/introdb')
+  return {
+    ...actual,
+    fetchIntroDbSegments: vi.fn(() => Promise.resolve(null))
+  }
+})
 
 describe('Samsung player recovery and remote controls', () => {
   let state: AVPlayState
@@ -64,6 +73,7 @@ describe('Samsung player recovery and remote controls', () => {
       }
     })
     vi.mocked(updateDeviceSettings).mockResolvedValue(undefined)
+    vi.mocked(fetchIntroDbSegments).mockResolvedValue(null)
     Element.prototype.scrollIntoView = vi.fn()
   })
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
@@ -528,5 +538,153 @@ describe('Samsung player recovery and remote controls', () => {
     // Panel stays closed and no error notice appears.
     expect(document.querySelector('.samsung-settings-panel')).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows IntroDB skip prompt on intro, skips on OK, and does not re-trigger when seeking back', async () => {
+    vi.mocked(fetchIntroDbSegments).mockResolvedValueOnce({
+      imdbId: 'tt0903747',
+      isMovie: false,
+      season: 1,
+      episode: 2,
+      intro: { startSec: 10, endSec: 50 },
+      recap: null,
+      outro: null,
+      postCredits: null
+    })
+
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series S1E2"
+      itemId={10} imdbId="tt0903747" season={1} episode={2} mediaId={77}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    await waitFor(() => expect(fetchIntroDbSegments).toHaveBeenCalledWith(expect.objectContaining({
+      imdbId: 'tt0903747',
+      isMovie: false,
+      season: 1,
+      episode: 2
+    })))
+
+    // Enter intro window at 15s -> prompt appears.
+    act(() => listener.oncurrentplaytime(15000))
+    await waitFor(() => {
+      expect(document.querySelector('.samsung-skip-prompt')?.textContent).toBe('Skip intro (OK)')
+    })
+
+    // Press OK (13) -> seeks directly to 50s (50000ms) and hides prompt.
+    vi.mocked(api.seekTo).mockClear()
+    key(13)
+    await waitFor(() => {
+      expect(api.seekTo).toHaveBeenCalledWith(50000, expect.any(Function), expect.any(Function))
+    })
+    expect(document.querySelector('.samsung-skip-prompt')).toBeNull()
+
+    // Seeking back into intro window must NOT re-open the prompt.
+    act(() => listener.oncurrentplaytime(20000))
+    expect(document.querySelector('.samsung-skip-prompt')).toBeNull()
+  })
+
+  it('dismisses IntroDB skip prompt on Back without leaving player, then exits on second Back', async () => {
+    vi.mocked(fetchIntroDbSegments).mockResolvedValueOnce({
+      imdbId: 'tt0903747',
+      isMovie: false,
+      season: 1,
+      episode: 2,
+      intro: { startSec: 10, endSec: 50 },
+      recap: null,
+      outro: null,
+      postCredits: null
+    })
+
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series S1E2"
+      itemId={10} imdbId="tt0903747" season={1} episode={2} mediaId={77}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    await waitFor(() => expect(fetchIntroDbSegments).toHaveBeenCalled())
+
+    act(() => listener.oncurrentplaytime(18000))
+    await waitFor(() => expect(document.querySelector('.samsung-skip-prompt')).not.toBeNull())
+
+    // First Back dismisses skip prompt without exiting playback.
+    key(10009)
+    expect(document.querySelector('.samsung-skip-prompt')).toBeNull()
+    expect(onBack).not.toHaveBeenCalled()
+
+    // Second Back leaves the player normally.
+    key(10009)
+    expect(onBack).toHaveBeenCalledOnce()
+  })
+
+  it('auto-skips intro exactly once when autoSkipIntro is enabled and never loops', async () => {
+    saveLocalSettings({ enableIntroSkip: true, autoSkipIntro: true })
+    vi.mocked(fetchIntroDbSegments).mockResolvedValueOnce({
+      imdbId: 'tt0903747',
+      isMovie: false,
+      season: 1,
+      episode: 2,
+      intro: { startSec: 10, endSec: 45 },
+      recap: null,
+      outro: null,
+      postCredits: null
+    })
+
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series S1E2"
+      itemId={10} imdbId="tt0903747" season={1} episode={2} mediaId={77}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    await waitFor(() => expect(fetchIntroDbSegments).toHaveBeenCalled())
+    vi.mocked(api.seekTo).mockClear()
+
+    act(() => listener.oncurrentplaytime(12000))
+    await waitFor(() => {
+      expect(api.seekTo).toHaveBeenCalledTimes(1)
+      expect(api.seekTo).toHaveBeenCalledWith(45000, expect.any(Function), expect.any(Function))
+      expect(screen.getByText('Intro skipped')).toBeDefined()
+    })
+
+    // Re-entering intro range must not auto-skip again.
+    act(() => listener.oncurrentplaytime(15000))
+    expect(api.seekTo).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers Next episode on outro when onPlayNextEpisode exists and flushes progress before switching', async () => {
+    const onPlayNextEpisode = vi.fn()
+    vi.mocked(fetchIntroDbSegments).mockResolvedValueOnce({
+      imdbId: 'tt0903747',
+      isMovie: false,
+      season: 1,
+      episode: 2,
+      intro: null,
+      recap: null,
+      outro: { startSec: 95, endSec: 118 },
+      postCredits: null
+    })
+
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Series S1E2"
+      itemId={10} imdbId="tt0903747" season={1} episode={2} mediaId={77}
+      onPlayNextEpisode={onPlayNextEpisode}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    await waitFor(() => expect(fetchIntroDbSegments).toHaveBeenCalled())
+    onTimeUpdate.mockClear()
+
+    act(() => listener.oncurrentplaytime(100000))
+    await waitFor(() => {
+      expect(document.querySelector('.samsung-skip-prompt')?.textContent).toBe('Next episode (OK)')
+    })
+
+    key(13)
+    expect(onTimeUpdate).toHaveBeenCalledWith(100, { itemId: 10, video: 2, season: 1 })
+    expect(onPlayNextEpisode).toHaveBeenCalledOnce()
   })
 })

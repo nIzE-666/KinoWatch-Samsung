@@ -250,6 +250,39 @@ hostnames, official `/v1/*` features, customizable menu & actor portraits,
   `0` `crossorigin` and `0` `type="module"`). Real-TV verification on
   UE43TU7090UXRU pending coordinator packaging and TV session.
 
+Samsung fork Stage 3 (v2.32 Priority 3 port: direct IntroDB skip intro/recap/outro
+and TVMaze upcoming episode schedule, **2026-12-07**, PC-verified before TV
+re-test):
+- Direct IntroDB skip client & AVPlay integration (`src/utils/imdb.ts`,
+  `src/api/introdb.ts`, `SamsungPlayerScreen.tsx`, `app.tsx`, `storage.ts`,
+  `SettingsScreen.tsx`): normalized raw KinoPub `imdb` IDs (`formatImdbId`),
+  added detached non-blocking `api.introdb.app/segments` fetching with 5000 ms
+  `AbortController` timeout, 100-entry LRU + `localStorage` cache (14 d hits,
+  7 d 404/empty negative cache; transient outages never negative-cached),
+  integer-second segment evaluation with per-episode handled/dismissed keys
+  (no re-trigger/loop on seek-back), optional single-fire `autoSkipIntro`,
+  floating skip prompt (`OK` skip / `Back` dismiss without exiting player /
+  outro next-episode handoff), and Settings toggles (`enableIntroSkip` default
+  on, `autoSkipIntro` default off).
+- Direct TVMaze upcoming schedule (`src/api/tvmaze.ts`, `ItemScreen.tsx`,
+  `SeasonsScreen.tsx`, `formatDate.ts`): added detached non-blocking lookup +
+  episodes fetching keyed on `(loadedItemId, loadedImdbId)` so background
+  `getMediaLinks`/`toggleWatched` updates never cancel or duplicate requests,
+  shared 5000 ms timeout, 80-show LRU + `localStorage` cache (24 h active, 7 d
+  404 or ended without upcoming episodes, compact ≤120 episodes per show),
+  upcoming episode badge on `ItemScreen`, dimmed non-playable upcoming rows on
+  `SeasonsScreen`, and `showEpisodeSchedule` toggle (default on). Both external
+  services are 100% silent on network/offline/404 failures and never block
+  playback or item rendering.
+- Automated baseline (PC): **844 passing tests** across **63 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings, 0 warnings in modified CSS), production bundle
+  **728 907 bytes (728.91 kB)**, gzip **217.80 kB** (`+19.16 kB` / `+5.76 kB`
+  gzip vs Stage 2 `dfce09f`; `0` `aspect-ratio:`, `0` flexbox `gap:`, `0`
+  `:has(`, `0` `inset:`, ES2019 AST-verified `0` `?.`/`??`; `dist/index.html`
+  `0` `crossorigin` and `0` `type="module"`). Real-TV verification on
+  UE43TU7090UXRU pending coordinator packaging and TV session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
