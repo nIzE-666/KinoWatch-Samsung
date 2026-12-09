@@ -54,6 +54,49 @@ describe('preferredDefaults', () => {
     expect(localStorage.getItem('kinowatch_tizen_avc_hls_defaults_applied_v2')).toBe('1')
   })
 
+  it('performs non-destructive v1 -> v2 Samsung migration from HLS4 to HLS without changing server/HEVC/HDR', async () => {
+    vi.stubGlobal('tizen', {})
+    localStorage.setItem('kpuppy_device_defaults_applied', '1')
+    localStorage.setItem('kinowatch_tizen_avc_hls4_defaults_applied', '1')
+    const customSettings: DeviceSettings = {
+      support4k: 1,
+      supportHevc: 1,
+      supportHdr: 1,
+      supportSsl: 1,
+      mixedPlaylist: 0,
+      serverLocation: [
+        { id: 1, label: 'Germany', selected: 1 },
+        { id: 2, label: 'Нидерланды', selected: 0 },
+      ],
+      streamingType: [
+        { id: 10, label: 'HTTP', selected: 0 },
+        { id: 11, label: 'HLS', selected: 0 },
+        { id: 12, label: 'HLS4', selected: 1 },
+      ],
+    }
+    vi.mocked(getDeviceInfo).mockResolvedValue({ id: 99, settings: customSettings })
+    vi.mocked(updateDeviceSettings).mockResolvedValue()
+
+    await applyPreferredDeviceDefaultsOnce()
+
+    expect(updateDeviceSettings).toHaveBeenCalledTimes(1)
+    expect(updateDeviceSettings).toHaveBeenCalledWith(99, { streamingType: 11 })
+    expect(localStorage.getItem('kinowatch_tizen_avc_hls_defaults_applied_v2')).toBe('1')
+  })
+
+  it('skips server update during v1 -> v2 migration if user manually chose HTTP', async () => {
+    vi.stubGlobal('tizen', {})
+    localStorage.setItem('kpuppy_device_defaults_applied', '1')
+    localStorage.setItem('kinowatch_tizen_avc_hls4_defaults_applied', '1')
+    vi.mocked(getDeviceInfo).mockResolvedValue({ id: 99, settings: baseSettings() })
+    vi.mocked(updateDeviceSettings).mockResolvedValue()
+
+    await applyPreferredDeviceDefaultsOnce()
+
+    expect(updateDeviceSettings).not.toHaveBeenCalled()
+    expect(localStorage.getItem('kinowatch_tizen_avc_hls_defaults_applied_v2')).toBe('1')
+  })
+
   it('builds toggles and picks Netherlands + classic HLS', () => {
     expect(buildPreferredDeviceSettings(baseSettings())).toEqual({
       support4k: 1,

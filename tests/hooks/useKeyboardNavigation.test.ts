@@ -148,4 +148,35 @@ describe('createGridNavigationHandlers', () => {
     handlers.onLeft?.()
     expect(onLeftEdge).toHaveBeenCalledTimes(1)
   })
+
+  it('clamps onDown to the last item on a partial final row instead of firing onBottomEdge prematurely', () => {
+    const setFocusedIndex = vi.fn()
+    const onBottomEdge = vi.fn()
+    // 6 items across 4 columns: row 0 = [0,1,2,3], row 1 = [4,5]
+    const row0Col3 = createGridNavigationHandlers({
+      itemCount: 6,
+      itemsPerRow: 4,
+      focusedIndex: 3,
+      setFocusedIndex,
+      onSelect: vi.fn(),
+      onBottomEdge
+    })
+    row0Col3.onDown?.()
+    expect(setFocusedIndex).toHaveBeenCalledWith(5)
+    expect(onBottomEdge).not.toHaveBeenCalled()
+
+    // Already on the last row (index 5) -> fires onBottomEdge.
+    setFocusedIndex.mockClear()
+    const row1Col1 = createGridNavigationHandlers({
+      itemCount: 6,
+      itemsPerRow: 4,
+      focusedIndex: 5,
+      setFocusedIndex,
+      onSelect: vi.fn(),
+      onBottomEdge
+    })
+    row1Col1.onDown?.()
+    expect(setFocusedIndex).not.toHaveBeenCalled()
+    expect(onBottomEdge).toHaveBeenCalledTimes(1)
+  })
 })

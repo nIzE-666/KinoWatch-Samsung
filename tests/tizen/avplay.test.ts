@@ -422,4 +422,26 @@ describe('Samsung AVPlay', () => {
     await secondLoad
     expect(api.setDisplayMethod).toHaveBeenLastCalledWith('PLAYER_DISPLAY_MODE_LETTER_BOX')
   })
+
+  it('cancels an in-flight 15s seek() timer cleanly on close() returning false without unhandled rejection', async () => {
+    const onStage = vi.fn()
+    const player = new SamsungAVPlayer(api, { ...events, onStage })
+    const loaded = player.load('https://example.test/movie.m3u8')
+    prepare()
+    await loaded
+    expect(onStage).toHaveBeenCalledWith('connecting')
+    expect(onStage).toHaveBeenCalledWith('preparing')
+
+    // Start a seek whose native callback never fires.
+    vi.mocked(api.seekTo).mockImplementationOnce(() => {})
+    const pendingSeek = player.seek(45)
+
+    // Closing must immediately settle pendingSeek as false and clear the 15s timer.
+    player.close()
+    await expect(pendingSeek).resolves.toBe(false)
+
+    // Advancing past the 15s seek timeout must NOT trigger any late error or rejection.
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(events.onError).not.toHaveBeenCalled()
+  })
 })

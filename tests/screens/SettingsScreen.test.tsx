@@ -349,5 +349,71 @@ describe('SettingsScreen', () => {
       fireEvent.click(screen.getByText('Episode schedule (TVMaze)'))
       expect(storage.saveLocalSettings).toHaveBeenCalledWith({ showEpisodeSchedule: false })
     })
+
+    it('scrolls .settings-screen vertically to keep lower focused rows visible on 1080p', async () => {
+      renderWithI18n(<SettingsScreen onNavigateToMenu={mockNavigateToMenu} isActive={true} />)
+      await waitFor(() => {
+        expect(document.querySelectorAll('.settings-item').length).toBeGreaterThan(8)
+      })
+
+      const screenEl = document.querySelector('.settings-screen') as HTMLElement
+      Object.defineProperty(screenEl, 'clientHeight', { value: 900, configurable: true })
+      screenEl.scrollTop = 0
+
+      // Switch to Local Settings column (col 1, 13 items tall on 1080p)
+      fireEvent.keyDown(document, { keyCode: 39 })
+      const col1Items = document.querySelectorAll('.settings-section:nth-child(2) .settings-item')
+      col1Items.forEach((el, idx) => {
+        Object.defineProperty(el, 'offsetTop', { value: 180 + idx * 92, configurable: true })
+        Object.defineProperty(el, 'offsetHeight', { value: 76, configurable: true })
+      })
+
+      // Move down to row 10 (y = 1100 + 76 = 1176 > 900 - 80 = 820)
+      for (let i = 0; i < 10; i += 1) {
+        fireEvent.keyDown(document, { keyCode: 40 })
+      }
+      await waitFor(() => {
+        expect(screenEl.scrollTop).toBeGreaterThan(200)
+      })
+
+      // Returning to row 0 resets scrollTop back to 0 so section title is visible.
+      for (let i = 0; i < 10; i += 1) {
+        fireEvent.keyDown(document, { keyCode: 38 })
+      }
+      await waitFor(() => {
+        expect(screenEl.scrollTop).toBe(0)
+      })
+    })
+
+    it('wraps speedtest modal in dark overlay backdrop and ignores Enter while speedtest is running', async () => {
+      vi.mocked(kinopub.getDeviceInfo).mockResolvedValueOnce({
+        id: 7,
+        settings: {
+          support4k: 1,
+          supportHevc: 0,
+          supportHdr: 0,
+          supportSsl: 1,
+          mixedPlaylist: 0,
+          serverLocation: [
+            { id: 10, label: 'Netherlands', selected: 1 },
+            { id: 20, label: 'Germany', selected: 0 }
+          ],
+          streamingType: []
+        }
+      })
+      vi.mocked(speedtest.runSpeedtest).mockImplementationOnce(() => new Promise(() => {}))
+
+      renderWithI18n(<SettingsScreen onNavigateToMenu={mockNavigateToMenu} isActive={true} />)
+      await waitFor(() => expect(screen.getByText('Server Speedtest')).toBeDefined())
+
+      fireEvent.click(screen.getByText('Server Speedtest'))
+      expect(document.querySelector('.settings-modal-overlay')).not.toBeNull()
+      expect(document.querySelector('.settings-speedtest-modal')).not.toBeNull()
+
+      // Pressing Enter mid-test must not close the modal or apply a half-tested server.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(document.querySelector('.settings-speedtest-modal')).not.toBeNull()
+      expect(kinopub.updateDeviceSettings).not.toHaveBeenCalled()
+    })
   })
 })

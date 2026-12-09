@@ -688,4 +688,131 @@ describe('Samsung player recovery and remote controls', () => {
     expect(onTimeUpdate).toHaveBeenCalledWith(100, { itemId: 10, video: 2, season: 1 })
     expect(onPlayNextEpisode).toHaveBeenCalledOnce()
   })
+
+  it('shows advisory dead-CDN banner when stuck at 0% and switches server on OK with paused=false', async () => {
+    let openCount = 0
+    vi.mocked(api.prepareAsync).mockImplementation((success) => {
+      openCount += 1
+      if (openCount === 1) {
+        // First open hangs at 0% on a dead CDN node.
+        return
+      }
+      state = 'READY'
+      success()
+    })
+    const fetchSpy = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchSpy)
+
+    mount()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900)
+    })
+
+    await waitFor(() => {
+      const banner = document.querySelector('.samsung-dead-cdn-banner')
+      expect(banner).not.toBeNull()
+      expect(banner?.textContent).toContain('Netherlands')
+      expect(banner?.textContent).toContain('Germany')
+    })
+
+    // Pressing OK switches to Germany, refreshes links, and resumes playing (paused=false).
+    key(13)
+    await waitFor(() => {
+      expect(updateDeviceSettings).toHaveBeenCalledWith(99, { serverLocation: 2 })
+      expect(getMediaLinks).toHaveBeenCalledWith(77, { refresh: true, signal: expect.any(AbortSignal) })
+      expect(api.play).toHaveBeenCalledOnce()
+    })
+    expect(state).toBe('PLAYING')
+    expect(document.querySelector('.samsung-dead-cdn-banner')).toBeNull()
+  })
+
+  it('toggles VOD engine in Panel 5 and persists playerType setting', async () => {
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+    expect(document.querySelector('.vod-engine-badge')?.textContent).toBe('AVPlay')
+
+    // Open Panel 5 (key '5' / 53) and navigate to Engine row (index 3: 0=letterbox, 1=fullscreen, 2=auto, 3=engine).
+    key(53)
+    await waitFor(() => expect(document.querySelector('.samsung-settings-panel')).not.toBeNull())
+    key(40)
+    key(40)
+    key(40)
+    key(13) // Switch AVPlay -> MSE (jsdom has no MediaSource so it persists preference and cleanly falls back to AVPlay)
+
+    await waitFor(() => {
+      expect(getLocalSettings().playerType).toBe('builtin')
+    })
+    // Still safely playing after fallback without crashing.
+    await waitFor(() => expect(state).toBe('PLAYING'))
+  })
+
+  it('isolates concurrent subtitle track fetches and clears loading notice immediately when switching to Off', async () => {
+    const signals: AbortSignal[] = []
+    let resolveSecond!: (res: Response) => void
+    const fetchSpy = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal)
+      if (url.includes('sub1.srt')) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        })
+      }
+      return new Promise<Response>(resolve => {
+        resolveSecond = resolve
+      })
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    render(<I18nProvider><SamsungPlayerScreen
+      url={files[1].url.hls!} files={files} initialQuality="720p" title="Sub Test"
+      mediaId={77}
+      subtitles={[
+        { lang: 'ru', title: 'Russian', url: 'https://example.test/sub1.srt' },
+        { lang: 'en', title: 'English', url: 'https://example.test/sub2.srt' }
+      ]}
+      onBack={onBack} onTimeUpdate={onTimeUpdate}
+    /></I18nProvider>)
+
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    // Open subtitle menu (key '3' / 51): index 0 = Off, 1 = Russian, 2 = English
+    key(51)
+    key(40) // Russian
+    key(13) // Start hanging fetch for sub1.srt
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith('https://example.test/sub1.srt', expect.anything()))
+
+    // Switch to English while Russian is still in-flight -> must abort Russian without nulling English's controller.
+    // Opening the subtitles menu resets menu focus to index 0 (Off), so 2 Down presses select English.
+    key(51)
+    key(40) // Russian
+    key(40) // English
+    key(13)
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith('https://example.test/sub2.srt', expect.anything()))
+    expect(signals[0]?.aborted).toBe(true)
+    expect(signals[1]?.aborted).toBe(false)
+
+    // Switch to Off while English is still in-flight -> menu opens at index 0 (Off), Enter selects Off immediately.
+    key(51)
+    key(13)
+    expect(signals[1]?.aborted).toBe(true)
+    expect(document.querySelector('.samsung-message')).toBeNull()
+
+    // Late resolution of aborted second request does not resurrect subtitles.
+    resolveSecond({
+      ok: true,
+      headers: { get: () => null },
+      arrayBuffer: async () => new TextEncoder().encode('1\n00:00:00,000 --> 00:00:10,000\nLate Cue\n').buffer
+    } as unknown as Response)
+    await act(async () => { await Promise.resolve() })
+    expect(document.querySelector('.samsung-subtitle-overlay')).toBeNull()
+  })
+
+  it('does not flush progress via onTimeUpdate when playback position is still 0s', async () => {
+    vi.mocked(api.play).mockImplementationOnce(() => { state = 'PLAYING' })
+    mount()
+    await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
+
+    key(10009) // Back immediately at 0s
+    expect(onBack).toHaveBeenCalledOnce()
+    expect(onTimeUpdate).not.toHaveBeenCalled()
+  })
 })

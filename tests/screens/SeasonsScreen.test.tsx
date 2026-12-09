@@ -349,5 +349,30 @@ describe('SeasonsScreen', () => {
       expect(document.querySelector('.seasons-upcoming-section')).toBeNull()
       expect(screen.queryByRole('alert')).toBeNull()
     })
+
+    it('preserves hook order across loading -> loaded -> loading -> empty transitions without throwing', async () => {
+      let resolveSecond!: (value: typeof mockSeriesDetails) => void
+      vi.mocked(kinopub.getItem)
+        .mockResolvedValueOnce(mockSeriesDetails)
+        .mockImplementationOnce(() => new Promise(resolve => { resolveSecond = resolve }))
+
+      const { rerender } = renderWithI18n(<SeasonsScreen {...mockProps} itemId={123} />)
+      await waitFor(() => {
+        expect(screen.getByText('Test Series')).toBeDefined()
+      })
+
+      // Transition from loaded back to loading (different itemId) then to empty seasons.
+      rerender(
+        <I18nProvider>
+          <SeasonsScreen {...mockProps} itemId={456} />
+        </I18nProvider>
+      )
+      expect(document.querySelector('.seasons-screen')).not.toBeNull()
+
+      resolveSecond({ ...mockSeriesDetails, id: 456, seasons: [] })
+      await waitFor(() => {
+        expect(document.querySelector('.seasons-empty')).not.toBeNull()
+      })
+    })
   })
 })

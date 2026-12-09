@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { streamCandidates, liveStreamCandidates, withAc3Default } from '../../src/tizen/streamCandidates'
+import { streamCandidates, buildStreamCandidates, liveStreamCandidates, withAc3Default } from '../../src/tizen/streamCandidates'
+import { getStreamUrl, hasHlsAudioSegment, withHlsAudioIndex } from '../../src/platform/media'
 
 describe('Samsung format fallback', () => {
   it('prefers HLS streams before HTTP MP4 and keeps selected HLS audio', () => {
@@ -95,5 +96,50 @@ describe('Samsung format fallback', () => {
       'https://example.test/hls/master-v1a1.m3u8?ac3default=1',
       'https://example.test/movie.mp4'
     ])
+  })
+
+  it('orders HLS candidates by streamingType (classic hls default vs explicit hls4 / hls2)', () => {
+    const urls = {
+      hls: 'https://example.test/hls/master-v1a1.m3u8',
+      hls4: 'https://example.test/hls4/master.m3u8',
+      hls2: 'https://example.test/hls2/master.m3u8',
+      http: 'https://example.test/movie.mp4'
+    }
+    expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false)).toEqual([
+      urls.hls,
+      urls.hls4,
+      urls.hls2,
+      urls.http
+    ])
+    expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false, 'hls4')).toEqual([
+      urls.hls4,
+      urls.hls,
+      urls.hls2,
+      urls.http
+    ])
+    expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false, 'hls2')).toEqual([
+      urls.hls2,
+      urls.hls,
+      urls.hls4,
+      urls.http
+    ])
+  })
+
+  it('supports index-v1-aN and master-v1aN HLS audio rewriting and honours explicit preferredType in getStreamUrl', () => {
+    expect(hasHlsAudioSegment('https://cdn.test/index-v1-a1.m3u8?t=1')).toBe(true)
+    expect(hasHlsAudioSegment('https://cdn.test/master-v1a1.m3u8')).toBe(true)
+    expect(hasHlsAudioSegment('https://cdn.test/hls4/master.m3u8')).toBe(false)
+    expect(withHlsAudioIndex('https://cdn.test/index-v1-a1.m3u8?t=1', 2)).toBe('https://cdn.test/index-v1-a3.m3u8?t=1')
+
+    const urls = {
+      hls: 'https://cdn.test/master-v1a1.m3u8',
+      hls4: 'https://cdn.test/hls4.m3u8',
+      hls2: 'https://cdn.test/hls2.m3u8',
+      http: 'https://cdn.test/movie.mp4'
+    }
+    const files = [{ quality: '1080p', url: urls }]
+    expect(getStreamUrl(files, 'auto', undefined, { preferClassicHls: true })).toBe(urls.hls)
+    expect(getStreamUrl(files, 'auto', 'hls4', { preferClassicHls: true })).toBe(urls.hls4)
+    expect(getStreamUrl(files, 'auto', 'hls2', { preferClassicHls: true })).toBe(urls.hls2)
   })
 })

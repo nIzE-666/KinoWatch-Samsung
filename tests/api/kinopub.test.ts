@@ -1074,6 +1074,53 @@ describe('kinopub API', () => {
       const secondTime = new URL(String(mockFetch.mock.calls[1][0])).searchParams.get('time')
       expect([firstTime, secondTime]).toEqual(['100', '400'])
     })
+
+    it('coalesces intermediate queued marktime calls for the same target to the latest timestamp', async () => {
+      let releaseFirst: (() => void) | null = null
+      mockFetch
+        .mockImplementationOnce(() => new Promise(resolve => {
+          releaseFirst = () => resolve({ ok: true, status: 200, json: async () => ({}) })
+        }))
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) })
+
+      const p1 = markTime({ id: 9, time: 100, video: 1 })
+      await vi.waitFor(() => expect(releaseFirst).not.toBeNull())
+      const p2 = markTime({ id: 9, time: 200, video: 1 })
+      const p3 = markTime({ id: 9, time: 450, video: 1 })
+      releaseFirst!()
+      await Promise.all([p1, p2, p3])
+
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(new URL(String(mockFetch.mock.calls[0][0])).searchParams.get('time')).toBe('100')
+      expect(new URL(String(mockFetch.mock.calls[1][0])).searchParams.get('time')).toBe('450')
+    })
+
+    it('marks cached video watched/status=1 when markTime is within 30s of duration', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            item: {
+              id: 321,
+              title: 'Finishable Movie',
+              type: 'movie',
+              year: 2024,
+              posters: {},
+              videos: [{ number: 1, title: '', duration: 1000, files: [], audios: [], watching: { time: 0, status: -1 } }]
+            }
+          })
+        })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) })
+
+      await getItem(321)
+      await markTime({ id: 321, time: 980, video: 1 })
+      const cached = await getItem(321)
+
+      expect(cached.videos?.[0].watched).toBe(1)
+      expect(cached.videos?.[0].watching?.status).toBe(1)
+      expect(cached.videos?.[0].watching?.time).toBe(980)
+    })
   })
 
   describe('getWatchingProgress', () => {
@@ -1173,6 +1220,12 @@ describe('kinopub API', () => {
       const url = new URL(call[0])
       expect(url.searchParams.get('video')).toBe('5')
       expect(url.searchParams.get('season')).toBe('1')
+    })
+
+    it('throws ApiError when toggleWatched responds with non-OK status', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) })
+
+      await expect(toggleWatched({ id: 123, video: 1 })).rejects.toThrow(ApiError)
     })
   })
 
@@ -2990,6 +3043,38 @@ describe('kinopub API', () => {
       expect(getActiveApiBaseUrl()).toBe('https://backup.example.com')
       vi.useRealTimers()
     })
+
+    it('gives the final candidate host the full request timeout instead of the shorter failover probe timeout', async () => {
+      vi.useFakeTimers()
+      saveLocalSettings({ apiBaseUrl: 'https://backup.example.com' })
+      setLastGoodApiBase(DEFAULT_API_BASE_URL)
+
+      mockFetch
+        .mockRejectedValueOnce(new TypeError('Primary host offline'))
+        .mockImplementationOnce((_url, init) => new Promise((resolve, reject) => {
+          const timer = window.setTimeout(() => {
+            resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              json: async () => ({ items: [{ id: 8, title: 'Slow Backup', stream: 'https://edge.test/8.m3u8' }] })
+            })
+          }, FAILOVER_PROBE_TIMEOUT_MS + 1500)
+          init?.signal?.addEventListener('abort', () => {
+            window.clearTimeout(timer)
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        }))
+
+      const promise = getTVChannels()
+      await vi.advanceTimersByTimeAsync(FAILOVER_PROBE_TIMEOUT_MS + 2000)
+      const channels = await promise
+
+      expect(channels).toHaveLength(1)
+      expect(channels[0].title).toBe('Slow Backup')
+      expect(mockFetch.mock.calls[1][0]).toBe('https://backup.example.com/v1/tv')
+      vi.useRealTimers()
+    })
   })
 
   describe('Priority 2 API features (comments, voting, trailer, subtitles, hideAnime, history & unlink)', () => {
@@ -3164,6 +3249,50 @@ describe('kinopub API', () => {
 
       const details = await getItem(555)
       expect(details.imdb).toBe(903747)
+    })
+
+    it('reuses a single refresh across concurrent 401 responses without logging the user out', async () => {
+      localStorage.setItem('kpuppy_tokens', JSON.stringify({
+        access: 'expired-token',
+        refresh: 'refresh-1',
+        expiresAt: Date.now() + 3600000
+      }))
+
+      let refreshCalls = 0
+      mockFetch.mockImplementation(async (input: string, init?: RequestInit) => {
+        if (input.includes('/oauth2/token')) {
+          refreshCalls += 1
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              access_token: 'fresh-token',
+              refresh_token: 'refresh-2',
+              expires_in: 3600
+            })
+          }
+        }
+        const headers = init?.headers as Record<string, string> | undefined
+        if (headers?.Authorization === 'Bearer expired-token') {
+          return { ok: false, status: 401, json: async () => ({}) }
+        }
+        if (headers?.Authorization === 'Bearer fresh-token') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              user: { username: 'alive', avatar: '', subscription: { active: true, end_time: 100, days: 10 } }
+            })
+          }
+        }
+        return { ok: false, status: 500, json: async () => ({}) }
+      })
+
+      const [u1, u2] = await Promise.all([getUser(), getUser()])
+      expect(u1.username).toBe('alive')
+      expect(u2.username).toBe('alive')
+      expect(refreshCalls).toBe(1)
+      expect(JSON.parse(localStorage.getItem('kpuppy_tokens') || '{}').access).toBe('fresh-token')
     })
   })
 })

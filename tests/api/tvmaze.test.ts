@@ -125,4 +125,45 @@ describe('TVMaze direct episode schedule client', () => {
       { number: 6, daysUntil: 14 }
     ])
   })
+
+  it('prunes old aired episodes and caps stored upcoming episodes to 40 earliest in localStorage', async () => {
+    const todayMs = Date.now()
+    const makeDate = (offsetDays: number) => new Date(todayMs + offsetDays * 86_400_000).toISOString().slice(0, 10)
+    const manyEpisodes = [
+      // 10 old episodes from years ago -> must all be pruned
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: i + 1,
+        season: 1,
+        number: i + 1,
+        name: `Past ${i + 1}`,
+        airdate: makeDate(-365 + i),
+        airstamp: null
+      })),
+      // 55 future episodes out of order -> must keep earliest 40 sorted ascending
+      ...Array.from({ length: 55 }, (_, i) => ({
+        id: 100 + i,
+        season: 2,
+        number: 55 - i,
+        name: `Future ${55 - i}`,
+        airdate: makeDate(56 - i),
+        airstamp: null
+      }))
+    ]
+
+    global.fetch = vi.fn(async (input) => {
+      const url = String(input)
+      if (url.includes('/lookup/shows')) {
+        return { ok: true, status: 200, json: async () => ({ id: 700, name: 'Long Show', status: 'Running' }) } as unknown as Response
+      }
+      return { ok: true, status: 200, json: async () => manyEpisodes } as unknown as Response
+    })
+
+    const schedule = await fetchTvMazeSchedule('tt0700700')
+    expect(schedule?.episodes).toHaveLength(40)
+    expect(schedule?.episodes[0].number).toBe(1)
+    expect(schedule?.episodes[39].number).toBe(40)
+
+    const raw = JSON.parse(localStorage.getItem('kpuppy_tvmaze_cache') || '{}')
+    expect(raw.tt0700700.data.episodes).toHaveLength(40)
+  })
 })

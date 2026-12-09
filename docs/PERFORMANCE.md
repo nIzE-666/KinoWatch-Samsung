@@ -301,6 +301,74 @@ speedtest fix, **2026-12-07**, PC-verified):
   `flexbox-gap` warnings), production bundle **729 302 bytes (729.30 kB)**,
   gzip **217.97 kB** (ES2019 AST-verified `0` `?.`/`??`).
 
+Samsung fork VOD Upgrades A/B/C + Audit 1 & Audit 2 bugfix pass
+(**2026-12-09**, PC-verified before TV re-test):
+- Upgrade A — Classic `hls` priority & non-destructive `v2` migration
+  (`src/platform/media.ts`, `src/tizen/streamCandidates.ts`,
+  `src/preferredDefaults.ts`, `src/screens/SamsungPlaybackScreen.tsx`,
+  `src/screens/SamsungPlayerScreen.tsx`, `src/app.tsx`):
+  prioritizes muxed classic `HLS` (`master-v1aN.m3u8` / `index-v1-aN.m3u8`,
+  ~2x faster AVPlay startup than demuxed `HLS4`) while respecting explicit
+  `streamingType` (`hls4`/`hls2`/`http`) and keeping rewritten primary HLS
+  first so audio switches are never hijacked back to `hls4`; adds
+  non-destructive `v1 -> v2` migration (`kinowatch_tizen_avc_hls_defaults_applied_v2`)
+  that updates only `streamingType` from `HLS4` to `HLS` without changing the
+  user's `serverLocation`, `support4k`, `supportHevc`, or `supportHdr`; tracks
+  in-player quality across episode transitions and clears
+  `kpuppy_playback_progress` on logout.
+- Upgrade B — Advisory 2–3 s dead-CDN detector & live startup stages
+  (`src/tizen/cdnProbe.ts`, `src/tizen/avplay.ts`,
+  `src/screens/SamsungPlayerScreen.tsx`):
+  emits live startup stage transitions (`connecting`, `preparing`, `buffering`,
+  `resuming`) instead of static `0%`; runs `probeStreamCdn` in parallel (250 ms
+  deferred) while loading at `0%` using plain CORS `GET` (no `Range` header, 0
+  `OPTIONS` preflight), 8000 ms timeout (above 5.3 s cold TLS), 1-hop `.m3u8`
+  resolution to the CDN host, immediate `body.cancel()` on media headers (0
+  media bytes buffered in JS heap), and 2-probe fast-fail confirmation (300 ms
+  retry) before showing an advisory 1-press `OK` server-switch banner
+  (`paused: false`).
+- Upgrade C — Unified optional VOD MSE engine (`src/tizen/vodMse.ts`,
+  `src/player/mseHls.ts`, `src/screens/SamsungPlayerScreen.tsx`, `src/app.tsx`):
+  routes Tizen VOD unconditionally through `SamsungPlaybackScreen` /
+  `SamsungPlayerScreen` with live `AVPlay <-> MSE (hls.js)` switching in Panel
+  `5` and Settings (`createTizenVodHls()`: `enableWorker: true`,
+  `maxBufferLength: 15`, `maxMaxBufferLength: 25`, `maxBufferSize: 20 MB`,
+  `backBufferLength: 10`), strict single-HW-decoder teardown (`close()`,
+  `.avplay-active` toggle, `rAF + 50 ms` settle on `mse -> avplay`), and
+  automatic `MSE -> AVPlay` fallback when only demuxed `hls4` or unsupported
+  codecs are available (never sending `?ac3default=1` to MSE).
+- Audit 1 & Audit 2 playback, API, memory & UI/CSS fixes:
+  registered key `'5'` on Tizen; raised speedtest budgets (`6500 ms` connect /
+  `18000 ms` total) with `ru2` hosts; gave the final API mirror candidate full
+  timeout and cancelled unconsumed response bodies on failover; prevented
+  concurrent `401` double-refresh logouts; coalesced queued `markTime` writes,
+  marked cached items completed within 30 s of duration, and guarded `0 s`
+  flushes; cancelled pending 15 s `AVPlay.seek()` timers cleanly on `close()` /
+  `suspend()`; isolated concurrent subtitle fetch aborts; fixed
+  `SamsungLivePlayerScreen` 403 level-ban reset and EPG re-init loop; pruned
+  past TVMaze episodes and capped stored upcoming episodes at 40 per show
+  (shrinking 80-show `localStorage` usage from `> 1 MB` to `< 25 KB`); gated
+  hidden `ItemScreen` full-details actor portraits on `detailsExpanded`; fixed
+  `VirtualGrid` unfocused (`-1`) top-side virtualization; resolved
+  `SettingsScreen` 1080p vertical scroll + modal backdrops + running speedtest
+  `OK` guard, `SeasonsScreen` Rules of Hooks ordering, `HistoryScreen`
+  empty-section focus & 2-button movie clear dialog, `SearchScreen` retry/empty
+  focus recovery, `gridNavigation` partial last-row `Down`, `MainScreen` and
+  `CategoryScreen` focus clamping + `hideAnime` sparse-page auto-advance,
+  `BookmarksScreen` input `Left`/`Right`/`Enter` + safe `Cancel` delete default,
+  `CollectionsScreen` `ensureAllLoaded` guards, `.screen-overlay` stacking
+  context trap, `ItemScreen` voted focus contrast + wrapped 2-row action bar
+  navigation, and removed remaining `inset:` / `overflow-wrap: anywhere` rules
+  (all 4 webOS/Tizen banner canvas stages remain untouched).
+- Updated PC baseline: **880 passing tests** across **65 test files**,
+  `tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0 errors (0
+  `flexbox-gap` warnings), production bundle **769 993 bytes (769.99 kB)**,
+  gzip **228.41 kB** (`dist/assets/index-CeLLskwq.js`, ES2019 AST-verified `0`
+  `?.`/`??`, `0` `aspect-ratio:`, `0` flexbox `gap:`, `0` `:has(`, `0`
+  `inset:`, `0` `overflow-wrap: anywhere`; `dist/index.html` `0` `crossorigin`
+  and `0` `type="module"`). Real-TV verification on UE43TU7090UXRU pending next
+  device session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
@@ -364,6 +432,16 @@ errors; as of **2026-11-25** both ESLint (`npm run lint`) and Stylelint
 add new lint debt.
 
 ## 4. Implemented optimizations
+
+### KinoWatch Tizen VOD Upgrades A/B/C & Audit 1+2 pass (2026-12-09)
+
+| Area | Current design | Expected effect |
+| --- | --- | --- |
+| VOD stream startup & migration | Classic muxed `hls` (`master-v1aN.m3u8`) prioritized by default on Tizen with non-destructive `v1 -> v2` migration and rewritten primary HLS preserved first | Cuts AVPlay VOD preparation latency (~2x faster than demuxed `hls4`) while preserving user server/codec settings and audio-track switches |
+| Dead-CDN detection & startup UX | Advisory parallel `probeStreamCdn` (plain CORS GET, 8 s timeout, 0 buffered media bytes, 2-probe fast-fail) + live AVPlay/MSE startup stage labels + 1-press `OK` server switch | Surfaces unresponsive CDN nodes within ~2–3 s instead of leaving users staring at `0%` without false-positiving 5.3 s cold TLS handshakes |
+| Unified VOD MSE engine | `SamsungVodMsePlayer` + `createTizenVodHls()` (15 s forward / 25 s max / 10 s back / 20 MB cap, `enableWorker: true`) integrated inside `SamsungPlayerScreen` with strict HW-decoder teardown and auto-fallback to AVPlay | Offers faster ~4.4 s MSE startup on muxed classic `hls` streams while staying within Tizen 5.5 ARMv7 RAM bounds and safely falling back on `hls4`/unsupported codecs |
+| Storage, images & virtualization | TVMaze cache prunes past episodes and caps to 40 earliest upcoming per show; `ItemScreen` gates hidden full-details actor portraits on `detailsExpanded`; `VirtualGrid` skips `focusedRow` clamp when `focusedIndex === -1` | Reduces 80-show TVMaze `localStorage` footprint from `> 1 MB` to `< 25 KB`, eliminates 12 hidden Chromium 69 actor JPEG fetches on item open, and restores top-side virtualization for unfocused grids |
+| Auth, API & UI focus hygiene | Concurrent `401` single-refresh reuse, `markTime` per-target coalescing, final-host full failover timeout, `AVPlay.seek()` cancel on `close()`, Settings 1080p scroll + modal overlays, and D-pad focus/hook fixes across catalog screens | Eliminates spurious token logouts, redundant seek queues, leaked seek timers, and remote focus traps on 1080p TVs |
 
 ### KinoWatch Tizen Live TV & resilience pass (2026-12-06)
 
@@ -484,12 +562,14 @@ based on likely TV impact.
    `src/api/cache.ts` enforces a 250-entry LRU cap, key-boundary
    `invalidateCache()` matching, and `invalidationVersion` (`isCurrent()`)
    protection for `withInflight` and `cachedFetch` (upstream PR #2).
-6. **hls.js runs on the main thread with 40-second buffers.** *(Partially mitigated 2026-12-06)*
-   Tizen Live TV (`createTizenLiveHls()`) now caps live buffers at 15 s
+6. **hls.js runs on the main thread with 40-second buffers.** *(Mitigated for Tizen 2026-12-06 / 2026-12-09)*
+   Tizen Live TV (`createTizenLiveHls()`) caps live buffers at 15 s
    back/forward (`maxMaxBufferLength: 30`, `maxBufferSize: 20 MB`,
-   `enableWorker: false`) and webOS `createLiveHls()` adds
-   `backBufferLength: 30`. Measure buffering, memory, and dropped frames on
-   real TVs before tuning further.
+   `enableWorker: false`), Tizen VOD MSE (`createTizenVodHls()`) uses
+   `enableWorker: true` with `maxBufferLength: 15`, `maxMaxBufferLength: 25`,
+   `backBufferLength: 10`, and `maxBufferSize: 20 MB`, and webOS
+   `createLiveHls()` adds `backBufferLength: 30`. Measure buffering, memory,
+   and dropped frames on real TVs before tuning further.
 7. ~~**The decoded source for the item banner may remain alive after canvas
    draw.**~~ *(Implemented 2026-11-26 / 2026-12-06)*
    `ItemScreen` calls `releaseImage()` right after `drawBannerCover` and zeroes

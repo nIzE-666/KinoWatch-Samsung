@@ -216,5 +216,51 @@ describe('HistoryScreen', () => {
         expect(kinopub.clearHistoryForMedia).toHaveBeenCalledWith(901)
       })
     })
+
+    it('reconciles focus from empty series section to movies after deleting the last series and uses 2-button dialog for movies', async () => {
+      const items = [
+        historyItem({
+          id: 10,
+          mediaId: 901,
+          title: 'Only Series',
+          type: 'serial',
+          episodeInfo: { season: 1, episode: 1, title: '' }
+        }),
+        historyItem({
+          id: 20,
+          mediaId: 902,
+          title: 'Solo Movie',
+          type: 'movie'
+        })
+      ]
+      vi.mocked(kinopub.getHistory).mockResolvedValue(pageResult(items, 1, 1))
+
+      renderWithI18n(<HistoryScreen {...mockProps} />)
+      await waitFor(() => {
+        expect(screen.getByText('Only Series')).toBeDefined()
+        expect(screen.getByText('Solo Movie')).toBeDefined()
+      })
+
+      // Delete the only series (Red -> Right -> Right -> Enter = clear full item)
+      fireEvent.keyDown(document, { keyCode: 403 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+
+      // Focus must automatically move to the remaining movie card instead of trapping on empty series.
+      await waitFor(() => {
+        expect(screen.queryByText('Only Series')).toBeNull()
+        const focusedCard = document.querySelector('.history-movies-grid .movie-card.focused')
+        expect(focusedCard).not.toBeNull()
+      })
+
+      // Pressing Red on the movie (even with mediaId=902, no episodeInfo) renders only 2 buttons: Cancel + Clear history.
+      fireEvent.keyDown(document, { keyCode: 403 })
+      await waitFor(() => {
+        const buttons = document.querySelectorAll('.history-dialog-button')
+        expect(buttons).toHaveLength(2)
+        expect(buttons[0].classList.contains('focused')).toBe(true)
+      })
+    })
   })
 })

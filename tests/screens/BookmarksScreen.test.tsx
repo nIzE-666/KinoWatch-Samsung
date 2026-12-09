@@ -221,5 +221,48 @@ describe('BookmarksScreen', () => {
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(document.querySelector('.bookmarks-folders')).not.toBeNull()
     })
+
+    it('defaults delete-folder confirmation focus to Cancel and keeps input focused on Left/Right while submitting on Enter', async () => {
+      const { fireEvent } = await import('@testing-library/preact')
+      vi.mocked(kinopub.getBookmarkFolders).mockResolvedValue([mockFolder])
+      vi.mocked(kinopub.createBookmarkFolder).mockResolvedValue({ id: 2, title: 'Sci-Fi', count: 0, created: 0, updated: 0 })
+
+      renderWithI18n(<BookmarksScreen {...mockProps} />)
+      await waitFor(() => {
+        expect(screen.getByText('Test Folder')).toBeDefined()
+      })
+
+      // Press Red (403) -> delete confirm opens with Cancel (index 0) focused.
+      fireEvent.keyDown(document, { keyCode: 403 })
+      await waitFor(() => {
+        const buttons = document.querySelectorAll('.bookmarks-dialog-button')
+        expect(buttons).toHaveLength(2)
+        expect(buttons[0].classList.contains('focused')).toBe(true)
+      })
+      // Pressing Enter immediately cancels without deleting.
+      fireEvent.keyDown(document, { keyCode: 13 })
+      expect(kinopub.deleteBookmarkFolder).not.toHaveBeenCalled()
+      expect(document.querySelector('.bookmarks-dialog')).toBeNull()
+
+      // Open Create Folder dialog via click, focus input, press Left/Right -> input stays focused.
+      fireEvent.click(document.querySelector('.bookmarks-folder-create') as HTMLElement)
+      const input = await waitFor(() => {
+        const el = document.querySelector('.bookmarks-dialog-input') as HTMLInputElement
+        expect(el).not.toBeNull()
+        return el
+      })
+      input.focus()
+      fireEvent.input(input, { target: { value: 'Sci-Fi' } })
+      fireEvent.keyDown(document, { keyCode: 39 }) // Right while typing must not blur input
+      fireEvent.keyDown(document, { keyCode: 37 }) // Left while typing must not blur input
+      expect(document.activeElement).toBe(input)
+      expect(input.classList.contains('focused')).toBe(true)
+
+      // Pressing Enter inside the input submits createBookmarkFolder.
+      fireEvent.keyDown(input, { key: 'Enter', keyCode: 13 })
+      await waitFor(() => {
+        expect(kinopub.createBookmarkFolder).toHaveBeenCalledWith('Sci-Fi')
+      })
+    })
   })
 })

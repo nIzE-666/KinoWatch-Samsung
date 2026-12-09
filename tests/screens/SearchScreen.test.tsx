@@ -324,6 +324,22 @@ describe('SearchScreen', () => {
       await waitFor(() => {
         expect(screen.getByText('Existing Movie')).toBeDefined()
         expect(document.querySelector('.search-error')).toBeNull()
+        // Focus must recover from 'retry' directly onto the first result card.
+        expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+      })
+    })
+
+    it('moves focus from results back to query when initialQuery returns zero results', async () => {
+      vi.mocked(kinopub.searchItems).mockResolvedValueOnce({
+        items: [],
+        pagination: { current: 1, total: 1, totalItems: 0, perpage: 48 }
+      })
+
+      renderWithI18n(<SearchScreen {...mockProps} initialQuery="NoSuchActor" initialField="actor" />)
+
+      await waitFor(() => {
+        expect(document.querySelector('.search-empty')).not.toBeNull()
+        expect(document.querySelector('.search-input-container.focused')).not.toBeNull()
       })
     })
   })

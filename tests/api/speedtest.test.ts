@@ -77,6 +77,11 @@ describe('CDN speedtest', () => {
       'speed.msk-static-07.cdntogo.net',
       'speed.msk-static-05.cdntogo.net'
     ])
+    expect(getSpeedtestCandidateHosts('ru2')).toEqual([
+      'speed.spb-static-01.cdntogo.net',
+      'speed.msk-static-06.cdntogo.net',
+      'speed.msk-static-07.cdntogo.net'
+    ])
     expect(getSpeedtestCandidateHosts('msk')).toEqual([
       'speed.msk-static-06.cdntogo.net',
       'speed.msk-static-07.cdntogo.net',
