@@ -251,8 +251,14 @@ export function BookmarksScreen({
   const foldersHandlers = useMemo(() => {
     if (showCreateDialog) {
       return {
-        onLeft: () => setDialogFocusIndex(prev => Math.max(0, prev - 1)),
-        onRight: () => setDialogFocusIndex(prev => Math.min(2, prev + 1)),
+        onLeft: () => {
+          if (document.activeElement === folderInputRef.current) return
+          setDialogFocusIndex(prev => Math.max(0, prev - 1))
+        },
+        onRight: () => {
+          if (document.activeElement === folderInputRef.current) return
+          setDialogFocusIndex(prev => Math.min(2, prev + 1))
+        },
         onUp: () => setDialogFocusIndex(0),
         onDown: () => setDialogFocusIndex(prev => (prev === 0 ? 2 : prev)),
         onEnter: () => {
@@ -306,7 +312,7 @@ export function BookmarksScreen({
       onRed: () => {
         if (folders[focusedIndex]) {
           setShowDeleteConfirm(true)
-          setDialogFocusIndex(1)
+          setDialogFocusIndex(0)
         }
       }
     }
@@ -456,13 +462,14 @@ export function BookmarksScreen({
           onClick={() => {
             setShowCreateDialog(true)
             setNewFolderName(t.newFolderName)
+            setDialogFocusIndex(0)
           }}
         >
           <div class="bookmarks-folder-title">+ {t.createFolder}</div>
         </div>
       </div>
       {folders.length > 0 && (
-        <div class="bookmarks-hint">{t.deleteFolder}: Red</div>
+        <div class="bookmarks-hint">{t.deleteFolderHint}</div>
       )}
 
       {showCreateDialog && (
@@ -475,6 +482,14 @@ export function BookmarksScreen({
               class={`bookmarks-dialog-input ${dialogFocusIndex === 0 ? 'focused' : ''}`}
               value={newFolderName}
               onInput={(e) => setNewFolderName((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.keyCode === 13) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  folderInputRef.current?.blur()
+                  void handleCreateFolder()
+                }
+              }}
             />
             <div class="bookmarks-dialog-buttons">
               <button

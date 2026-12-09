@@ -8,7 +8,10 @@
 /* Full-bleed backdrop. The image mounts only after being pre-decoded in JS. */
 .item-banner {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   background-color: #0a0a0a;
   overflow: hidden;
   pointer-events: none;
@@ -16,7 +19,10 @@
 
 .item-banner-loading {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -28,7 +34,10 @@
    keeps the frame uncrushed when the expanding side menu narrows the banner. */
 .item-banner-image {
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 0;
   display: block;
   width: 100%;
@@ -42,7 +51,10 @@
 .item-banner::after {
   content: '';
   position: absolute;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 1;
   background: linear-gradient(
     to top,
@@ -79,7 +91,10 @@
 .item-summary::before {
   content: '';
   position: absolute;
-  inset: -200px -90px -24px -32px;
+  top: -200px;
+  right: -90px;
+  bottom: -24px;
+  left: -32px;
   z-index: 0;
   background: radial-gradient(
     ellipse 125% 90% at 0% 100%,
@@ -379,7 +394,7 @@
 
 .item-detail-value {
   color: #d2d2d2;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .item-detail-list {
@@ -674,7 +689,10 @@
 
 .item-dropdown-backdrop {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 99;
 }
 
@@ -733,13 +751,14 @@
   font-weight: 500;
 }
 
-.item-dropdown-option.focused {
-  background: rgba(229, 9, 20, 0.3);
-  color: #ffffff;
-}
-
 .item-dropdown-option.selected {
   color: #e50914;
+}
+
+.item-dropdown-option.focused,
+.item-dropdown-option.selected.focused {
+  background: rgba(229, 9, 20, 0.3);
+  color: #ffffff;
 }
 
 .item-dropdown-option.selected::after {
@@ -936,6 +955,12 @@
 .item-button-compact.is-voted {
   border-color: #46d369;
   background: rgba(70, 211, 105, 0.25);
+}
+
+.item-button-compact.is-voted.focused {
+  border-color: #ffffff;
+  background: #e50914;
+  color: #ffffff;
 }
 
 .item-feedback-notice {

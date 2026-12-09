@@ -136,16 +136,26 @@
   color: #666;
 }
 
-.settings-select-dropdown {
+.settings-modal-overlay {
   position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: rgba(0, 0, 0, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.settings-select-dropdown {
+  position: relative;
   background: #1f1f1f;
   border-radius: var(--radius-md);
   border: 2px solid #e50914;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.8);
-  z-index: 100;
+  z-index: 1001;
   min-width: 300px;
   max-height: 400px;
   overflow-y: auto;
@@ -182,15 +192,12 @@
 }
 
 .settings-modal {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  position: relative;
   background: #1a1a1a;
   border-radius: var(--radius-md);
   border: 2px solid #e50914;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.85);
-  z-index: 120;
+  z-index: 1001;
   padding: 28px 32px;
   min-width: 560px;
   max-width: 780px;

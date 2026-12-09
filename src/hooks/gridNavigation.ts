@@ -47,9 +47,10 @@ export function createGridNavigationHandlers({
     },
     onDown: () => {
       if (itemCount <= 0) return
-      const newIndex = focusedIndex + safePerRow
-      if (newIndex < itemCount) {
-        setFocusedIndex(newIndex)
+      const currentRow = Math.floor(focusedIndex / safePerRow)
+      const lastRow = Math.floor((itemCount - 1) / safePerRow)
+      if (currentRow < lastRow) {
+        setFocusedIndex(Math.min(focusedIndex + safePerRow, itemCount - 1))
       } else {
         onBottomEdge?.()
       }

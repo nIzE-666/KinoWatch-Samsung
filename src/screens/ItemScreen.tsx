@@ -237,6 +237,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const [userVote, setUserVote] = useState<'up' | 'down' | null>(null)
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null)
   const detailsPageRef = useRef<HTMLElement>(null)
+  const actionsRef = useRef<HTMLDivElement>(null)
   const commentsListRef = useRef<HTMLDivElement>(null)
   const bannerCanvasRef = useRef<HTMLCanvasElement>(null)
   const similarFetchedForRef = useRef<number | null>(null)
@@ -810,7 +811,8 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       }
     }
 
-    const hasSeries = Boolean(item?.seasons && item.seasons.length > 0)
+    const hasSeries = Boolean(item?.seasons && item.seasons.length > 0) ||
+      (!item && (preview?.type === 'serial' || preview?.type === 'docuserial' || preview?.type === 'tvshow'))
     const hasVersions = movieVersions.length > 1
     const hasSimilar = similarItems.length > 0
     const hasTrailer = Boolean(resolvedTrailerUrl)
@@ -989,6 +991,40 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       }
     }
 
+    const findVerticalActionNeighbor = (direction: 'up' | 'down'): FocusArea | null => {
+      const container = actionsRef.current
+      if (!container) return null
+      const nodes = Array.from(container.querySelectorAll<HTMLElement>('[data-action-area]'))
+      const currentEl = nodes.find(el => el.getAttribute('data-action-area') === focusArea)
+      if (!currentEl) return null
+      const currentTop = currentEl.offsetTop
+      const currentCenter = currentEl.offsetLeft + currentEl.offsetWidth / 2
+      const candidates = nodes.filter(el => (
+        direction === 'down'
+          ? el.offsetTop > currentTop + 10
+          : el.offsetTop < currentTop - 10
+      ))
+      if (candidates.length === 0) return null
+      let nearestRowTop = candidates[0].offsetTop
+      for (const el of candidates) {
+        if (Math.abs(el.offsetTop - currentTop) < Math.abs(nearestRowTop - currentTop)) {
+          nearestRowTop = el.offsetTop
+        }
+      }
+      const rowNodes = candidates.filter(el => Math.abs(el.offsetTop - nearestRowTop) <= 10)
+      let best = rowNodes[0]
+      let bestDist = Math.abs((best.offsetLeft + best.offsetWidth / 2) - currentCenter)
+      for (const el of rowNodes) {
+        const dist = Math.abs((el.offsetLeft + el.offsetWidth / 2) - currentCenter)
+        if (dist < bestDist) {
+          best = el
+          bestDist = dist
+        }
+      }
+      const area = best.getAttribute('data-action-area') as FocusArea | null
+      return area && actionRow.includes(area) ? area : null
+    }
+
     return {
       onBack,
       onUp: () => {
@@ -1000,12 +1036,24 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
           const idx = Math.max(0, movieVersions.findIndex(video => video.number === selectedVideoNumber))
           dispatch({ type: 'SET_DROPDOWN_FOCUS_INDEX', index: idx })
           dispatch({ type: 'SET_FOCUS_AREA', area: 'versionSelect' })
-        } else if (hasGenres) {
-          dispatch({ type: 'SET_FOCUS_AREA', area: 'genres' })
-          dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+        } else {
+          const upperAction = findVerticalActionNeighbor('up')
+          if (upperAction) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: upperAction })
+          } else if (hasGenres) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'genres' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          }
         }
       },
-      onDown: openDetails,
+      onDown: () => {
+        const lowerAction = findVerticalActionNeighbor('down')
+        if (lowerAction) {
+          dispatch({ type: 'SET_FOCUS_AREA', area: lowerAction })
+        } else {
+          openDetails()
+        }
+      },
       onLeft: () => {
         const idx = actionRow.indexOf(focusArea)
         if (idx > 0) {
@@ -1212,8 +1260,8 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
               />
             )}
 
-            <div class="item-actions">
-                <div class="item-play-container">
+            <div class="item-actions" ref={actionsRef}>
+                <div class="item-play-container" data-action-area="play">
                   <button
                     type="button"
                     class={`item-button item-button-primary ${focusArea === 'play' || focusArea === 'qualitySelect' ? 'focused' : ''}`}
@@ -1270,7 +1318,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                   )}
                 </div>
                 {movieVersions.length > 1 && selectedVideo && (
-                  <div class="item-play-container">
+                  <div class="item-play-container" data-action-area="version">
                     <button
                       type="button"
                       class={`item-button item-button-secondary item-version-button ${focusArea === 'version' || focusArea === 'versionSelect' ? 'focused' : ''}`}
@@ -1318,6 +1366,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {hasSeasons && (
                   <button
                     type="button"
+                    data-action-area="seasons"
                     class={`item-button item-button-secondary ${focusArea === 'seasons' ? 'focused' : ''}`}
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'seasons' })}
                     onClick={() => onSelectSeries(itemId)}
@@ -1331,6 +1380,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {canPickRandomEpisode && (
                   <button
                     type="button"
+                    data-action-area="randomEpisode"
                     class={`item-button item-button-secondary ${focusArea === 'randomEpisode' ? 'focused' : ''}`}
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'randomEpisode' })}
                     onClick={handlePlayRandomEpisode}
@@ -1342,6 +1392,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {hasSeasons && (
                   <button
                     type="button"
+                    data-action-area="watching"
                     class={`item-button item-button-secondary ${focusArea === 'watching' ? 'focused' : ''}`}
                     disabled={watchingToggleLoading}
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'watching' })}
@@ -1353,6 +1404,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 )}
                 <button
                   type="button"
+                  data-action-area="watchlist"
                   class={`item-button item-button-secondary ${focusArea === 'watchlist' ? 'focused' : ''}`}
                   disabled={watchlistLoading}
                   onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'watchlist' })}
@@ -1364,6 +1416,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {resolvedTrailerUrl && (
                   <button
                     type="button"
+                    data-action-area="trailer"
                     class={`item-button item-button-secondary ${focusArea === 'trailer' ? 'focused' : ''}`}
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'trailer' })}
                     onClick={() => {
@@ -1379,6 +1432,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {item && (
                   <button
                     type="button"
+                    data-action-area="comments"
                     class={`item-button item-button-secondary ${focusArea === 'comments' ? 'focused' : ''}`}
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'comments' })}
                     onClick={openCommentsModal}
@@ -1389,6 +1443,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {item && (
                   <button
                     type="button"
+                    data-action-area="voteUp"
                     class={`item-button item-button-secondary item-button-compact ${focusArea === 'voteUp' ? 'focused' : ''} ${userVote === 'up' ? 'is-voted' : ''}`}
                     disabled={voteLoading}
                     aria-label={t.voteLike}
@@ -1401,6 +1456,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 {item && (
                   <button
                     type="button"
+                    data-action-area="voteDown"
                     class={`item-button item-button-secondary item-button-compact ${focusArea === 'voteDown' ? 'focused' : ''} ${userVote === 'down' ? 'is-voted' : ''}`}
                     disabled={voteLoading}
                     aria-label={t.voteDislike}
@@ -1454,10 +1510,11 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
               )}
             </div>
             <ItemDetails
+              key={itemId}
               countries={countries}
               directors={directors}
               actors={cast}
-              showActorPortraits={showActorPortraits}
+              showActorPortraits={Boolean(showActorPortraits && detailsExpanded)}
               maxActorPortraits={12}
               audios={audios}
               subtitles={subtitles}

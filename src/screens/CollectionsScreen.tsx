@@ -59,7 +59,11 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const [savedCollectionIndex, setSavedCollectionIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
   const itemsRequestIdRef = useRef(0)
+  const ensureAllInflightRef = useRef<Promise<Collection[]> | null>(null)
+  const viewModeRef = useRef<ViewMode>(viewMode)
+  viewModeRef.current = viewMode
   const collectionsRef = useRef(collections)
   collectionsRef.current = collections
   const hasMoreRef = useRef(hasMore)
@@ -77,6 +81,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
     try {
       const response = await getCollections(page, COLLECTIONS_PER_PAGE)
+      if (!mountedRef.current) return
       if (append) {
         setCollections(prev => {
           const seen = new Set(prev.map(c => c.id))
@@ -88,20 +93,25 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       setHasMore(page < response.pagination.total)
       setCurrentPage(page)
     } catch (err) {
+      if (!mountedRef.current) return
       if (import.meta.env.DEV) console.error('Failed to load collections:', err)
       if (!append) {
         setCollections([])
         setHasMore(false)
       }
     } finally {
-      setLoading(false)
-      setLoadingMore(false)
+      if (mountedRef.current) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [])
 
   useEffect(() => {
+    mountedRef.current = true
     loadCollectionsPage(1, false)
     return () => {
+      mountedRef.current = false
       itemsRequestIdRef.current += 1
     }
   }, [loadCollectionsPage])
@@ -114,35 +124,52 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   /** Fetch every remaining page so shuffle / A–Z operate on the full catalog. */
   const ensureAllLoaded = useCallback(async (): Promise<Collection[]> => {
+    if (ensureAllInflightRef.current) return ensureAllInflightRef.current
     const all = collectionsRef.current.slice()
     if (!hasMoreRef.current) return all
 
-    setLoadingMore(true)
-    try {
-      let page = currentPageRef.current
-      let more: boolean = true
-      const seen = new Set(all.map(c => c.id))
-      while (more) {
-        page += 1
-        const response = await getCollections(page, COLLECTIONS_PER_PAGE)
-        for (const item of response.items) {
-          if (!seen.has(item.id)) {
-            seen.add(item.id)
-            all.push(item)
+    const promise = (async (): Promise<Collection[]> => {
+      setLoadingMore(true)
+      try {
+        let page = currentPageRef.current
+        let more = true
+        const seen = new Set(all.map(c => c.id))
+        while (more) {
+          if (!mountedRef.current || viewModeRef.current !== 'collections') {
+            return all
           }
+          page += 1
+          const response = await getCollections(page, COLLECTIONS_PER_PAGE)
+          if (!mountedRef.current || viewModeRef.current !== 'collections') {
+            return all
+          }
+          for (const item of response.items) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id)
+              all.push(item)
+            }
+          }
+          more = page < response.pagination.total
         }
-        more = page < response.pagination.total
+        if (mountedRef.current) {
+          setCollections(all)
+          setCurrentPage(page)
+          setHasMore(false)
+        }
+        return all
+      } catch (err) {
+        if (import.meta.env.DEV) console.error('Failed to load all collections:', err)
+        return all
+      } finally {
+        ensureAllInflightRef.current = null
+        if (mountedRef.current) {
+          setLoadingMore(false)
+        }
       }
-      setCollections(all)
-      setCurrentPage(page)
-      setHasMore(false)
-      return all
-    } catch (err) {
-      if (import.meta.env.DEV) console.error('Failed to load all collections:', err)
-      return all
-    } finally {
-      setLoadingMore(false)
-    }
+    })()
+
+    ensureAllInflightRef.current = promise
+    return promise
   }, [])
 
   const getPageJumpSize = useCallback(() => {
@@ -225,12 +252,14 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   const shuffleCollections = useCallback(async () => {
     const all = await ensureAllLoaded()
+    if (!mountedRef.current || viewModeRef.current !== 'collections') return
     setCollections(shuffleInPlace(all))
     setFocusedIndex(0)
   }, [ensureAllLoaded])
 
   const sortCollectionsAz = useCallback(async () => {
     const all = await ensureAllLoaded()
+    if (!mountedRef.current || viewModeRef.current !== 'collections') return
     const locale = language === 'en' ? 'en' : language
     setCollections(
       [...all].sort((a, b) => a.title.localeCompare(b.title, locale, { sensitivity: 'base' }))

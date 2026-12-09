@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'preact/hooks'
 import { BookmarkFolder } from '../api/kinopub'
 import { useI18n } from '../i18n'
 
@@ -11,10 +12,24 @@ interface FolderDialogProps {
 
 export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, onSelect, onConfirm }: FolderDialogProps) {
   const { t } = useI18n()
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const container = dialogRef.current
+    const focused = container?.querySelector('.item-folder-option.focused') as HTMLElement | null
+    if (!container || !focused) return
+    const top = focused.offsetTop
+    const height = focused.offsetHeight
+    if (top < container.scrollTop) {
+      container.scrollTop = top
+    } else if (top + height > container.scrollTop + container.clientHeight) {
+      container.scrollTop = top + height - container.clientHeight
+    }
+  }, [focusedIndex, folders.length])
 
   return (
     <div class="item-folder-dialog-overlay">
-      <div class="item-folder-dialog">
+      <div class="item-folder-dialog" ref={dialogRef}>
         <h2>{t.addToBookmarks}</h2>
         <div class="item-folder-list">
           {folders.map((folder, idx) => (

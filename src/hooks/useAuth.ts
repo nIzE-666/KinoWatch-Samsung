@@ -1,6 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import { requestDeviceCode, pollForToken, DeviceCodeResponse } from '../api/kinopub'
-import { saveTokens, clearTokens, isAuthenticated as checkAuth } from '../storage'
+import { saveTokens, clearTokens, isAuthenticated as checkAuth, readStorage } from '../storage'
+import { getTranslations, isLanguage } from '../i18n/translations'
+import { detectSystemLanguage } from '../i18n/systemLanguage'
+
+function getAuthTranslations() {
+  const saved = readStorage('kpuppy_language')
+  const lang = isLanguage(saved) ? saved : detectSystemLanguage()
+  return getTranslations(lang)
+}
 
 export interface AuthState {
   isAuthenticated: boolean
@@ -46,7 +54,7 @@ export function useAuth(): UseAuthResult {
       setState(prev => ({
         ...prev,
         isLoading: false,
-        error: err instanceof Error ? err.message : 'Failed to start authentication'
+        error: err instanceof Error ? err.message : getAuthTranslations().authStartFailed
       }))
     }
   }, [])
@@ -76,7 +84,7 @@ export function useAuth(): UseAuthResult {
       if (Date.now() >= expiresAt.current) {
         setDeviceCode(null)
         setPollInterval(null)
-        setState(prev => ({ ...prev, userCode: null, verificationUri: null, error: 'Код истёк. Нажмите OK, чтобы получить новый.' }))
+        setState(prev => ({ ...prev, userCode: null, verificationUri: null, error: getAuthTranslations().authCodeExpired }))
         return
       }
       busy = true
@@ -102,7 +110,7 @@ export function useAuth(): UseAuthResult {
         if (cancelled) return
         setState(prev => ({
           ...prev,
-          error: err instanceof Error ? err.message : 'Authentication failed'
+          error: err instanceof Error ? err.message : getAuthTranslations().authFailed
         }))
         setDeviceCode(null)
         setPollInterval(null)

@@ -95,10 +95,12 @@ export function VirtualGrid<T>({
       Math.ceil((scrollMetrics.top + scrollMetrics.height) / rowHeight) + bufferRows
     )
     // Keep the focused cell mounted for D-pad / scroll-into-view, without
-    // expanding to the entire list when focus is far from the viewport.
-    const focusedRow = Math.floor(Math.max(0, Math.min(focusedIndex, Math.max(0, items.length - 1))) / itemsPerRow)
-    if (focusedRow < startRow) startRow = Math.max(0, focusedRow - bufferRows)
-    if (focusedRow >= endRow) endRow = Math.min(totalRows, focusedRow + bufferRows + 1)
+    // expanding to the entire list when focus is far from the viewport or unfocused (-1).
+    if (focusedIndex >= 0 && focusedIndex < items.length) {
+      const focusedRow = Math.floor(focusedIndex / itemsPerRow)
+      if (focusedRow < startRow) startRow = Math.max(0, focusedRow - bufferRows)
+      if (focusedRow >= endRow) endRow = Math.min(totalRows, focusedRow + bufferRows + 1)
+    }
     const startIndex = startRow * itemsPerRow
     const endIndex = Math.min(items.length, endRow * itemsPerRow)
     return { startIndex, endIndex, startRow }

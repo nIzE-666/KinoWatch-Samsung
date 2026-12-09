@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import { Audio, Subtitle, Person } from '../api/kinopub'
 import { getAudioTrackName } from '../storage'
 import { useI18n } from '../i18n'
@@ -45,6 +45,10 @@ export function ItemDetails({
 }: ItemDetailsProps) {
   const { t } = useI18n()
   const [failedPortraits, setFailedPortraits] = useState<Record<string, true>>({})
+
+  useEffect(() => {
+    setFailedPortraits({})
+  }, [actors])
   const visibleActors = maxActors === undefined ? (actors || []) : (actors?.slice(0, maxActors) || [])
   const portraitLimit = maxActorPortraits ?? (maxActors ?? 12)
   const visibleDirectors = directors?.slice(0, 3) || []

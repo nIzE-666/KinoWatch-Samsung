@@ -165,10 +165,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setLoadingMore(true)
     try {
       let page = listPage + 1
-      const collected = [...listItems]
+      const appended: HistoryItem[] = []
       let hasMore = true
-      const before = collected.length
-      while (hasMore && collected.length === before) {
+      while (hasMore && appended.length === 0) {
         const response = await getHistory(page, HISTORY_PER_PAGE)
         if (listRequestIdRef.current !== requestId) return
         hasMore = page < response.pagination.total
@@ -176,13 +175,15 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           if (viewMode === 'series' ? !isHistorySeriesType(item.type) : isHistorySeriesType(item.type)) continue
           if (seenIdsRef.current.has(item.id)) continue
           seenIdsRef.current.add(item.id)
-          collected.push(item)
+          appended.push(item)
         }
         page += 1
         if (!hasMore) break
       }
       if (listRequestIdRef.current !== requestId) return
-      setListItems(collected)
+      if (appended.length > 0) {
+        setListItems(prev => [...prev, ...appended])
+      }
       setListPage(page - 1)
       setListHasMore(hasMore)
     } catch (err) {
@@ -195,7 +196,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         setLoadingMore(false)
       }
     }
-  }, [viewMode, listHasMore, listPage, listItems])
+  }, [viewMode, listHasMore, listPage])
 
   const backToHub = useCallback(() => {
     listRequestIdRef.current += 1
@@ -244,15 +245,26 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     try {
       if (mode === 'media' && target.mediaId && typeof clearHistoryForMedia === 'function') {
         await clearHistoryForMedia(target.mediaId)
-        setHubItems(prev => prev.filter(i => i.mediaId !== target.mediaId))
-        setListItems(prev => prev.filter(i => i.mediaId !== target.mediaId))
+        setHubItems(prev => {
+          const next = prev.filter(i => i.mediaId !== target.mediaId)
+          if (!next.some(i => i.id === target.id)) {
+            seenIdsRef.current.delete(target.id)
+          }
+          return next
+        })
+        setListItems(prev => {
+          const next = prev.filter(i => i.mediaId !== target.mediaId)
+          if (!next.some(i => i.id === target.id)) {
+            seenIdsRef.current.delete(target.id)
+          }
+          return next
+        })
       } else {
         await clearHistoryForItem(target.id)
         setHubItems(prev => prev.filter(i => i.id !== target.id))
         setListItems(prev => prev.filter(i => i.id !== target.id))
         seenIdsRef.current.delete(target.id)
       }
-      setFocusedIndex(prev => Math.max(0, prev - 1))
       setClearTarget(null)
       setClearFocusIndex(0)
     } catch (err) {
@@ -261,6 +273,75 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       setActionLoading(false)
     }
   }, [actionLoading, clearTarget])
+
+  useEffect(() => {
+    if (loading) return
+    if (viewMode === 'hub') {
+      if (hubFocus === 'series' && seriesPreview.length === 0) {
+        if (moviesPreview.length > 0) {
+          setHubFocus('movies')
+          setFocusedIndex(0)
+        } else if (seriesShowAll) {
+          setHubFocus('series-all')
+          setFocusedIndex(0)
+        } else if (moviesShowAll) {
+          setHubFocus('movies-all')
+          setFocusedIndex(0)
+        } else if (focusedIndex !== 0) {
+          setFocusedIndex(0)
+        }
+        return
+      }
+      if (hubFocus === 'movies' && moviesPreview.length === 0) {
+        if (seriesPreview.length > 0) {
+          setHubFocus('series')
+          setFocusedIndex(0)
+        } else if (moviesShowAll) {
+          setHubFocus('movies-all')
+          setFocusedIndex(0)
+        } else if (seriesShowAll) {
+          setHubFocus('series-all')
+          setFocusedIndex(0)
+        } else if (focusedIndex !== 0) {
+          setFocusedIndex(0)
+        }
+        return
+      }
+      if (hubFocus === 'series-all' && !seriesShowAll) {
+        if (seriesPreview.length > 0) {
+          setHubFocus('series')
+          setFocusedIndex(0)
+        } else if (moviesPreview.length > 0) {
+          setHubFocus('movies')
+          setFocusedIndex(0)
+        }
+        return
+      }
+      if (hubFocus === 'movies-all' && !moviesShowAll) {
+        if (moviesPreview.length > 0) {
+          setHubFocus('movies')
+          setFocusedIndex(0)
+        } else if (seriesPreview.length > 0) {
+          setHubFocus('series')
+          setFocusedIndex(0)
+        }
+        return
+      }
+      const activeLen = hubFocus === 'series'
+        ? seriesPreview.length
+        : hubFocus === 'movies'
+          ? moviesPreview.length
+          : 0
+      if (activeLen > 0) {
+        setFocusedIndex(prev => Math.min(prev, activeLen - 1))
+      } else if (focusedIndex !== 0) {
+        setFocusedIndex(0)
+      }
+    } else {
+      const maxIdx = Math.max(0, listItems.length - 1)
+      setFocusedIndex(prev => (prev > maxIdx ? maxIdx : prev))
+    }
+  }, [loading, viewMode, hubFocus, seriesPreview.length, moviesPreview.length, seriesShowAll, moviesShowAll, listItems.length, focusedIndex])
 
   const hubHandlers = useMemo(() => {
     if (hubFocus === 'series-all') {
@@ -395,7 +476,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     openClearDialog
   ])
 
-  const clearDialogOptionCount = clearTarget?.mediaId ? 3 : 2
+  const canClearSingleEpisode = Boolean(clearTarget?.mediaId && clearTarget?.episodeInfo)
+  const clearDialogOptionCount = canClearSingleEpisode ? 3 : 2
 
   const clearDialogHandlers = useMemo(() => ({
     onLeft: () => setClearFocusIndex(prev => Math.max(0, prev - 1)),
@@ -406,13 +488,13 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     onEnter: () => {
       if (clearFocusIndex === 0) {
         closeClearDialog()
-      } else if (clearTarget?.mediaId && clearFocusIndex === 1) {
+      } else if (canClearSingleEpisode && clearFocusIndex === 1) {
         void executeClearHistory('media')
       } else {
         void executeClearHistory('item')
       }
     }
-  }), [clearDialogOptionCount, clearFocusIndex, clearTarget, closeClearDialog, executeClearHistory])
+  }), [clearDialogOptionCount, clearFocusIndex, canClearSingleEpisode, closeClearDialog, executeClearHistory])
 
   const loadingHandlers = useMemo(() => ({
     onBack: viewMode === 'hub' ? onNavigateToMenu : backToHub,
@@ -514,7 +596,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           >
             {t.cancel}
           </button>
-          {clearTarget.mediaId && (
+          {canClearSingleEpisode && (
             <button
               type="button"
               class={`history-dialog-button history-dialog-button-danger ${clearFocusIndex === 1 ? 'focused' : ''}`}
@@ -527,12 +609,12 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           )}
           <button
             type="button"
-            class={`history-dialog-button history-dialog-button-danger ${clearFocusIndex === (clearTarget.mediaId ? 2 : 1) ? 'focused' : ''}`}
+            class={`history-dialog-button history-dialog-button-danger ${clearFocusIndex === (canClearSingleEpisode ? 2 : 1) ? 'focused' : ''}`}
             disabled={actionLoading}
-            onMouseEnter={() => setClearFocusIndex(clearTarget.mediaId ? 2 : 1)}
+            onMouseEnter={() => setClearFocusIndex(canClearSingleEpisode ? 2 : 1)}
             onClick={() => { void executeClearHistory('item') }}
           >
-            {clearTarget.mediaId ? t.clearHistoryAll : t.clearHistory}
+            {canClearSingleEpisode ? t.clearHistoryAll : t.clearHistory}
           </button>
         </div>
       </div>

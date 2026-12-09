@@ -127,6 +127,9 @@ export interface Translations {
   authVisit: string
   authEnterCode: string
   authWaiting: string
+  authCodeExpired: string
+  authStartFailed: string
+  authFailed: string
 
   // Errors
   errorLoading: string
@@ -190,6 +193,7 @@ export interface Translations {
   removeFromBookmarks: string
   createFolder: string
   deleteFolder: string
+  deleteFolderHint: string
   newFolderName: string
   confirmDelete: string
   collectionsShuffle: string
@@ -465,6 +469,9 @@ const en: Translations = {
   authVisit: 'kino.watch/device',
   authEnterCode: 'Enter the code:',
   authWaiting: 'Waiting for authorization...',
+  authCodeExpired: 'Code expired. Press OK to get a new one.',
+  authStartFailed: 'Failed to get activation code. Press OK to try again.',
+  authFailed: 'Authentication failed. Press OK to try again.',
 
   errorLoading: 'Failed to load',
   errorNoItems: 'No items found',
@@ -522,6 +529,7 @@ const en: Translations = {
   removeFromBookmarks: 'Remove from Bookmarks',
   createFolder: 'Create Folder',
   deleteFolder: 'Delete Folder',
+  deleteFolderHint: 'Red — Delete Folder',
   newFolderName: 'New Folder',
   confirmDelete: 'Delete this folder?',
   collectionsShuffle: 'Shuffle',
@@ -783,6 +791,9 @@ const ru: Translations = {
   authVisit: 'kino.watch/device',
   authEnterCode: 'Введите код:',
   authWaiting: 'Ожидание авторизации...',
+  authCodeExpired: 'Код истёк. Нажмите OK, чтобы получить новый.',
+  authStartFailed: 'Не удалось получить код активации. Нажмите OK для повтора.',
+  authFailed: 'Ошибка авторизации. Нажмите OK для повтора.',
 
   errorLoading: 'Ошибка загрузки',
   errorNoItems: 'Ничего не найдено',
@@ -840,6 +851,7 @@ const ru: Translations = {
   removeFromBookmarks: 'Удалить из закладок',
   createFolder: 'Создать папку',
   deleteFolder: 'Удалить папку',
+  deleteFolderHint: 'Красная — Удалить папку',
   newFolderName: 'Новая папка',
   confirmDelete: 'Удалить эту папку?',
   collectionsShuffle: 'Перемешать',
@@ -1101,6 +1113,9 @@ const de: Translations = {
   authVisit: 'kino.watch/device',
   authEnterCode: 'Code eingeben:',
   authWaiting: 'Warte auf Autorisierung...',
+  authCodeExpired: 'Code abgelaufen. Drücken Sie OK für einen neuen Code.',
+  authStartFailed: 'Aktivierungscode konnte nicht geladen werden. OK zum Wiederholen drücken.',
+  authFailed: 'Anmeldung fehlgeschlagen. OK zum Wiederholen drücken.',
 
   errorLoading: 'Laden fehlgeschlagen',
   errorNoItems: 'Keine Einträge gefunden',
@@ -1158,6 +1173,7 @@ const de: Translations = {
   removeFromBookmarks: 'Aus Lesezeichen entfernen',
   createFolder: 'Ordner erstellen',
   deleteFolder: 'Ordner löschen',
+  deleteFolderHint: 'Rot — Ordner löschen',
   newFolderName: 'Neuer Ordner',
   confirmDelete: 'Diesen Ordner löschen?',
   collectionsShuffle: 'Mischen',
@@ -1419,6 +1435,9 @@ const uk: Translations = {
   authVisit: 'kino.watch/device',
   authEnterCode: 'Введіть код:',
   authWaiting: 'Очікування авторизації...',
+  authCodeExpired: 'Код закінчився. Натисніть OK, щоб отримати новий.',
+  authStartFailed: 'Не вдалося отримати код активації. Натисніть OK для повтору.',
+  authFailed: 'Помилка авторизації. Натисніть OK для повтору.',
 
   errorLoading: 'Помилка завантаження',
   errorNoItems: 'Нічого не знайдено',
@@ -1476,6 +1495,7 @@ const uk: Translations = {
   removeFromBookmarks: 'Видалити із закладок',
   createFolder: 'Створити теку',
   deleteFolder: 'Видалити теку',
+  deleteFolderHint: 'Червона — Видалити теку',
   newFolderName: 'Нова тека',
   confirmDelete: 'Видалити цю теку?',
   collectionsShuffle: 'Перемішати',

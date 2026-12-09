@@ -16,6 +16,7 @@ import { GridScreen } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { useI18n } from '../i18n'
+import { getLocalSettings } from '../storage'
 import '../styles/category.css'
 
 export type CategorySortOption = NonNullable<ItemsParams['sort']>
@@ -66,6 +67,8 @@ const CATEGORY_PARAMS: Record<string, ItemsParams> = {
 }
 
 const ITEMS_PER_PAGE = 48
+const MAX_HIDE_ANIME_AUTO_PAGES = 3
+const MIN_SPARSE_PAGE_ITEMS = 6
 const CURRENT_YEAR = new Date().getFullYear()
 const YEAR_OPTIONS = Array.from({ length: CURRENT_YEAR - 1969 }, (_, i) => CURRENT_YEAR - i)
 const RATING_OPTIONS = [6, 7, 8] as const
@@ -136,6 +139,7 @@ export function CategoryScreen({
   const itemsRef = useRef(items)
   itemsRef.current = items
   const requestIdRef = useRef(0)
+  const isFirstRenderRef = useRef(true)
   const prevCategoryIdRef = useRef<string>(categoryId)
   const categoryIdRef = useRef(categoryId)
   categoryIdRef.current = categoryId
@@ -270,14 +274,40 @@ export function CategoryScreen({
             ...(supportsFinished && finishedOnly && { finished: 1 }),
             ...(conditions.length > 0 && { conditions })
           }
-          const response = await getItems(filterParams)
+          const hideAnimeActive = typeof getLocalSettings === 'function' && Boolean(getLocalSettings().hideAnime)
+          let fetchedPage = page
+          let totalPages = page
+          const collected: MovieItem[] = []
+          const seenIds = new Set<number>()
+          const maxPagesToFetch = hideAnimeActive ? MAX_HIDE_ANIME_AUTO_PAGES : 1
+
+          for (let attempt = 0; attempt < maxPagesToFetch; attempt += 1) {
+            const response = await getItems({ ...filterParams, page: fetchedPage })
+            if (requestIdRef.current !== requestId) return
+            totalPages = response.pagination.total
+            for (const entry of response.items) {
+              if (!seenIds.has(entry.id)) {
+                seenIds.add(entry.id)
+                collected.push(entry)
+              }
+            }
+            if (!hideAnimeActive || collected.length >= MIN_SPARSE_PAGE_ITEMS || fetchedPage >= totalPages) {
+              break
+            }
+            fetchedPage += 1
+          }
+
           if (requestIdRef.current !== requestId) return
           if (append) {
-            setItems(prev => [...prev, ...response.items])
+            setItems(prev => {
+              const existing = new Set(prev.map(entry => entry.id))
+              return [...prev, ...collected.filter(entry => !existing.has(entry.id))]
+            })
           } else {
-            setItems(response.items)
+            setItems(collected)
           }
-          setHasMore(page < response.pagination.total)
+          setCurrentPage(fetchedPage)
+          setHasMore(fetchedPage < totalPages)
         }
       }
     } catch (err) {
@@ -292,6 +322,8 @@ export function CategoryScreen({
   }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished])
 
   useEffect(() => {
+    const isFirstRender = isFirstRenderRef.current
+    isFirstRenderRef.current = false
     const categoryChanged = prevCategoryIdRef.current !== categoryId
     prevCategoryIdRef.current = categoryId
 
@@ -312,7 +344,7 @@ export function CategoryScreen({
       setFocusArea('grid')
       setFilterFocusIndex(0)
       setFilterDropdownOpen(false)
-    } else {
+    } else if (!isFirstRender) {
       setFocusedIndex(0)
     }
     setHasMore(true)
@@ -320,6 +352,12 @@ export function CategoryScreen({
     // initialFilters / initialGenreId are only applied when the category changes;
     // otherwise filters stay in local state and are reported via onFiltersChange.
   }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
+
+  useEffect(() => {
+    if (items.length > 0 && focusedIndex >= items.length) {
+      setFocusedIndex(items.length - 1)
+    }
+  }, [items.length, focusedIndex])
 
   useEffect(() => {
     return () => {
@@ -432,7 +470,11 @@ export function CategoryScreen({
           }
         },
         onRight: () => setFilterFocusIndex(prev => Math.min(filterCount - 1, prev + 1)),
-        onDown: () => setFocusArea('grid'),
+        onDown: () => {
+          if (items.length > 0) {
+            setFocusArea('grid')
+          }
+        },
         onBack: () => {
           if (items.length > 0) {
             setFocusArea('grid')

@@ -390,6 +390,21 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     enabled: scrollWithFocus
   })
 
+  const focusedSeason = seasons[focusedRow]
+  const focusedEpisode = focusedSeason?.episodes?.[focusedCol]
+  const focusedWatched = Boolean(
+    focusedEpisode && (focusedEpisode.watched === 1 || focusedEpisode.watching?.status === 1)
+  )
+  const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
+  const upcomingForSelectedSeason = useMemo(() => {
+    if (!focusedSeason || scheduleEpisodes.length === 0) return []
+    return getUpcomingEpisodesForSeason(
+      scheduleEpisodes,
+      focusedSeason.number,
+      focusedSeason.episodes.map(ep => ep.number)
+    )
+  }, [focusedSeason, scheduleEpisodes])
+
   if (loading) {
     return (
       <div class="seasons-screen">
@@ -405,21 +420,6 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       </div>
     )
   }
-
-  const focusedSeason = seasons[focusedRow]
-  const focusedEpisode = focusedSeason?.episodes?.[focusedCol]
-  const focusedWatched = Boolean(
-    focusedEpisode && (focusedEpisode.watched === 1 || focusedEpisode.watching?.status === 1)
-  )
-  const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
-  const upcomingForSelectedSeason = useMemo(() => {
-    if (!focusedSeason || scheduleEpisodes.length === 0) return []
-    return getUpcomingEpisodesForSeason(
-      scheduleEpisodes,
-      focusedSeason.number,
-      focusedSeason.episodes.map(ep => ep.number)
-    )
-  }, [focusedSeason, scheduleEpisodes])
 
   const upcomingSection = upcomingForSelectedSeason.length > 0 && focusedSeason ? (
     <div class="seasons-upcoming-section" aria-label={t.upcomingInSeason.replace('{season}', String(focusedSeason.number))}>

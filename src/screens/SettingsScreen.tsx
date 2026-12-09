@@ -127,6 +127,9 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   // Menu sections visibility modal state
   const [menuSectionsOpen, setMenuSectionsOpen] = useState(false)
   const [menuSectionsFocusIndex, setMenuSectionsFocusIndex] = useState(0)
+  const screenRef = useRef<HTMLDivElement | null>(null)
+  const selectDropdownRef = useRef<HTMLDivElement | null>(null)
+  const speedtestModalRef = useRef<HTMLDivElement | null>(null)
   const menuSectionsListRef = useRef<HTMLDivElement | null>(null)
 
   // CDN speedtest modal state
@@ -316,6 +319,65 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [])
 
   useEffect(() => {
+    if (loading) return
+    const screenEl = screenRef.current
+    const focusedEl = screenEl?.querySelector('.settings-item.focused') as HTMLElement | null
+    if (!screenEl || !focusedEl) return
+    if (focusedRow === 0) {
+      screenEl.scrollTop = 0
+      return
+    }
+    const padding = 80
+    const screenRect = screenEl.getBoundingClientRect()
+    const itemRect = focusedEl.getBoundingClientRect()
+    let itemTop: number
+    let itemHeight: number
+    if (screenRect.height > 0 && itemRect.height > 0) {
+      itemTop = itemRect.top - screenRect.top + screenEl.scrollTop
+      itemHeight = itemRect.height
+    } else {
+      itemTop = focusedEl.offsetTop
+      itemHeight = focusedEl.offsetHeight
+    }
+    const itemBottom = itemTop + itemHeight
+    const viewHeight = screenEl.clientHeight || screenRect.height
+    if (viewHeight <= 0) return
+    if (itemTop < screenEl.scrollTop + padding) {
+      screenEl.scrollTop = Math.max(0, itemTop - padding)
+    } else if (itemBottom > screenEl.scrollTop + viewHeight - padding) {
+      screenEl.scrollTop = Math.max(0, itemBottom - viewHeight + padding)
+    }
+  }, [focusedCol, focusedRow, loading])
+
+  useEffect(() => {
+    if (!expandedSelect) return
+    const dropdown = selectDropdownRef.current
+    const focused = dropdown?.querySelector('.settings-select-item.focused') as HTMLElement | null
+    if (!dropdown || !focused) return
+    const top = focused.offsetTop
+    const height = focused.offsetHeight
+    if (top < dropdown.scrollTop) {
+      dropdown.scrollTop = top
+    } else if (top + height > dropdown.scrollTop + dropdown.clientHeight) {
+      dropdown.scrollTop = top + height - dropdown.clientHeight
+    }
+  }, [expandedSelect, selectFocusIndex])
+
+  useEffect(() => {
+    if (!speedtestOpen) return
+    const modal = speedtestModalRef.current
+    const focused = modal?.querySelector('.settings-speedtest-row.focused, .settings-modal-button.focused') as HTMLElement | null
+    if (!modal || !focused) return
+    const top = focused.offsetTop
+    const height = focused.offsetHeight
+    if (top < modal.scrollTop) {
+      modal.scrollTop = top
+    } else if (top + height > modal.scrollTop + modal.clientHeight) {
+      modal.scrollTop = top + height - modal.clientHeight
+    }
+  }, [speedtestOpen, speedtestFocusIndex])
+
+  useEffect(() => {
     if (!menuSectionsOpen) return
     const list = menuSectionsListRef.current
     const focused = list?.querySelector('.settings-menu-section-row.focused') as HTMLElement | null
@@ -483,6 +545,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         onUp: () => setSpeedtestFocusIndex(prev => Math.max(0, prev - 1)),
         onDown: () => setSpeedtestFocusIndex(prev => Math.min(maxIndex, prev + 1)),
         onEnter: () => {
+          if (speedtestRunning) return
           if (speedtestFocusIndex < servers.length) {
             applySpeedtestServer(speedtestFocusIndex)
           } else {
@@ -561,6 +624,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
   }, [
     speedtestOpen,
+    speedtestRunning,
     speedtestFocusIndex,
     servers.length,
     applySpeedtestServer,
@@ -749,7 +813,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }
 
   return (
-    <div class="settings-screen">
+    <div class="settings-screen" ref={screenRef}>
       <h1 class="settings-title">{t.settings}</h1>
       {saving && <div class="settings-saving">{t.saving}</div>}
       {!saving && statusMessage && <div class="settings-saving">{statusMessage}</div>}
@@ -775,160 +839,193 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       </div>
 
       {expandedSelect && (
-        <div class="settings-select-dropdown">
-          <div class="settings-select-list">
-            {getSelectOptions(expandedSelect).map((option, index) => (
-              <div
-                key={option.id}
-                class={`settings-select-item ${selectFocusIndex === index ? 'focused' : ''} ${option.selected ? 'selected' : ''}`}
-                onMouseEnter={() => setSelectFocusIndex(index)}
-                onClick={() => handleSelectOption(index)}
-              >
-                {option.label}
-                {option.selected === 1 && <span class="settings-select-check">✓</span>}
-              </div>
-            ))}
+        <div class="settings-modal-overlay" onClick={() => setExpandedSelect(null)}>
+          <div
+            class="settings-select-dropdown"
+            ref={selectDropdownRef}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="settings-select-list">
+              {getSelectOptions(expandedSelect).map((option, index) => (
+                <div
+                  key={option.id}
+                  class={`settings-select-item ${selectFocusIndex === index ? 'focused' : ''} ${option.selected ? 'selected' : ''}`}
+                  onMouseEnter={() => setSelectFocusIndex(index)}
+                  onClick={() => handleSelectOption(index)}
+                >
+                  {option.label}
+                  {option.selected === 1 && <span class="settings-select-check">✓</span>}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}
 
       {speedtestOpen && (
-        <div class="settings-modal settings-speedtest-modal" role="dialog" aria-label={t.speedtestTitle}>
-          <h3 class="settings-modal-title">{t.speedtestTitle}</h3>
-          <div class="settings-speedtest-list">
-            {servers.map((server, index) => {
-              const result = speedtestResults[index]
-              const isFastest = Boolean(fastestResult && fastestResult.serverId === server.id)
-              const isFocused = speedtestFocusIndex === index
-              return (
-                <div
-                  key={server.id}
-                  class={`settings-speedtest-row ${isFocused ? 'focused' : ''} ${server.selected === 1 ? 'selected' : ''}`}
-                  onMouseEnter={() => setSpeedtestFocusIndex(index)}
-                  onClick={() => applySpeedtestServer(index)}
-                >
-                  <span class="settings-speedtest-name">
-                    {server.label}
-                    {server.selected === 1 && <span class="settings-speedtest-current"> ✓</span>}
-                    {isFastest && <span class="settings-speedtest-badge">{t.speedtestFastest}</span>}
-                  </span>
-                  <span class="settings-speedtest-metrics">
-                    {!result || result.status === 'pending'
-                      ? t.speedtestWaiting
-                      : result.status === 'running'
-                        ? t.speedtestTesting
-                        : result.status === 'done'
-                          ? `${result.latencyMs ?? 0} ms · ${(result.speedMbps ?? 0).toFixed(1)} Mbps`
-                          : t.speedtestError}
-                  </span>
-                </div>
-              )
-            })}
+        <div class="settings-modal-overlay" onClick={closeSpeedtest}>
+          <div
+            class="settings-modal settings-speedtest-modal"
+            ref={speedtestModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.speedtestTitle}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 class="settings-modal-title">{t.speedtestTitle}</h3>
+            <div class="settings-speedtest-list">
+              {servers.map((server, index) => {
+                const result = speedtestResults[index]
+                const isFastest = Boolean(fastestResult && fastestResult.serverId === server.id)
+                const isFocused = speedtestFocusIndex === index
+                return (
+                  <div
+                    key={server.id}
+                    class={`settings-speedtest-row ${isFocused ? 'focused' : ''} ${server.selected === 1 ? 'selected' : ''}`}
+                    onMouseEnter={() => setSpeedtestFocusIndex(index)}
+                    onClick={() => {
+                      if (!speedtestRunning) applySpeedtestServer(index)
+                    }}
+                  >
+                    <span class="settings-speedtest-name">
+                      {server.label}
+                      {server.selected === 1 && <span class="settings-speedtest-current"> ✓</span>}
+                      {isFastest && <span class="settings-speedtest-badge">{t.speedtestFastest}</span>}
+                    </span>
+                    <span class="settings-speedtest-metrics">
+                      {!result || result.status === 'pending'
+                        ? t.speedtestWaiting
+                        : result.status === 'running'
+                          ? t.speedtestTesting
+                          : result.status === 'done'
+                            ? `${result.latencyMs ?? 0} ms · ${(result.speedMbps ?? 0).toFixed(1)} Mbps`
+                            : t.speedtestError}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+            <div class="settings-modal-actions">
+              <button
+                type="button"
+                class={`settings-modal-button ${speedtestFocusIndex === servers.length ? 'focused' : ''}`}
+                disabled={speedtestRunning}
+                onMouseEnter={() => setSpeedtestFocusIndex(servers.length)}
+                onClick={startSpeedtest}
+              >
+                {t.speedtestRetest}
+              </button>
+            </div>
+            <p class="settings-modal-hint">{t.speedtestHint}</p>
           </div>
-          <div class="settings-modal-actions">
-            <button
-              type="button"
-              class={`settings-modal-button ${speedtestFocusIndex === servers.length ? 'focused' : ''}`}
-              disabled={speedtestRunning}
-              onMouseEnter={() => setSpeedtestFocusIndex(servers.length)}
-              onClick={startSpeedtest}
-            >
-              {t.speedtestRetest}
-            </button>
-          </div>
-          <p class="settings-modal-hint">{t.speedtestHint}</p>
         </div>
       )}
 
       {mirrorOpen && (
-        <div class="settings-modal settings-mirror-modal" role="dialog" aria-label={t.apiMirror}>
-          <h3 class="settings-modal-title">{t.apiMirror}</h3>
-          <p class="settings-mirror-active">{t.apiMirrorActive.replace('{host}', activeApiHost)}</p>
+        <div class="settings-modal-overlay" onClick={closeMirrorModal}>
           <div
-            class={`settings-mirror-input-wrap ${mirrorFocusIndex === 0 ? 'focused' : ''}`}
-            onMouseEnter={() => setMirrorFocusIndex(0)}
-            onClick={() => {
-              setMirrorFocusIndex(0)
-              mirrorInputRef.current?.focus()
-            }}
+            class="settings-modal settings-mirror-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.apiMirror}
+            onClick={(e) => e.stopPropagation()}
           >
-            <input
-              ref={mirrorInputRef}
-              type="url"
-              class="settings-mirror-input"
-              value={mirrorDraft}
-              placeholder={t.apiMirrorPlaceholder}
-              onInput={(e) => {
-                setMirrorDraft((e.target as HTMLInputElement).value)
-                setMirrorError(null)
+            <h3 class="settings-modal-title">{t.apiMirror}</h3>
+            <p class="settings-mirror-active">{t.apiMirrorActive.replace('{host}', activeApiHost)}</p>
+            <div
+              class={`settings-mirror-input-wrap ${mirrorFocusIndex === 0 ? 'focused' : ''}`}
+              onMouseEnter={() => setMirrorFocusIndex(0)}
+              onClick={() => {
+                setMirrorFocusIndex(0)
+                mirrorInputRef.current?.focus()
               }}
-              onKeyDown={(e) => {
-                if (e.keyCode === 13) {
-                  e.preventDefault()
-                  mirrorInputRef.current?.blur()
-                  setMirrorFocusIndex(1)
-                }
-              }}
-            />
-          </div>
-          {mirrorError && <p class="settings-mirror-error" role="alert">{mirrorError}</p>}
-          <div class="settings-mirror-buttons">
-            <button
-              type="button"
-              class={`settings-modal-button ${mirrorFocusIndex === 1 ? 'focused' : ''}`}
-              onMouseEnter={() => setMirrorFocusIndex(1)}
-              onClick={handleSaveMirror}
             >
-              {t.apiMirrorSave}
-            </button>
-            <button
-              type="button"
-              class={`settings-modal-button ${mirrorFocusIndex === 2 ? 'focused' : ''}`}
-              onMouseEnter={() => setMirrorFocusIndex(2)}
-              onClick={handleResetMirror}
-            >
-              {t.apiMirrorReset}
-            </button>
-            <button
-              type="button"
-              class={`settings-modal-button ${mirrorFocusIndex === 3 ? 'focused' : ''}`}
-              onMouseEnter={() => setMirrorFocusIndex(3)}
-              onClick={closeMirrorModal}
-            >
-              {t.cancel}
-            </button>
+              <input
+                ref={mirrorInputRef}
+                type="url"
+                class="settings-mirror-input"
+                value={mirrorDraft}
+                placeholder={t.apiMirrorPlaceholder}
+                onInput={(e) => {
+                  setMirrorDraft((e.target as HTMLInputElement).value)
+                  setMirrorError(null)
+                }}
+                onKeyDown={(e) => {
+                  if (e.keyCode === 13) {
+                    e.preventDefault()
+                    mirrorInputRef.current?.blur()
+                    setMirrorFocusIndex(1)
+                  }
+                }}
+              />
+            </div>
+            {mirrorError && <p class="settings-mirror-error" role="alert">{mirrorError}</p>}
+            <div class="settings-mirror-buttons">
+              <button
+                type="button"
+                class={`settings-modal-button ${mirrorFocusIndex === 1 ? 'focused' : ''}`}
+                onMouseEnter={() => setMirrorFocusIndex(1)}
+                onClick={handleSaveMirror}
+              >
+                {t.apiMirrorSave}
+              </button>
+              <button
+                type="button"
+                class={`settings-modal-button ${mirrorFocusIndex === 2 ? 'focused' : ''}`}
+                onMouseEnter={() => setMirrorFocusIndex(2)}
+                onClick={handleResetMirror}
+              >
+                {t.apiMirrorReset}
+              </button>
+              <button
+                type="button"
+                class={`settings-modal-button ${mirrorFocusIndex === 3 ? 'focused' : ''}`}
+                onMouseEnter={() => setMirrorFocusIndex(3)}
+                onClick={closeMirrorModal}
+              >
+                {t.cancel}
+              </button>
+            </div>
           </div>
         </div>
       )}
       {menuSectionsOpen && (
-        <div class="settings-modal settings-menu-modal" role="dialog" aria-modal="true" aria-label={t.menuSections}>
-          <h3 class="settings-modal-title">{t.menuSections}</h3>
-          <div class="settings-menu-sections-list" ref={menuSectionsListRef}>
-            {OPTIONAL_MENU_CONFIGS.map((entry, index) => {
-              const isVisible = !hiddenMenuItems.includes(entry.id)
-              const isFocused = menuSectionsFocusIndex === index
-              return (
-                <div
-                  key={entry.id}
-                  class={`settings-menu-section-row ${isFocused ? 'focused' : ''}`}
-                  onMouseEnter={() => setMenuSectionsFocusIndex(index)}
-                  onClick={() => {
-                    setMenuSectionsFocusIndex(index)
-                    toggleMenuSection(entry.id)
-                  }}
-                >
-                  <span class="settings-menu-section-label">{t[entry.labelKey]}</span>
-                  <div class={`settings-toggle ${isVisible ? 'on' : 'off'}`}>
-                    <div class="settings-toggle-track">
-                      <div class="settings-toggle-thumb" />
+        <div class="settings-modal-overlay" onClick={closeMenuSectionsModal}>
+          <div
+            class="settings-modal settings-menu-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.menuSections}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 class="settings-modal-title">{t.menuSections}</h3>
+            <div class="settings-menu-sections-list" ref={menuSectionsListRef}>
+              {OPTIONAL_MENU_CONFIGS.map((entry, index) => {
+                const isVisible = !hiddenMenuItems.includes(entry.id)
+                const isFocused = menuSectionsFocusIndex === index
+                return (
+                  <div
+                    key={entry.id}
+                    class={`settings-menu-section-row ${isFocused ? 'focused' : ''}`}
+                    onMouseEnter={() => setMenuSectionsFocusIndex(index)}
+                    onClick={() => {
+                      setMenuSectionsFocusIndex(index)
+                      toggleMenuSection(entry.id)
+                    }}
+                  >
+                    <span class="settings-menu-section-label">{t[entry.labelKey]}</span>
+                    <div class={`settings-toggle ${isVisible ? 'on' : 'off'}`}>
+                      <div class="settings-toggle-track">
+                        <div class="settings-toggle-thumb" />
+                      </div>
+                      <span class="settings-toggle-text">{isVisible ? t.on : t.off}</span>
                     </div>
-                    <span class="settings-toggle-text">{isVisible ? t.on : t.off}</span>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
+            <p class="settings-modal-hint">{t.menuSectionsHint}</p>
           </div>
-          <p class="settings-modal-hint">{t.menuSectionsHint}</p>
         </div>
       )}
     </div>

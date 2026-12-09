@@ -129,18 +129,20 @@ export function MainScreen({
       hasMore: !config.isWatching
     }))
   )
+  const clampedInitialRow = Math.min(Math.max(0, initialFocusRow), Math.max(0, rowConfigs.length - 1))
+  const clampedInitialCol = Math.max(0, initialFocusCol)
   const [retryToken, setRetryToken] = useState(0)
-  const [focusedRow, setFocusedRow] = useState(initialFocusRow)
-  const [focusedCol, setFocusedCol] = useState(initialFocusCol)
+  const [focusedRow, setFocusedRow] = useState(clampedInitialRow)
+  const [focusedCol, setFocusedCol] = useState(clampedInitialCol)
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const rowsContainerRef = useRef<HTMLDivElement>(null)
   const rowsRef = useRef(rows)
   rowsRef.current = rows
-  const focusedRowRef = useRef(initialFocusRow)
+  const focusedRowRef = useRef(clampedInitialRow)
   focusedRowRef.current = focusedRow
   /** Last focused column per row, so Up/Down returns to where the user was in that row. */
-  const rowColMemory = useRef<Record<number, number>>({ [initialFocusRow]: initialFocusCol })
+  const rowColMemory = useRef<Record<number, number>>({ [clampedInitialRow]: clampedInitialCol })
   const onFocusChangeRef = useRef(onFocusChange)
   onFocusChangeRef.current = onFocusChange
   const loadingMoreRef = useRef<Record<string, boolean>>({})
@@ -257,8 +259,21 @@ export function MainScreen({
   }, [rowConfigs])
 
   useEffect(() => {
+    if (rows.length > 0 && focusedRow >= rows.length) {
+      const clampedRow = rows.length - 1
+      const targetLen = rows[clampedRow]?.items.length || 0
+      setFocusedRow(clampedRow)
+      setFocusedCol(Math.min(rowColMemory.current[clampedRow] ?? 0, Math.max(0, targetLen - 1)))
+      return
+    }
     const current = rows[focusedRow]
-    if (!current || current.loading || current.items.length > 0) return
+    if (!current || current.loading) return
+    if (current.items.length > 0) {
+      if (focusedCol >= current.items.length) {
+        setFocusedCol(current.items.length - 1)
+      }
+      return
+    }
 
     let targetRow = -1
     for (let i = focusedRow + 1; i < rows.length; i += 1) {
@@ -281,7 +296,7 @@ export function MainScreen({
       setFocusedRow(targetRow)
       setFocusedCol(Math.min(rememberedCol, Math.max(0, targetLen - 1)))
     }
-  }, [rows, focusedRow])
+  }, [rows, focusedRow, focusedCol])
 
   const loadMoreForRow = useCallback(async (rowIndex: number) => {
     const row = rows[rowIndex]

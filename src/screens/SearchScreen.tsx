@@ -109,6 +109,7 @@ export function SearchScreen({
   const skipDebounceRef = useRef(resolved.query.trim().length >= 2)
   const resultsContainerRef = useRef<HTMLDivElement>(null)
   const queryInputRef = useRef<HTMLInputElement>(null)
+  const filterDropdownRef = useRef<HTMLDivElement>(null)
   const onStateChangeRef = useRef(onStateChange)
   onStateChangeRef.current = onStateChange
   const onFocusChangeRef = useRef(onFocusChange)
@@ -229,6 +230,11 @@ export function SearchScreen({
         if (response.items.length === 0) return 0
         return Math.min(prev, response.items.length - 1)
       })
+      if (focusAreaRef.current === 'retry') {
+        setFocusArea(response.items.length > 0 ? 'results' : 'query')
+      } else if (focusAreaRef.current === 'results' && response.items.length === 0) {
+        setFocusArea('query')
+      }
     } catch (err) {
       if (requestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Search failed:', err)
@@ -434,6 +440,20 @@ export function SearchScreen({
 
   useKeyboardNavigation(handlers, isActive)
 
+  useEffect(() => {
+    if (!filterDropdownOpen) return
+    const dropdown = filterDropdownRef.current
+    const focused = dropdown?.querySelector('.search-filter-option.focused') as HTMLElement | null
+    if (!dropdown || !focused) return
+    const top = focused.offsetTop
+    const height = focused.offsetHeight
+    if (top < dropdown.scrollTop) {
+      dropdown.scrollTop = top
+    } else if (top + height > dropdown.scrollTop + dropdown.clientHeight) {
+      dropdown.scrollTop = top + height - dropdown.clientHeight
+    }
+  }, [filterDropdownOpen, filterDropdownIndex, activeFilter])
+
   useScrollToFocused({
     containerRef: resultsContainerRef,
     focusedIndex: focusArea === 'results' ? resultIndex : null,
@@ -522,7 +542,7 @@ export function SearchScreen({
                 <span class="search-filter-arrow">{filterDropdownOpen && activeFilter === 'type' ? '▲' : '▼'}</span>
               </button>
               {filterDropdownOpen && activeFilter === 'type' && (
-                <div class="search-filter-dropdown">
+                <div class="search-filter-dropdown" ref={filterDropdownRef}>
                   {typeOptions.map((option, index) => (
                     <button
                       key={option.id || 'all'}
@@ -549,7 +569,7 @@ export function SearchScreen({
               <span class="search-filter-arrow">{filterDropdownOpen && activeFilter === 'field' ? '▲' : '▼'}</span>
             </button>
             {filterDropdownOpen && activeFilter === 'field' && (
-              <div class="search-filter-dropdown">
+              <div class="search-filter-dropdown" ref={filterDropdownRef}>
                 {SEARCH_FIELDS.map((option, index) => (
                   <button
                     key={option.labelKey}
