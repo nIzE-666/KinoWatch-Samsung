@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { getMediaLinks } from '../api/kinopub'
-import { getAvailableQualities } from '../platform/media'
+import { getAvailableQualities, withHlsAudioIndex } from '../platform/media'
+import { canUseVodMseHls } from '../player/mseHls'
 import { setScreensaver } from '../platform/tizen'
 import { safeHostname } from '../tizen/avplay'
 import { withAc3Default } from '../tizen/streamCandidates'
@@ -16,17 +17,29 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   const { t } = useI18n()
   const quality = props.initialQuality || getAvailableQualities(props.files)[0]
   const selectedFile = props.files?.find(file => file.quality === quality)
-  const nativeHlsUrl = selectedFile?.url.hls4
-    || selectedFile?.url.hls
-    || selectedFile?.url.hls2
-    || (/\.m3u8(?:\?|$)/i.test(props.url) ? props.url : '')
-  const nativeStreamingType = selectedFile?.url.hls4
-    ? 'hls4'
-    : selectedFile?.url.hls
-      ? 'hls'
-      : selectedFile?.url.hls2
-        ? 'hls2'
-        : props.streamingType
+  const requestedType = props.streamingType?.trim().toLowerCase()
+  let nativeHlsUrl = ''
+  let nativeStreamingType = props.streamingType
+  if (selectedFile) {
+    if (requestedType === 'hls4' && selectedFile.url.hls4) {
+      nativeHlsUrl = selectedFile.url.hls4
+      nativeStreamingType = 'hls4'
+    } else if (requestedType === 'hls2' && selectedFile.url.hls2) {
+      nativeHlsUrl = selectedFile.url.hls2
+      nativeStreamingType = 'hls2'
+    } else if (selectedFile.url.hls) {
+      nativeHlsUrl = selectedFile.url.hls
+      nativeStreamingType = 'hls'
+    } else if (selectedFile.url.hls4) {
+      nativeHlsUrl = selectedFile.url.hls4
+      nativeStreamingType = 'hls4'
+    } else if (selectedFile.url.hls2) {
+      nativeHlsUrl = selectedFile.url.hls2
+      nativeStreamingType = 'hls2'
+    }
+  } else if (/\.m3u8(?:\?|$)/i.test(props.url)) {
+    nativeHlsUrl = props.url
+  }
   const mp4 = selectedFile?.url.http
     || (/\.mp4(?:\?|$)/i.test(props.url) ? props.url : '')
   const [restart, setRestart] = useState<Partial<PlayerProps> & { count: number }>({ count: 0 })
@@ -116,11 +129,28 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     )
   }
 
-  // Prefer HLS (hls4 -> hls -> hls2 -> .m3u8) in AVPlay before HTML MP4 fallback.
+  // Prefer HLS (classic hls -> hls4 -> hls2 -> .m3u8 unless streamingType explicitly requests hls4/hls2)
+  // in SamsungPlayerScreen (unified AVPlay + MSE hls.js) before HTML MP4 fallback.
   if (nativeHlsUrl) {
-    const preferAc3 = Boolean(getLocalSettings().preferAc3)
-    const resolvedNativeUrl = withAc3Default(nativeHlsUrl, preferAc3)
-    return <SamsungPlayerScreen {...props} url={resolvedNativeUrl} streamingType={nativeStreamingType} />
+    const localSettings = getLocalSettings()
+    const preferAc3 = Boolean(localSettings.preferAc3)
+    const effectiveVodEngine = props.vodEngine ?? localSettings.playerType
+    const withAudio = withHlsAudioIndex(nativeHlsUrl, props.initialAudioIndex || 0)
+    // Never append ?ac3default=1 when starting on MSE (Chromium 69 MediaSource rejects AC-3 in SourceBuffer).
+    const willStartInMse = effectiveVodEngine === 'builtin'
+      && nativeStreamingType !== 'hls4'
+      && canUseVodMseHls(withAudio)
+    const resolvedNativeUrl = willStartInMse
+      ? withAudio
+      : withAc3Default(withAudio, preferAc3)
+    return (
+      <SamsungPlayerScreen
+        {...props}
+        url={resolvedNativeUrl}
+        streamingType={nativeStreamingType}
+        vodEngine={effectiveVodEngine}
+      />
+    )
   }
   if (!source) return <SamsungPlayerScreen {...props} />
   return <>

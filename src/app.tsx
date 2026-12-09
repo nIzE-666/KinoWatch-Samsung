@@ -22,11 +22,10 @@ import { LoadingState } from './components/LoadingSpinner'
 import { getVisibleMenuCount, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
-import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, ReturnToState } from './storage'
-import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, refreshAccessToken, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
+import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
-import { saveTokens } from './storage'
 import { launchNativePlayer, getStreamUrl, withHlsAudioIndex, getAvailableQualities } from './webos/player'
 import { platformBack } from './platform/service'
 import { mergeResumeTime } from './utils/watching'
@@ -196,6 +195,7 @@ export function App() {
   stateRef.current = state
   const playInFlightRef = useRef(false)
   const playRequestIdRef = useRef(0)
+  const selectedQualityRef = useRef<string | undefined>(undefined)
 
   const checkAndRefreshToken = useCallback(async () => {
     setInitializing(true)
@@ -209,12 +209,7 @@ export function App() {
 
     if (Date.now() + TOKEN_CLOCK_SKEW_MS >= tokens.expiresAt) {
       try {
-        const newTokens = await refreshAccessToken(tokens.refresh)
-        saveTokens({
-          access: newTokens.accessToken,
-          refresh: newTokens.refreshToken,
-          expiresAt: Date.now() + newTokens.expiresIn * 1000
-        })
+        await forceRefreshTokens(tokens.refresh)
         setState(prev => ({ ...prev, authenticated: true }))
       } catch (err) {
         if (isAuthFailure(err)) {
@@ -287,6 +282,7 @@ export function App() {
     screenFocusRef.current = {}
     clearTokens()
     clearReturnTo()
+    clearAllPlaybackProgress()
     clearDeviceDefaultsApplied()
     invalidateCache()
     setState(prev => ({
@@ -477,12 +473,14 @@ export function App() {
   }, [])
 
   const handleTimeUpdate = useCallback((time: number, target?: PlaybackProgressTarget) => {
+    const floored = Math.floor(time)
+    if (!Number.isFinite(floored) || floored <= 0) return
     const player = stateRef.current.player
     const itemId = target ? target.itemId : player?.itemId
     if (!itemId) return
     markTime({
       id: itemId,
-      time: Math.floor(time),
+      time: floored,
       video: target ? target.video : (player?.video ?? 1),
       season: target ? target.season : player?.season
     }).catch(err => {
@@ -490,7 +488,16 @@ export function App() {
     })
   }, [])
 
+  const handlePlayerQualityChange = useCallback((quality: string) => {
+    selectedQualityRef.current = quality
+  }, [])
+
+  const handleVodEngineChange = useCallback((engine: PlayerType) => {
+    saveLocalSettings({ playerType: engine })
+  }, [])
+
   const handleClosePlayer = useCallback(() => {
+    selectedQualityRef.current = undefined
     if (stateRef.current.player?.itemId) invalidatePlaybackLists()
     setState(prev => ({ ...prev, player: null, playerPreparing: false }))
   }, [])
@@ -588,8 +595,13 @@ export function App() {
 
     try {
       // Ensure the service knows this TV client's codec capabilities before
-      // requesting playback links, including a fast first Play after login.
-      if (isTizen()) await applyPreferredDeviceDefaultsOnce()
+      // requesting playback links, without letting transient API errors block VOD.
+      if (isTizen()) {
+        await applyPreferredDeviceDefaultsOnce().catch(err => {
+          if (isAuthFailure(err)) throw err
+          if (import.meta.env.DEV) console.warn('applyPreferredDeviceDefaultsOnce preflight failed:', err)
+        })
+      }
       if (playRequestIdRef.current !== requestId) return
       const item = await getItem(itemId)
       if (playRequestIdRef.current !== requestId) return
@@ -672,11 +684,14 @@ export function App() {
         ?.label
         ?.toLowerCase()
 
+      const normalizedStreamingType = streamingType?.trim().toLowerCase()
       let streamUrl = getStreamUrl(
         files || [],
         preferredQuality,
-        streamingType,
-        localSettings.playerType === 'builtin' || isTizen() ? { preferClassicHls: true } : undefined
+        normalizedStreamingType,
+        localSettings.playerType === 'builtin' || isTizen()
+          ? { preferClassicHls: normalizedStreamingType !== 'hls4' && normalizedStreamingType !== 'hls2' }
+          : undefined
       )
       if (!streamUrl) {
         setState(prev => ({
@@ -698,6 +713,7 @@ export function App() {
         const initialQuality = preferredQuality && available.includes(preferredQuality)
           ? preferredQuality
           : available[0]
+        selectedQualityRef.current = initialQuality
 
         setState(prev => ({
           ...prev,
@@ -947,7 +963,7 @@ export function App() {
     )
   }
 
-  const PlaybackScreen = isTizen() && getLocalSettings().playerType === 'native' ? SamsungPlaybackScreen : PlayerScreen
+  const PlaybackScreen = isTizen() ? SamsungPlaybackScreen : PlayerScreen
 
   const playbackErrorToast = state.playbackError ? (
     <div
@@ -989,6 +1005,9 @@ export function App() {
               files={state.player.files}
               streamingType={state.player.streamingType}
               initialQuality={state.player.initialQuality}
+              vodEngine={getLocalSettings().playerType}
+              onVodEngineChange={handleVodEngineChange}
+              onQualityChange={handlePlayerQualityChange}
               startTime={state.player.startTime}
               initialAudioIndex={state.player.initialAudioIndex}
               itemId={state.player.itemId}
@@ -1009,16 +1028,16 @@ export function App() {
               onPlayPreviousEpisode={state.player.previousEpisode ? () => {
                 const player = stateRef.current.player
                 const target = player?.previousEpisode
-                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
+                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: selectedQualityRef.current || player.initialQuality })
               } : undefined}
               onPlayNextEpisode={state.player.nextEpisode ? () => {
                 const player = stateRef.current.player
                 const target = player?.nextEpisode
-                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: player.initialQuality })
+                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: selectedQualityRef.current || player.initialQuality })
               } : undefined}
               onPlayEpisode={state.player.seasonsSummary?.length ? (targetSeason, targetEpisode) => {
                 const player = stateRef.current.player
-                if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: player.initialQuality })
+                if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: selectedQualityRef.current || player.initialQuality })
               } : undefined}
               onBack={handleClosePlayer}
               onTimeUpdate={handleTimeUpdate}

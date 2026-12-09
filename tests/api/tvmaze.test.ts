@@ -33,12 +33,13 @@ describe('TVMaze direct episode schedule client', () => {
         } as unknown as Response
       }
       if (url.includes('/shows/169/episodes')) {
+        const futureDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
         return {
           ok: true,
           status: 200,
           json: async () => ([
-            { id: 1, season: 1, number: 1, name: 'Pilot', airdate: '2026-12-01', airstamp: '2026-12-01T20:00:00+00:00' },
-            { id: 2, season: 1, number: 2, name: 'Next Ep', airdate: '2026-12-14', airstamp: '2026-12-14T20:00:00+00:00' }
+            { id: 1, season: 1, number: 1, name: 'Pilot', airdate: '2020-01-01', airstamp: '2020-01-01T20:00:00+00:00' },
+            { id: 2, season: 1, number: 2, name: 'Next Ep', airdate: futureDate, airstamp: `${futureDate}T20:00:00+00:00` }
           ])
         } as unknown as Response
       }
@@ -48,7 +49,8 @@ describe('TVMaze direct episode schedule client', () => {
     const first = await fetchTvMazeSchedule(903747)
     expect(global.fetch).toHaveBeenCalledTimes(2)
     expect(first?.showId).toBe(169)
-    expect(first?.episodes).toHaveLength(2)
+    expect(first?.episodes).toHaveLength(1)
+    expect(first?.episodes[0].name).toBe('Next Ep')
 
     // Cached second call makes zero network requests.
     const second = await fetchTvMazeSchedule('tt0903747')

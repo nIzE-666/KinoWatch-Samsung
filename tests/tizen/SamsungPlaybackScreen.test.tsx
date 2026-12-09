@@ -42,13 +42,20 @@ describe('Samsung MP4 compatibility player', () => {
     expect(video.currentTime).toBe(78)
     expect(open).not.toHaveBeenCalled()
   })
-  it('routes HLS4, classic HLS, and HLS2 to AVPlay before falling back to progressive MP4', () => {
+  it('prioritizes classic HLS by default, honors explicit HLS4, and falls back to HLS2 before MP4', () => {
     const { unmount } = render(<I18nProvider><SamsungPlaybackScreen url={hlsAndMp4Files[0].url.hls}
       files={[{ quality: '720p', url: { ...hlsAndMp4Files[0].url, hls4: 'https://example.test/avc4.m3u8' } }]}
       initialQuality="720p" title="Test" onBack={onBack} /></I18nProvider>)
     expect(document.querySelector('video')).toBeNull()
-    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/avc4.m3u8')
+    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/720.m3u8')
     unmount()
+
+    const explicitHls4 = render(<I18nProvider><SamsungPlaybackScreen url={hlsAndMp4Files[0].url.hls}
+      files={[{ quality: '720p', url: { ...hlsAndMp4Files[0].url, hls4: 'https://example.test/avc4.m3u8' } }]}
+      streamingType="hls4" initialQuality="720p" title="Test" onBack={onBack} /></I18nProvider>)
+    expect(document.querySelector('video')).toBeNull()
+    expect(document.querySelector('[data-native-stream]')?.getAttribute('data-native-stream')).toBe('https://example.test/avc4.m3u8')
+    explicitHls4.unmount()
 
     const view2 = render(<I18nProvider><SamsungPlaybackScreen url={hlsAndMp4Files[0].url.hls}
       files={[{ quality: '720p', url: { http: 'https://example.test/720.mp4', hls2: 'https://example.test/avc2.m3u8' } }]}

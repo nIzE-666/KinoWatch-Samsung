@@ -30,15 +30,16 @@ describe('preferredDefaults', () => {
   beforeEach(() => {
     localStorage.removeItem('kpuppy_device_defaults_applied')
     localStorage.removeItem('kinowatch_tizen_avc_hls4_defaults_applied')
+    localStorage.removeItem('kinowatch_tizen_avc_hls_defaults_applied_v2')
     vi.clearAllMocks()
   })
   afterEach(() => vi.unstubAllGlobals())
 
-  it('requests AVC and HLS4 for Samsung without changing the selected server', () => {
+  it('requests AVC and classic HLS for Samsung without changing the selected server', () => {
     vi.stubGlobal('tizen', {})
     expect(buildPreferredDeviceSettings(baseSettings())).toEqual({
       support4k: 1, supportHevc: 0, supportHdr: 0, supportSsl: 1,
-      mixedPlaylist: 0, streamingType: 12
+      mixedPlaylist: 0, streamingType: 11
     })
   })
   it('migrates an earlier Samsung install once and shares simultaneous callers', async () => {
@@ -49,8 +50,8 @@ describe('preferredDefaults', () => {
     await Promise.all([applyPreferredDeviceDefaultsOnce(), applyPreferredDeviceDefaultsOnce()])
     await applyPreferredDeviceDefaultsOnce()
     expect(updateDeviceSettings).toHaveBeenCalledOnce()
-    expect(updateDeviceSettings).toHaveBeenCalledWith(42, expect.objectContaining({ supportHevc: 0, supportHdr: 0 }))
-    expect(localStorage.getItem('kinowatch_tizen_avc_hls4_defaults_applied')).toBe('1')
+    expect(updateDeviceSettings).toHaveBeenCalledWith(42, expect.objectContaining({ supportHevc: 0, supportHdr: 0, streamingType: 11 }))
+    expect(localStorage.getItem('kinowatch_tizen_avc_hls_defaults_applied_v2')).toBe('1')
   })
 
   it('builds toggles and picks Netherlands + classic HLS', () => {

@@ -3,7 +3,7 @@ import type { JSX } from 'preact'
 import { Audio, Subtitle, TVChannel, VideoFile } from '../api/kinopub'
 import { isTizen, setScreensaver } from '../platform/tizen'
 import { withHlsAudioIndex, getStreamUrl, getAvailableQualities } from '../platform/media'
-import { saveAudioPreference, getAudioTrackName } from '../storage'
+import { saveAudioPreference, getAudioTrackName, type PlayerType } from '../storage'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
 import { convertSrtUrlToVtt, isSrtUrl, sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
@@ -12,12 +12,12 @@ import { isVideosSummary } from '../utils/videoVersions'
 import {
   collectLiveHlsDiagnostics,
   createLiveHls,
+  createTizenVodHls,
   Hls,
   isHlsPlaylistUrl,
   isLivePlaybackStalled,
   recoverLiveEdge,
-  seekIntoBuffered,
-  shouldPreferMseHls
+  seekIntoBuffered
 } from '../player/mseHls'
 import '../styles/player.css'
 
@@ -86,6 +86,9 @@ export interface PlayerProps {
   files?: VideoFile[]
   streamingType?: string
   initialQuality?: string
+  vodEngine?: PlayerType
+  onVodEngineChange?: (engine: PlayerType) => void
+  onQualityChange?: (quality: string) => void
   startTime?: number
   initialAudioIndex?: number
   itemId?: number
@@ -155,6 +158,7 @@ export function PlayerScreen({
   streamingType,
   preferHttp = false,
   initialQuality,
+  onQualityChange,
   startTime = 0,
   initialAudioIndex = 0,
   itemId = 0,
@@ -184,9 +188,11 @@ export function PlayerScreen({
   const mseFallbackTriedRef = useRef(false)
   const liveStreamRef = useRef(false)
   const lastHlsErrorRef = useRef<string | null>(null)
+  const userPausedRef = useRef(false)
+  const reloadListenerCleanupRef = useRef<(() => void) | null>(null)
 
   const availableQualities = useMemo(() => getAvailableQualities(files), [files])
-  const canUseMseHls = shouldPreferMseHls(url, files.length)
+  const canUseMseHls = isHlsPlaylistUrl(url) && Hls.isSupported()
   const [useMseHls, setUseMseHls] = useState(false)
 
   const [isPlaying, setIsPlaying] = useState(false)
@@ -262,7 +268,12 @@ export function PlayerScreen({
     mseFallbackTriedRef.current = false
     liveStreamRef.current = false
     lastHlsErrorRef.current = null
-    // Drop previous episode <track> nodes — same <video> is reused across auto-next.
+    userPausedRef.current = false
+    reloadListenerCleanupRef.current?.()
+    reloadListenerCleanupRef.current = null
+    // Drop previous episode <track> nodes and Blob URLs — same <video> is reused across auto-next.
+    vttCacheRef.current.forEach(blobUrl => URL.revokeObjectURL(blobUrl))
+    vttCacheRef.current.clear()
     subtitleRequestRef.current += 1
     pendingSubtitleIndexRef.current = null
     if (subtitleApplyTimerRef.current) {
@@ -330,9 +341,15 @@ export function PlayerScreen({
   const reloadStream = useCallback((nextSrc: string, resumeAt: number, wasPaused: boolean) => {
     const video = videoRef.current
     if (!video) return
+    reloadListenerCleanupRef.current?.()
+    reloadListenerCleanupRef.current = null
+    userPausedRef.current = wasPaused
     resumeAfterReloadRef.current = resumeAt
     const onLoaded = () => {
       video.removeEventListener('loadedmetadata', onLoaded)
+      if (reloadListenerCleanupRef.current === cleanup) {
+        reloadListenerCleanupRef.current = null
+      }
       const target = resumeAfterReloadRef.current
       resumeAfterReloadRef.current = null
       if (target != null && target > 0 && Number.isFinite(target)) {
@@ -343,6 +360,10 @@ export function PlayerScreen({
         playVideo(video)
       }
     }
+    const cleanup = () => {
+      video.removeEventListener('loadedmetadata', onLoaded)
+    }
+    reloadListenerCleanupRef.current = cleanup
     video.addEventListener('loadedmetadata', onLoaded)
     const hls = hlsRef.current
     if (hls) {
@@ -367,19 +388,22 @@ export function PlayerScreen({
     video.removeAttribute('src')
     // Avoid video.load() here — it races MediaSource attach on webOS.
 
-    const hls = createLiveHls()
+    const isVodMse = files.length > 0
+    const resumePosition = startTime > 0 && !startTimeAppliedRef.current ? startTime : -1
+    const hls = isVodMse ? createTizenVodHls(resumePosition) : createLiveHls()
     hlsRef.current = hls
-    let startupSeekDone = false
+    let startupSeekDone = isVodMse
     let fatalNetworkRetries = 0
     let fatalMediaRetries = 0
     let fatalRetryTimer = 0
     const MAX_FATAL_RETRIES = 3
-    liveStreamRef.current = true
-    setIsLiveStream(true)
+    liveStreamRef.current = !isVodMse
+    setIsLiveStream(!isVodMse)
     hls.attachMedia(video)
     hls.loadSource(url)
 
     const refreshDiag = (forceShow = false) => {
+      if (isVodMse) return
       const lines = collectLiveHlsDiagnostics(hlsRef.current, video, {
         lastError: lastHlsErrorRef.current,
         url
@@ -393,7 +417,9 @@ export function PlayerScreen({
       if (!startupSeekDone) {
         startupSeekDone = seekIntoBuffered(video) || startupSeekDone
       }
-      playVideo(video)
+      if (!userPausedRef.current) {
+        playVideo(video)
+      }
       refreshDiag(false)
     }
     const onLevelLoaded = (_event: string, data: { details?: { live?: boolean } }) => {
@@ -409,23 +435,24 @@ export function PlayerScreen({
       if (!startupSeekDone) {
         startupSeekDone = seekIntoBuffered(video) || startupSeekDone
       }
-      if (video.paused) playVideo(video)
+      if (video.paused && !userPausedRef.current) playVideo(video)
       if (!isLivePlaybackStalled(video)) {
         setLiveDiagLines(null)
       }
     }
     const onWaiting = () => {
-      if (!liveStreamRef.current) return
-      recoverLiveEdge(video)
-      hls.startLoad()
+      if (!liveStreamRef.current || userPausedRef.current) return
+      if (recoverLiveEdge(video)) {
+        hls.startLoad()
+      }
       playVideo(video)
     }
     const onHlsError = (_event: string, data: { fatal?: boolean; type?: string; details?: string }) => {
       lastHlsErrorRef.current = `${data.fatal ? 'fatal' : 'warn'} ${data.type || '?'}: ${data.details || '?'}`
       if (!data.fatal) {
         if (data.details === 'bufferStalledError' || data.details === 'bufferNudgeOnStall') {
-          recoverLiveEdge(video)
-          playVideo(video)
+          if (liveStreamRef.current) recoverLiveEdge(video)
+          if (!userPausedRef.current) playVideo(video)
         }
         refreshDiag(false)
         return
@@ -463,7 +490,7 @@ export function PlayerScreen({
     video.addEventListener('waiting', onWaiting)
 
     const stallTimer = window.setTimeout(() => {
-      if (hlsRef.current === hls && isLivePlaybackStalled(video)) {
+      if (hlsRef.current === hls && !isVodMse && isLivePlaybackStalled(video)) {
         refreshDiag(true)
       }
     }, 7000)
@@ -479,7 +506,7 @@ export function PlayerScreen({
       hls.destroy()
       if (hlsRef.current === hls) hlsRef.current = null
     }
-  }, [url, useMseHls])
+  }, [url, useMseHls, files.length, startTime])
 
   const getRatioFromClientX = useCallback((clientX: number) => {
     const bar = progressBarRef.current
@@ -527,8 +554,10 @@ export function PlayerScreen({
     const video = videoRef.current
     if (!video) return
     if (video.paused) {
+      userPausedRef.current = false
       playVideo(video)
     } else {
+      userPausedRef.current = true
       video.pause()
     }
     showControls()
@@ -737,9 +766,10 @@ export function PlayerScreen({
     nextSrc = withHlsAudioIndex(nextSrc, controls.selectedAudioIndex)
 
     setControls(prev => ({ ...prev, selectedQuality: quality, activePanel: 'none' }))
+    onQualityChange?.(quality)
     setErrorMessage(null)
     reloadStream(nextSrc, video.currentTime, video.paused)
-  }, [files, streamingType, preferHttp, controls.selectedQuality, controls.selectedAudioIndex, reloadStream])
+  }, [files, streamingType, preferHttp, controls.selectedQuality, controls.selectedAudioIndex, reloadStream, onQualityChange])
 
   const clearSubtitleApplyTimer = useCallback(() => {
     if (subtitleApplyTimerRef.current) {
@@ -1049,7 +1079,7 @@ export function PlayerScreen({
       }
 
       const mediaKey = e.key
-      if (preferHttp && e.keyCode >= 49 && e.keyCode <= 52) {
+      if (e.keyCode >= 49 && e.keyCode <= 52) {
         if (e.keyCode === 49) openQualityPanel()
         else if (e.keyCode === 50) openAudioPanel()
         else if (e.keyCode === 51) openSubtitlesPanel()
@@ -1067,8 +1097,10 @@ export function PlayerScreen({
         e.keyCode === KEY_CODES.PAUSE
       ) {
         if (mediaKey === 'MediaPlay' || e.keyCode === KEY_CODES.PLAY) {
+          userPausedRef.current = false
           playVideo(videoRef.current)
         } else if (mediaKey === 'MediaPause' || e.keyCode === KEY_CODES.PAUSE) {
+          userPausedRef.current = true
           videoRef.current?.pause()
         } else {
           togglePlay()
@@ -1387,6 +1419,8 @@ export function PlayerScreen({
 
   useEffect(() => {
     return () => {
+      reloadListenerCleanupRef.current?.()
+      reloadListenerCleanupRef.current = null
       if (isTizen()) setScreensaver(true)
       if (!skipCleanupFlushRef.current) {
         flushTime()

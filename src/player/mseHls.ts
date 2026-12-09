@@ -23,6 +23,17 @@ export function canUseLiveMseHls(url: string, explicitLive = false): boolean {
 }
 
 /**
+ * Determine whether MSE/hls.js can handle a VOD HLS stream.
+ * When `url` is omitted, returns `Hls.isSupported()`.
+ */
+export function canUseVodMseHls(url?: string): boolean {
+  if (!Hls.isSupported()) return false
+  if (url === undefined) return true
+  const trimmed = url.trim()
+  return Boolean(trimmed) && isHlsPlaylistUrl(trimmed)
+}
+
+/**
  * Live TV / trailers have no Kinopub multi-quality `files` list.
  * Native HLS works for many channels; MSE is used directly or as fallback.
  */
@@ -112,6 +123,29 @@ export function createTizenLiveHls(): Hls {
     fragLoadingTimeOut: 15000,
     fragLoadingMaxRetry: 3,
     fragLoadingRetryDelay: 1000
+  })
+}
+
+/** VOD hls.js profile tuned for Samsung Tizen 5.5 (~10 MB JS heap / Chromium 69). */
+export function createTizenVodHls(startPositionSec?: number): Hls {
+  return new Hls({
+    enableWorker: true,
+    lowLatencyMode: false,
+    startPosition: typeof startPositionSec === 'number' && Number.isFinite(startPositionSec) && startPositionSec > 0
+      ? startPositionSec
+      : -1,
+    capLevelToPlayerSize: true,
+    maxBufferLength: 15,
+    maxMaxBufferLength: 25,
+    maxBufferSize: 20 * 1000 * 1000,
+    backBufferLength: 10,
+    maxBufferHole: 0.5,
+    manifestLoadingTimeOut: 12000,
+    manifestLoadingMaxRetry: 2,
+    levelLoadingTimeOut: 12000,
+    levelLoadingMaxRetry: 2,
+    fragLoadingTimeOut: 15000,
+    fragLoadingMaxRetry: 3
   })
 }
 

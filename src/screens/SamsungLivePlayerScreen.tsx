@@ -154,6 +154,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const fallbackTriedRef = useRef(false)
   const reconnectingRef = useRef(false)
   const bannedLevelsRef = useRef<Set<number>>(new Set())
+  const forbiddenLevelsRef = useRef<Set<number>>(new Set())
   const pausedRef = useRef(false)
   const pausedAtRef = useRef<number | null>(null)
   const playingRef = useRef(false)
@@ -315,6 +316,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       reconnectAttemptsRef.current = 0
       fallbackTriedRef.current = false
       bannedLevelsRef.current.clear()
+      forbiddenLevelsRef.current.clear()
+    } else if (options?.forceRefresh) {
+      bannedLevelsRef.current.clear()
+      forbiddenLevelsRef.current.clear()
     }
 
     // Strict HW-decoder serialization: always fully tear down any active engine first.
@@ -416,9 +421,6 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         setNotice(null)
         setError(null)
         setScreensaver(false)
-        if (channel.id !== undefined) {
-          channelEngineCache.set(channel.id, 'mse')
-        }
         markHealthyPlayback(seq, 'mse', channel.id)
       }
 
@@ -427,8 +429,9 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         bufferingRef.current = true
         bufferingSinceRef.current = Date.now()
         setBuffering(true)
-        recoverLiveEdge(video)
-        hls.startLoad()
+        if (recoverLiveEdge(video)) {
+          hls.startLoad()
+        }
         video.play().catch(() => {})
       }
 
@@ -492,6 +495,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
                   ? data.context.level
                   : (typeof hls.loadLevel === 'number' && hls.loadLevel >= 0 ? hls.loadLevel : hls.currentLevel)
             const failingLevel = rawLevel >= 0 && rawLevel < levels.length ? rawLevel : 0
+            if (httpCode === 403) {
+              forbiddenLevelsRef.current.add(failingLevel)
+              if (forbiddenLevelsRef.current.size >= 2) {
+                handleEngineFailure(seq, 'HLS: 403 TokenExpired', { forceRefresh: true })
+                return
+              }
+            }
             bannedLevelsRef.current.add(failingLevel)
             const fallbackLevel = selectFallbackHlsLevel(levels, failingLevel, bannedLevelsRef.current)
             if (fallbackLevel >= 0) {
@@ -605,9 +615,6 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           setNotice(null)
           setError(null)
           setScreensaver(false)
-          if (channel.id !== undefined) {
-            channelEngineCache.set(channel.id, 'avplay')
-          }
           markHealthyPlayback(seq, 'avplay', channel.id)
         }
       },
@@ -653,20 +660,21 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
 
   startStreamRef.current = startStream
 
-  // Initial mount & external channel prop sync
+  // Initial mount & external stream URL / channel ID sync (EPG title changes do not restart stream)
   useEffect(() => {
     mountedRef.current = true
+    const currentProps = latestProps.current
     const nextChannel: ActiveChannel = {
       id: props.channelId,
-      title: props.title,
+      title: currentProps.title,
       url: props.url,
-      currentTitle: props.currentTitle
+      currentTitle: currentProps.currentTitle
     }
     activeChannelRef.current = nextChannel
     setActiveChannel(nextChannel)
-    if (props.channelIndex !== undefined) {
-      activeIndexRef.current = props.channelIndex
-      setActiveIndex(props.channelIndex)
+    if (currentProps.channelIndex !== undefined) {
+      activeIndexRef.current = currentProps.channelIndex
+      setActiveIndex(currentProps.channelIndex)
     }
     const defaultEng = pickDefaultEngine(props.url, props.channelId)
     void startStreamRef.current(nextChannel, defaultEng, { resetAttempts: true })
@@ -677,7 +685,21 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       zapTimerRef.current = 0
       teardownAll()
     }
-  }, [props.url, props.channelId, props.title, props.currentTitle, props.channelIndex, teardownAll])
+  }, [props.url, props.channelId, teardownAll])
+
+  // Lightweight metadata sync for OSD/EPG updates without tearing down decoder
+  useEffect(() => {
+    setActiveChannel(prev => {
+      if (prev.title === props.title && prev.currentTitle === props.currentTitle) return prev
+      const updated = { ...prev, title: props.title, currentTitle: props.currentTitle }
+      activeChannelRef.current = updated
+      return updated
+    })
+    if (props.channelIndex !== undefined && props.channelIndex !== activeIndexRef.current) {
+      activeIndexRef.current = props.channelIndex
+      setActiveIndex(props.channelIndex)
+    }
+  }, [props.title, props.currentTitle, props.channelIndex])
 
   // 12s stall watchdog
   useEffect(() => {
@@ -749,6 +771,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
 
   const switchToChannel = useCallback((channel: TVChannel, index: number, debounceMs: number) => {
     bannedLevelsRef.current.clear()
+    forbiddenLevelsRef.current.clear()
     const next: ActiveChannel = {
       id: channel.id,
       title: channel.title,

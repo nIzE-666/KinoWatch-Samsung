@@ -14,7 +14,7 @@ export function parseSubtitleCues(text: string): SubtitleCue[] {
     const lines = block.split('\n')
     const timing = lines.findIndex(line => line.includes('-->'))
     if (timing < 0) continue
-    const match = lines[timing].match(/^(\S+)\s+-->\s+(\S+)/)
+    const match = lines[timing].trim().match(/^(\S+)\s+-->\s+(\S+)/)
     if (!match) continue
     const start = timestamp(match[1])
     const end = timestamp(match[2])
@@ -52,10 +52,25 @@ export function subtitleAt(cues: SubtitleCue[], seconds: number): string {
 export async function loadSubtitleCues(url: string, signal: AbortSignal): Promise<SubtitleCue[]> {
   const response = await fetch(url, { signal })
   if (!response.ok) throw new Error('Субтитры недоступны')
+  const contentLength = Number(response.headers?.get?.('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > 4 * 1024 * 1024) {
+    try {
+      if (response.body && typeof response.body.cancel === 'function') {
+        void response.body.cancel().catch(() => {})
+      }
+    } catch { /* ignore */ }
+    throw new Error('Слишком большой файл субтитров')
+  }
   const buffer = await response.arrayBuffer()
   if (buffer.byteLength > 4 * 1024 * 1024) throw new Error('Слишком большой файл субтитров')
   let text = new TextDecoder('utf-8').decode(buffer)
-  if (text.includes('�')) text = new TextDecoder('windows-1251').decode(buffer)
+  if (text.includes('\uFFFD')) {
+    try {
+      text = new TextDecoder('windows-1251').decode(buffer)
+    } catch {
+      // Keep UTF-8 decoded text when windows-1251 decoder is unavailable
+    }
+  }
   const cues = parseSubtitleCues(text)
   if (!cues.length) throw new Error('Поддерживаются текстовые субтитры SRT и WebVTT')
   return cues

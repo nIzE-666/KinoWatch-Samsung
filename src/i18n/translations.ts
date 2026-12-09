@@ -344,6 +344,18 @@ export interface Translations {
   scheduleInDays: string
   upcomingInSeason: string
   episodeNotAiredYet: string
+
+  // VOD startup stages, dead-CDN detector, engine selector & resume
+  playerStageConnecting: string
+  playerStagePreparing: string
+  playerStageBuffering: string
+  playerStageResuming: string
+  playerDeadCdnSwitch: string
+  playerDeadCdnOpenSettings: string
+  playerDeadCdnHint: string
+  playerEngineAvplayHint: string
+  playerEngineMseHint: string
+  playerResumeRequired: string
 }
 
 const en: Translations = {
@@ -478,7 +490,7 @@ const en: Translations = {
 
   player: 'Player',
   playerNative: 'Native (Samsung AVPlay)',
-  playerBuiltin: 'Built-in',
+  playerBuiltin: 'Built-in (MSE / hls.js)',
   pause: 'Pause',
   playerLoadingVideo: 'Loading video…',
   playerSettingError: 'Failed to apply setting',
@@ -651,6 +663,17 @@ const en: Translations = {
   scheduleInDays: 'in {days}d',
   upcomingInSeason: 'Upcoming in Season {season}',
   episodeNotAiredYet: 'Episode airs on {date}',
+
+  playerStageConnecting: 'Connecting to server…',
+  playerStagePreparing: 'Preparing stream…',
+  playerStageBuffering: 'Buffering {percent}%',
+  playerStageResuming: 'Resuming at {time}…',
+  playerDeadCdnSwitch: 'Server "{current}" is not responding — switch to "{suggested}" (OK)',
+  playerDeadCdnOpenSettings: 'Server "{current}" is not responding — open server settings (OK)',
+  playerDeadCdnHint: '5 · Choose another server · Back — exit',
+  playerEngineAvplayHint: 'Best format & multi-audio compatibility',
+  playerEngineMseHint: 'Faster startup on classic HLS',
+  playerResumeRequired: 'Playback paused in background. Press OK to resume.',
 }
 
 const ru: Translations = {
@@ -785,7 +808,7 @@ const ru: Translations = {
 
   player: 'Плеер',
   playerNative: 'Нативный (Samsung AVPlay)',
-  playerBuiltin: 'Встроенный',
+  playerBuiltin: 'Встроенный (MSE / hls.js)',
   pause: 'Пауза',
   playerLoadingVideo: 'Загрузка видео…',
   playerSettingError: 'Не удалось применить настройку',
@@ -958,6 +981,17 @@ const ru: Translations = {
   scheduleInDays: 'через {days} дн.',
   upcomingInSeason: 'Скоро в сезоне {season}',
   episodeNotAiredYet: 'Серия ещё не вышла ({date})',
+
+  playerStageConnecting: 'Подключение к серверу…',
+  playerStagePreparing: 'Подготовка потока…',
+  playerStageBuffering: 'Буферизация {percent}%',
+  playerStageResuming: 'Переход к {time}…',
+  playerDeadCdnSwitch: 'Сервер «{current}» не отвечает — переключить на «{suggested}» (OK)',
+  playerDeadCdnOpenSettings: 'Сервер «{current}» не отвечает — открыть выбор сервера (OK)',
+  playerDeadCdnHint: '5 · Выбрать другой сервер · Назад — выход',
+  playerEngineAvplayHint: 'Максимальная совместимость форматов и дорожек',
+  playerEngineMseHint: 'Быстрый запуск на классическом HLS',
+  playerResumeRequired: 'Воспроизведение остановлено в фоне. Нажмите OK для продолжения.',
 }
 
 const de: Translations = {
@@ -1092,7 +1126,7 @@ const de: Translations = {
 
   player: 'Player',
   playerNative: 'Nativ (Samsung AVPlay)',
-  playerBuiltin: 'Eingebaut',
+  playerBuiltin: 'Eingebaut (MSE / hls.js)',
   pause: 'Pause',
   playerLoadingVideo: 'Video wird geladen…',
   playerSettingError: 'Einstellung konnte nicht angewendet werden',
@@ -1265,6 +1299,17 @@ const de: Translations = {
   scheduleInDays: 'in {days} T.',
   upcomingInSeason: 'Demnächst in Staffel {season}',
   episodeNotAiredYet: 'Folge erscheint am {date}',
+
+  playerStageConnecting: 'Verbinde mit Server…',
+  playerStagePreparing: 'Stream wird vorbereitet…',
+  playerStageBuffering: 'Puffern {percent}%',
+  playerStageResuming: 'Fortsetzen ab {time}…',
+  playerDeadCdnSwitch: 'Server „{current}“ antwortet nicht — zu „{suggested}“ wechseln (OK)',
+  playerDeadCdnOpenSettings: 'Server „{current}“ antwortet nicht — Serverwahl öffnen (OK)',
+  playerDeadCdnHint: '5 · Anderen Server wählen · Zurück — beenden',
+  playerEngineAvplayHint: 'Beste Format- & Tonspur-Kompatibilität',
+  playerEngineMseHint: 'Schnellerer Start bei klassischem HLS',
+  playerResumeRequired: 'Wiedergabe im Hintergrund pausiert. OK zum Fortsetzen drücken.',
 }
 
 const uk: Translations = {
@@ -1399,7 +1444,7 @@ const uk: Translations = {
 
   player: 'Плеєр',
   playerNative: 'Нативний (Samsung AVPlay)',
-  playerBuiltin: 'Вбудований',
+  playerBuiltin: 'Вбудований (MSE / hls.js)',
   pause: 'Пауза',
   playerLoadingVideo: 'Завантаження відео…',
   playerSettingError: 'Не вдалося застосувати налаштування',
@@ -1572,6 +1617,17 @@ const uk: Translations = {
   scheduleInDays: 'через {days} дн.',
   upcomingInSeason: 'Незабаром у сезоні {season}',
   episodeNotAiredYet: 'Серія ще не вийшла ({date})',
+
+  playerStageConnecting: 'Підключення до сервера…',
+  playerStagePreparing: 'Підготовка потоку…',
+  playerStageBuffering: 'Буферизація {percent}%',
+  playerStageResuming: 'Перехід до {time}…',
+  playerDeadCdnSwitch: 'Сервер «{current}» не відповідає — перемкнути на «{suggested}» (OK)',
+  playerDeadCdnOpenSettings: 'Сервер «{current}» не відповідає — відкрити вибір сервера (OK)',
+  playerDeadCdnHint: '5 · Вибрати інший сервер · Назад — вихід',
+  playerEngineAvplayHint: 'Максимальна сумісність форматів і доріжок',
+  playerEngineMseHint: 'Швидкий запуск на класичному HLS',
+  playerResumeRequired: 'Відтворення зупинено у фоні. Натисніть OK для продовження.',
 }
 
 export const translations: Record<Language, Translations> = { en, ru, uk, de }

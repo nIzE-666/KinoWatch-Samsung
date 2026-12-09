@@ -1,9 +1,10 @@
 import { getDeviceInfo, updateDeviceSettings, DeviceSettings, SelectOption } from './api/kinopub'
-import { writeStorage, removeStorage } from './storage'
+import { readStorage, writeStorage, removeStorage } from './storage'
 import { isTizen } from './platform/tizen'
 
 const DEVICE_DEFAULTS_KEY = 'kpuppy_device_defaults_applied'
-const TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls4_defaults_applied'
+const LEGACY_TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls4_defaults_applied'
+const TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls_defaults_applied_v2'
 const defaultsKey = () => isTizen() ? TIZEN_DEFAULTS_KEY : DEVICE_DEFAULTS_KEY
 let defaultsPending: Promise<void> | null = null
 
@@ -15,7 +16,7 @@ function findOptionId(options: SelectOption[], matchers: RegExp[]): number | und
   return undefined
 }
 
-/** Preferred Kinopub device settings for a fresh webOS install (matches typical TV setup). */
+/** Preferred Kinopub device settings for a fresh TV install. */
 export function buildPreferredDeviceSettings(settings: DeviceSettings): Record<string, number> {
   const samsung = isTizen()
   const preferred: Record<string, number> = {
@@ -38,8 +39,11 @@ export function buildPreferredDeviceSettings(settings: DeviceSettings): Record<s
     preferred.serverLocation = netherlandsId
   }
 
-  // Exact "HLS" — not HLS2 / HLS4
-  const hlsId = findOptionId(settings.streamingType || [], samsung ? [/^hls4$/i, /^http$/i, /^mp4$/i] : [/^hls$/i])
+  // Exact "HLS" first (2x faster AVPlay startup than demuxed HLS4 on Tizen 5.5)
+  const hlsId = findOptionId(
+    settings.streamingType || [],
+    samsung ? [/^hls$/i, /^hls4$/i, /^http$/i, /^mp4$/i] : [/^hls$/i]
+  )
   if (hlsId !== undefined) {
     preferred.streamingType = hlsId
   }
@@ -62,6 +66,9 @@ export function markDeviceDefaultsApplied(): void {
 
 export function clearDeviceDefaultsApplied(): void {
   removeStorage(defaultsKey())
+  if (isTizen()) {
+    removeStorage(LEGACY_TIZEN_DEFAULTS_KEY)
+  }
 }
 
 /** Apply preferred device settings. Pass force=true to re-apply from Settings. */
@@ -69,6 +76,19 @@ export async function applyPreferredDeviceDefaults(force = false): Promise<void>
   if (!force && hasAppliedDeviceDefaults()) return
 
   const deviceInfo = await getDeviceInfo()
+  if (isTizen() && !force && readStorage(LEGACY_TIZEN_DEFAULTS_KEY) === '1') {
+    // Non-destructive v1 -> v2 migration: only move streamingType off legacy HLS4
+    // to classic HLS without touching user serverLocation, 4K, HEVC, or HDR choices.
+    const streamingOptions = deviceInfo.settings.streamingType || []
+    const selected = streamingOptions.find(opt => opt.selected === 1)
+    const hlsOption = streamingOptions.find(opt => /^hls$/i.test(opt.label.trim()))
+    if (hlsOption && selected && /^hls4$/i.test(selected.label.trim()) && hlsOption.id !== selected.id) {
+      await updateDeviceSettings(deviceInfo.id, { streamingType: hlsOption.id })
+    }
+    markDeviceDefaultsApplied()
+    return
+  }
+
   const preferred = buildPreferredDeviceSettings(deviceInfo.settings)
   await updateDeviceSettings(deviceInfo.id, preferred)
   markDeviceDefaultsApplied()

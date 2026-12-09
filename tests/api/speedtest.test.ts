@@ -40,8 +40,8 @@ describe('CDN speedtest', () => {
 
   it('builds verified cdntogo.net speedtest URLs with modest ckSize=2 by default', () => {
     expect(SPEEDTEST_DEFAULT_CK_SIZE).toBe(2)
-    expect(SPEEDTEST_TIMEOUT_MS).toBe(12000)
-    expect(SPEEDTEST_CONNECT_TIMEOUT_MS).toBe(3500)
+    expect(SPEEDTEST_TIMEOUT_MS).toBe(18000)
+    expect(SPEEDTEST_CONNECT_TIMEOUT_MS).toBe(6500)
     expect(buildSpeedtestUrl('NL', '12345')).toBe(
       'https://speed.ams-static-01.cdntogo.net/speedtest/garbage.php?r=12345&ckSize=2'
     )

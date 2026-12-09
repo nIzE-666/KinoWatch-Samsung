@@ -15,7 +15,7 @@ import { detectSystemLanguage } from '../i18n/systemLanguage'
 import { getCached, setCache, createCacheKey, invalidateCache, cachedFetch, withInflight } from './cache'
 
 export const DEFAULT_API_BASE_URL = 'https://api.service-kp.com'
-export const FAILOVER_PROBE_TIMEOUT_MS = 5000
+export const FAILOVER_PROBE_TIMEOUT_MS = 7000
 const LAST_GOOD_API_BASE_KEY = 'kpuppy_last_good_api_base'
 const CLIENT_ID = 'xbmc'
 const CLIENT_SECRET = import.meta.env.VITE_CLIENT_SECRET || 'cgg3gtifu46urtfp2zp1nqtba0k2ezxh'
@@ -517,6 +517,14 @@ function buildApiUrl(base: string, path: string): string {
   return `${base}${normalizedPath}`
 }
 
+function cancelResponseBody(response: Response): void {
+  try {
+    if (response.body && typeof response.body.cancel === 'function') {
+      void response.body.cancel().catch(() => {})
+    }
+  } catch { /* ignore */ }
+}
+
 async function fetchApiPath(
   path: string,
   options: RequestInit = {},
@@ -528,7 +536,7 @@ async function fetchApiPath(
   for (let i = 0; i < candidates.length; i++) {
     const base = candidates[i]
     const hasFallback = i < candidates.length - 1
-    const attemptTimeout = multiHost ? Math.min(timeoutMs, FAILOVER_PROBE_TIMEOUT_MS) : timeoutMs
+    const attemptTimeout = hasFallback ? Math.min(timeoutMs, FAILOVER_PROBE_TIMEOUT_MS) : timeoutMs
     const url = buildApiUrl(base, path)
 
     let response: Response
@@ -544,6 +552,7 @@ async function fetchApiPath(
     }
 
     if (isNonJsonForbiddenResponse(response)) {
+      cancelResponseBody(response)
       if (hasFallback) {
         continue
       }
@@ -551,6 +560,7 @@ async function fetchApiPath(
     }
 
     if (response.status >= 500 && hasFallback) {
+      cancelResponseBody(response)
       continue
     }
 
@@ -704,28 +714,39 @@ export async function refreshAccessToken(refreshToken: string): Promise<TokenRes
   }
 
   const data = await response.json()
+  const accessToken = typeof data?.access_token === 'string' ? data.access_token.trim() : ''
+  if (!accessToken) {
+    throw new ApiError('Malformed token refresh response', 502)
+  }
+  const rawExpiresIn = Number(data?.expires_in)
+  const expiresIn = Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 3600
+  const nextRefreshToken = typeof data?.refresh_token === 'string' && data.refresh_token.trim()
+    ? data.refresh_token.trim()
+    : refreshToken
   return {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token,
-    expiresIn: data.expires_in
+    accessToken,
+    refreshToken: nextRefreshToken,
+    expiresIn
   }
 }
 
 export const TOKEN_CLOCK_SKEW_MS = 60_000
 let refreshPromise: Promise<Tokens> | null = null
 
-async function forceRefreshTokens(refreshToken: string): Promise<Tokens> {
+export async function forceRefreshTokens(refreshToken: string): Promise<Tokens> {
   if (!refreshPromise) {
     refreshPromise = (async () => {
       try {
         const newTokens = await refreshAccessToken(refreshToken)
         if (!newTokens?.accessToken) {
-          throw new ApiError('Token refresh failed', 401)
+          throw new ApiError('Malformed token refresh response', 502)
         }
+        const rawExpiresIn = Number(newTokens.expiresIn)
+        const expiresIn = Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 3600
         const updatedTokens: Tokens = {
           access: newTokens.accessToken,
-          refresh: newTokens.refreshToken,
-          expiresAt: Date.now() + newTokens.expiresIn * 1000
+          refresh: newTokens.refreshToken || refreshToken,
+          expiresAt: Date.now() + expiresIn * 1000
         }
         saveTokens(updatedTokens)
         return updatedTokens
@@ -779,9 +800,14 @@ async function authFetch(path: string, options: RequestInit = {}, timeoutMs = 20
   const response = await fetchApiPath(path, { ...options, headers }, timeoutMs)
 
   if (response.status === 401) {
+    cancelResponseBody(response)
     if (!isRetry && freshTokens.refresh) {
+      const latest = getTokens()
+      if (latest && latest.access && latest.access !== accessToken) {
+        return authFetch(path, options, timeoutMs, true)
+      }
       try {
-        await forceRefreshTokens(freshTokens.refresh)
+        await forceRefreshTokens(latest?.refresh || freshTokens.refresh)
       } catch (err) {
         if (isAuthFailure(err)) {
           handleAuthError()
@@ -1091,37 +1117,43 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return applyHideAnimeToResponse(cached)
 
-  const searchParams = new URLSearchParams()
-  searchParams.set('q', params.q)
-  if (params.field) searchParams.set('field', params.field)
-  if (params.type) searchParams.set('type', params.type)
-  if (params.page) searchParams.set('page', params.page.toString())
-  if (params.perpage) searchParams.set('perpage', params.perpage.toString())
+  const result = await withInflight(cacheKey, async (isCurrent) => {
+    const searchParams = new URLSearchParams()
+    searchParams.set('q', params.q)
+    if (params.field) searchParams.set('field', params.field)
+    if (params.type) searchParams.set('type', params.type)
+    if (params.page) searchParams.set('page', params.page.toString())
+    if (params.perpage) searchParams.set('perpage', params.perpage.toString())
 
-  const response = await authFetch(`/v1/items/search?${searchParams}`)
+    const response = await authFetch(`/v1/items/search?${searchParams}`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to search items', response.status)
-  }
-
-  const data = await response.json()
-
-  const result: ItemsResponse = {
-    items: (data.items || []).map(mapToMovieItem),
-    pagination: data.pagination ? {
-      current: data.pagination.current,
-      total: data.pagination.total,
-      totalItems: data.pagination.total_items,
-      perpage: data.pagination.perpage
-    } : {
-      current: 1,
-      total: 1,
-      totalItems: data.items?.length || 0,
-      perpage: 20
+    if (!response.ok) {
+      throw new ApiError('Failed to search items', response.status)
     }
-  }
 
-  setCache(cacheKey, result)
+    const data = await response.json()
+
+    const parsed: ItemsResponse = {
+      items: (data.items || []).map(mapToMovieItem),
+      pagination: data.pagination ? {
+        current: data.pagination.current,
+        total: data.pagination.total,
+        totalItems: data.pagination.total_items,
+        perpage: data.pagination.perpage
+      } : {
+        current: 1,
+        total: 1,
+        totalItems: data.items?.length || 0,
+        perpage: 20
+      }
+    }
+
+    if (isCurrent()) {
+      setCache(cacheKey, parsed)
+    }
+    return parsed
+  })
+
   return applyHideAnimeToResponse(result)
 }
 
@@ -1450,14 +1482,16 @@ export interface MarkTimeParams {
   time: number
   video?: number
   season?: number
+  completed?: boolean
 }
+
+const COMPLETED_PROGRESS_THRESHOLD_SEC = 30
 
 function patchCachedPlaybackProgress(params: MarkTimeParams): void {
   const cacheKey = createCacheKey('item', 'nolinks', params.id)
   const item = getCached<ItemDetails>(cacheKey)
   if (!item) return
 
-  const progress: WatchingProgress = { time: params.time, status: 0 }
   let updated: ItemDetails = item
 
   if (params.season !== undefined && item.seasons) {
@@ -1467,11 +1501,19 @@ function patchCachedPlaybackProgress(params: MarkTimeParams): void {
         ? season
         : {
             ...season,
-            episodes: season.episodes.map(episode => (
-              params.video !== undefined && episode.number !== params.video
-                ? episode
-                : { ...episode, watching: { ...episode.watching, ...progress } }
-            ))
+            episodes: season.episodes.map(episode => {
+              if (params.video !== undefined && episode.number !== params.video) return episode
+              const isCompleted = Boolean(
+                params.completed ||
+                (episode.duration && episode.duration > 0 && params.time >= episode.duration - COMPLETED_PROGRESS_THRESHOLD_SEC)
+              )
+              const progress: WatchingProgress = { time: params.time, status: isCompleted ? 1 : 0 }
+              return {
+                ...episode,
+                ...(isCompleted ? { watched: 1 } : {}),
+                watching: { ...episode.watching, ...progress }
+              }
+            })
           })
     }
   } else if (item.videos?.length) {
@@ -1481,11 +1523,19 @@ function patchCachedPlaybackProgress(params: MarkTimeParams): void {
     const targetIndex = matchIndex >= 0 ? matchIndex : 0
     updated = {
       ...item,
-      videos: item.videos.map((video, index) => (
-        index === targetIndex
-          ? { ...video, watching: { ...video.watching, ...progress } }
-          : video
-      ))
+      videos: item.videos.map((video, index) => {
+        if (index !== targetIndex) return video
+        const isCompleted = Boolean(
+          params.completed ||
+          (video.duration && video.duration > 0 && params.time >= video.duration - COMPLETED_PROGRESS_THRESHOLD_SEC)
+        )
+        const progress: WatchingProgress = { time: params.time, status: isCompleted ? 1 : 0 }
+        return {
+          ...video,
+          ...(isCompleted ? { watched: 1 } : {}),
+          watching: { ...video.watching, ...progress }
+        }
+      })
     }
   }
 
@@ -1498,7 +1548,13 @@ export function invalidatePlaybackLists(): void {
   invalidateCache('history')
 }
 
-let markTimeQueue: Promise<void> = Promise.resolve()
+interface PendingMarkTimeEntry {
+  params: MarkTimeParams
+  resolvers: Array<{ resolve: () => void; reject: (err: unknown) => void }>
+}
+
+const pendingMarkTime = new Map<string, PendingMarkTimeEntry>()
+let markTimeDraining = false
 
 async function sendMarkTime(params: MarkTimeParams): Promise<void> {
   const searchParams = new URLSearchParams()
@@ -1513,16 +1569,46 @@ async function sendMarkTime(params: MarkTimeParams): Promise<void> {
   }
 }
 
-export async function markTime(params: MarkTimeParams): Promise<void> {
+async function drainMarkTimeQueue(): Promise<void> {
+  if (markTimeDraining) return
+  markTimeDraining = true
+  try {
+    while (pendingMarkTime.size > 0) {
+      const next = pendingMarkTime.entries().next().value as [string, PendingMarkTimeEntry] | undefined
+      if (!next) break
+      const [key, entry] = next
+      pendingMarkTime.delete(key)
+      try {
+        await sendMarkTime(entry.params)
+        for (const waiter of entry.resolvers) waiter.resolve()
+      } catch (err) {
+        for (const waiter of entry.resolvers) waiter.reject(err)
+      }
+    }
+  } finally {
+    markTimeDraining = false
+  }
+}
+
+export function markTime(params: MarkTimeParams): Promise<void> {
   // Keep the detail card warm for Back while updating its resume position.
   patchCachedPlaybackProgress(params)
   // Survive a TV power-off: localStorage is sync, the API call may never finish.
   saveLocalPlaybackProgress(params.id, params.time, params.video, params.season)
 
-  // Serialize so a slow older ping cannot overwrite a newer position on the server.
-  const run = markTimeQueue.then(() => sendMarkTime(params), () => sendMarkTime(params))
-  markTimeQueue = run.then(() => undefined, () => undefined)
-  return run
+  // Serialize and coalesce per (id, season, video) so rapid seeks or network
+  // slowdowns dispatch only the latest timestamp instead of an unbounded backlog.
+  const key = `${params.id}:${params.season ?? ''}:${params.video ?? ''}`
+  return new Promise<void>((resolve, reject) => {
+    const existing = pendingMarkTime.get(key)
+    if (existing) {
+      existing.params = params
+      existing.resolvers.push({ resolve, reject })
+    } else {
+      pendingMarkTime.set(key, { params, resolvers: [{ resolve, reject }] })
+    }
+    void drainMarkTimeQueue()
+  })
 }
 
 export async function getWatchingProgress(
@@ -1581,7 +1667,10 @@ export async function toggleWatched(params: ToggleWatchedParams): Promise<void> 
   if (params.video !== undefined) searchParams.set('video', params.video.toString())
   if (params.season !== undefined) searchParams.set('season', params.season.toString())
 
-  await authFetch(`/v1/watching/toggle?${searchParams}`)
+  const response = await authFetch(`/v1/watching/toggle?${searchParams}`)
+  if (!response.ok) {
+    throw new ApiError('Failed to toggle watched status', response.status)
+  }
   invalidateCache('watching'); invalidateCache('watching_v2')
   invalidateCache('watching_serials')
   invalidateCache('history')
@@ -1835,17 +1924,23 @@ export async function getCollectionItems(id: number): Promise<MovieItem[]> {
   const cached = getCached<MovieItem[]>(cacheKey)
   if (cached) return filterHiddenAnime(cached)
 
-  const response = await authFetch(`/v1/collections/view?id=${id}`)
+  const result = await withInflight(cacheKey, async (isCurrent) => {
+    const response = await authFetch(`/v1/collections/view?id=${id}`)
 
-  if (!response.ok) {
-    throw new ApiError('Failed to fetch collection items', response.status)
-  }
+    if (!response.ok) {
+      throw new ApiError('Failed to fetch collection items', response.status)
+    }
 
-  const data = await response.json()
+    const data = await response.json()
 
-  const result: MovieItem[] = (data.items || []).map(mapToMovieItem)
+    const parsed: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
-  setCache(cacheKey, result)
+    if (isCurrent()) {
+      setCache(cacheKey, parsed)
+    }
+    return parsed
+  })
+
   return filterHiddenAnime(result)
 }
 

@@ -57,6 +57,8 @@ export interface AVPlayLoadOptions {
   adaptiveInfo?: string
   userAgent?: string
 }
+export type PlaybackStartupStage = 'connecting' | 'preparing' | 'buffering' | 'resuming'
+
 export interface PlayerEvents {
   onTime: (seconds: number) => void
   onBuffering: (buffering: boolean, percent: number) => void
@@ -65,6 +67,7 @@ export interface PlayerEvents {
   onError: (message: string) => void
   onWarning?: (message: string) => void
   onHttpError?: (status: number) => void
+  onStage?: (stage: PlaybackStartupStage) => void
 }
 export interface PreparedMedia { duration: number; tracks: AVPlayTrack[]; live: boolean; warning?: string }
 
@@ -130,6 +133,7 @@ function toPositiveInt(value: number): number | null {
 export class SamsungAVPlayer {
   private generation = 0
   private pendingCancel: (() => void) | null = null
+  private pendingSeekCancel: (() => void) | null = null
   private seeking = false
   private loaded = false
   private suspended = false
@@ -204,16 +208,18 @@ export class SamsungAVPlayer {
         if (!current()) return
         const safe = playerError(error, method)
         playerDiagnostic('error', { code: safe.message, state: this.safeState() })
-        if (!settled) finish(safe)
+        const wasSettled = settled
+        if (!wasSettled) finish(safe)
         this.close()
         this.events.onBuffering(false, 0)
-        this.events.onError(safe.message)
+        if (wasSettled) this.events.onError(safe.message)
       }
       armTimeout()
       let setupMethod: string | undefined
       try {
         if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('InvalidURL')
         void probeManifest(url)
+        this.events.onStage?.('connecting')
         setupMethod = 'open'
         this.api.open(url)
         playerDiagnostic('opened', { state: this.safeState() })
@@ -255,10 +261,14 @@ export class SamsungAVPlayer {
           onbufferingstart: () => { if (current()) {
             if (!settled) armTimeout()
             playerDiagnostic('buffer-start')
+            this.events.onStage?.('buffering')
             this.events.onBuffering(true, 0)
           } },
           onbufferingprogress: percent => { if (current()) {
-            if (!settled && percent > 0) armTimeout()
+            if (!settled && percent > 0) {
+              armTimeout()
+              this.events.onStage?.('buffering')
+            }
             if (percent % 25 === 0 || percent === 99) playerDiagnostic('buffer', { percent })
             this.events.onBuffering(true, percent)
           } },
@@ -307,6 +317,7 @@ export class SamsungAVPlayer {
           }
         })
         this.events.onBuffering(true, 0)
+        this.events.onStage?.('preparing')
         playerDiagnostic('preparing')
         setupMethod = 'prepareAsync'
         this.api.prepareAsync(() => {
@@ -355,7 +366,7 @@ export class SamsungAVPlayer {
               }
             } catch { /* optional */ }
             const complete = (warning?: string) => {
-              if (!current()) return
+              if (!current() || settled) return
               window.clearTimeout(resumeTimer)
               resumeTimer = 0
               let completeMethod: string | undefined
@@ -379,6 +390,7 @@ export class SamsungAVPlayer {
                 if (!current()) return
                 this.seeking = true
                 if (!settled) armTimeout()
+                this.events.onStage?.('resuming')
                 playerDiagnostic('resume-seek', { resume: target })
                 let resumeSettled = false
                 const finishResumeOk = () => {
@@ -428,7 +440,7 @@ export class SamsungAVPlayer {
 
   play(): void {
     if (!this.loaded || this.seeking) return
-    const state = this.api.getState()
+    const state = this.safeState()
     if (state !== 'READY' && state !== 'PAUSED' && state !== 'PLAYING') return
     this.api.play()
     setScreensaver(false)
@@ -436,7 +448,7 @@ export class SamsungAVPlayer {
   }
 
   pause(): void {
-    if (!this.loaded || this.seeking || this.api.getState() !== 'PLAYING') return
+    if (!this.loaded || this.seeking || this.safeState() !== 'PLAYING') return
     this.api.pause()
     setScreensaver(true)
     this.events.onPlaying(false)
@@ -444,7 +456,10 @@ export class SamsungAVPlayer {
 
   suspend(): void {
     if (!this.loaded || this.suspended) return
-    const state = this.api.getState()
+    this.pendingSeekCancel?.()
+    this.pendingSeekCancel = null
+    this.seeking = false
+    const state = this.safeState()
     if (
       typeof this.api.suspend === 'function' &&
       (state === 'PLAYING' || state === 'PAUSED' || state === 'READY')
@@ -468,7 +483,7 @@ export class SamsungAVPlayer {
     if (typeof this.api.restore !== 'function') return false
     try {
       this.api.restore()
-      const state = this.api.getState()
+      const state = this.safeState()
       if (state !== 'READY' && state !== 'PAUSED' && state !== 'PLAYING') {
         return false
       }
@@ -501,17 +516,31 @@ export class SamsungAVPlayer {
     return new Promise((resolve, reject) => {
       let settled = false
       let timer = 0
+      const cancelSeek = () => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        if (this.pendingSeekCancel === cancelSeek) this.pendingSeekCancel = null
+        if (generation === this.generation) this.seeking = false
+        resolve(false)
+      }
       const finish = (error?: unknown) => {
         if (settled) return
         settled = true
         window.clearTimeout(timer)
-        if (generation === this.generation) this.seeking = false
+        if (this.pendingSeekCancel === cancelSeek) this.pendingSeekCancel = null
+        if (generation !== this.generation) {
+          resolve(false)
+          return
+        }
+        this.seeking = false
         if (error) reject(playerError(error, 'seekTo'))
         else {
-          if (generation === this.generation) this.events.onTime(target)
+          this.events.onTime(target)
           resolve(true)
         }
       }
+      this.pendingSeekCancel = cancelSeek
       timer = window.setTimeout(() => finish('SeekTimeout'), SEEK_TIMEOUT_MS)
       try { this.api.seekTo(targetMs, () => finish(), finish) }
       catch (error) { finish(error) }
@@ -520,8 +549,12 @@ export class SamsungAVPlayer {
 
   selectAudio(index: number): void {
     if (!this.loaded || this.seeking) throw new Error('Дождитесь загрузки видео')
+    const state = this.safeState()
+    if (state !== 'READY' && state !== 'PLAYING' && state !== 'PAUSED') {
+      throw new Error('Дождитесь загрузки видео')
+    }
     const trackIndex = toTrackIndex(index)
-    const paused = this.safeState() === 'PAUSED'
+    const paused = state === 'PAUSED'
     if (paused) this.api.play() // Samsung permits AUDIO selection only while PLAYING.
     try { this.api.setSelectTrack('AUDIO', trackIndex) }
     catch (error) { throw playerError(error, 'setSelectTrack') }
@@ -550,6 +583,8 @@ export class SamsungAVPlayer {
 
   close(): void {
     this.generation++
+    this.pendingSeekCancel?.()
+    this.pendingSeekCancel = null
     this.pendingCancel?.()
     this.pendingCancel = null
     this.seeking = false

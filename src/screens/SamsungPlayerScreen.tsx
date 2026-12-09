@@ -16,11 +16,20 @@ import {
   type ActiveSkipSegment,
   type IntroDbSegments
 } from '../api/introdb'
-import { extractAvplayErrorCode, SamsungAVPlayer, type AVPlayTrack } from '../tizen/avplay'
+import {
+  extractAvplayErrorCode,
+  SamsungAVPlayer,
+  type AVPlayTrack,
+  type PlaybackStartupStage,
+  type PlayerEvents
+} from '../tizen/avplay'
+import { probeStreamCdn } from '../tizen/cdnProbe'
 import { streamCandidates } from '../tizen/streamCandidates'
+import { SamsungVodMsePlayer, type SamsungPlayerSession } from '../tizen/vodMse'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import { loadSubtitleCues, subtitleAt, type SubtitleCue } from '../tizen/subtitleCues'
-import { getAvailableQualities, getStreamUrl, withHlsAudioIndex } from '../platform/media'
+import { canUseVodMseHls } from '../player/mseHls'
+import { getAvailableQualities, getStreamUrl, hasHlsAudioSegment, withHlsAudioIndex } from '../platform/media'
 import {
   findSubtitleIndex,
   getAudioTrackName,
@@ -33,6 +42,7 @@ import {
   saveLocalSettings,
   saveSubtitlePreference,
   type DisplayMode,
+  type PlayerType,
   type SubtitleBackground,
   type SubtitlePosition,
   type SubtitleSize
@@ -44,6 +54,8 @@ import '../styles/player.css'
 import '../styles/samsung-player.css'
 
 type Panel = 'quality' | 'audio' | 'subtitles' | 'episodes' | 'settings'
+export type VodEngine = 'avplay' | 'mse'
+
 interface Choice {
   id?: string
   label: string
@@ -54,6 +66,12 @@ interface Choice {
   apply: () => void
 }
 interface EpisodeChoice extends Choice { seasonNumber: number; episodeNumber: number }
+interface DeadCdnPrompt {
+  currentLabel: string
+  suggestedId: number | null
+  suggestedLabel: string | null
+  cdnHost: string
+}
 
 const SEEK_DEBOUNCE_MS = 450
 const MAX_RECOVERY_ATTEMPTS = 2
@@ -64,10 +82,34 @@ const SUBTITLE_SHIFT_STEP = 0.5
 const SUBTITLE_SHIFT_MIN = -30
 const SUBTITLE_SHIFT_MAX = 30
 const TRANSIENT_NOTICE_MS = 3000
+const CDN_PROBE_DEFER_MS = 250
+const MSE_TO_AVPLAY_SETTLE_MS = 50
+const SKIP_RETRY_SUPPRESS_MS = 5000
 
 const SUBTITLE_SIZES: SubtitleSize[] = ['small', 'medium', 'large', 'xlarge']
 const SUBTITLE_BACKGROUNDS: SubtitleBackground[] = ['translucent', 'solid', 'none']
 const SUBTITLE_POSITIONS: SubtitlePosition[] = ['bottom', 'lower', 'raised']
+
+const RECOVERABLE_ERROR_CODES = new Set([
+  'PLAYER_ERROR_CONNECTION_FAILED',
+  'PLAYER_ERROR_INVALID_URI',
+  'PrepareTimeout',
+  'MSE_TIMEOUT'
+])
+
+const MSE_FALLBACK_CODES = new Set([
+  'MSE_UNSUPPORTED_STREAM',
+  'MSE_CODEC_UNSUPPORTED'
+])
+
+function isRecoverableError(message: string): boolean {
+  if (message.startsWith('MSE_NETWORK:')) return true
+  return RECOVERABLE_ERROR_CODES.has(extractAvplayErrorCode(message))
+}
+
+function isMseFallbackError(message: string): boolean {
+  return MSE_FALLBACK_CODES.has(message)
+}
 
 function resolveInitialDisplayMode(itemId?: number): DisplayMode {
   const saved = itemId ? getSavedDisplayModePreference(itemId) : null
@@ -95,16 +137,6 @@ function formatSubtitleShift(shift: number, secondShort: string): string {
   if (shift === 0) return `0.0 ${secondShort}`
   const sign = shift > 0 ? '+' : '\u2212'
   return `${sign}${Math.abs(shift).toFixed(1)} ${secondShort}`
-}
-
-const RECOVERABLE_ERROR_CODES = new Set([
-  'PLAYER_ERROR_CONNECTION_FAILED',
-  'PLAYER_ERROR_INVALID_URI',
-  'PrepareTimeout'
-])
-
-function isRecoverableError(message: string): boolean {
-  return RECOVERABLE_ERROR_CODES.has(extractAvplayErrorCode(message))
 }
 
 function formatTime(seconds: number): string {
@@ -145,13 +177,97 @@ function buildProgressTarget(itemId?: number, episode?: number, season?: number)
   return { itemId, video: episode ?? 1, season }
 }
 
+/**
+ * Resolve a muxed classic HLS URL safe for `hls.light.mjs` MSE playback.
+ * Never returns demuxed `urls.hls4` because `hls.light.mjs` omits AudioTrackController.
+ */
+function findMuxedClassicHlsUrl(
+  files: VideoFile[],
+  quality: string,
+  fallbackUrl: string,
+  audioIndex: number,
+  streamingType?: string
+): string | null {
+  const file = files.find(f => f.quality === quality)
+  if (file) {
+    return file.url.hls ? withHlsAudioIndex(file.url.hls, audioIndex) : null
+  }
+  const normalizedType = streamingType?.trim().toLowerCase()
+  if (fallbackUrl && /\.m3u8(?:\?|$)/i.test(fallbackUrl) && normalizedType !== 'hls4') {
+    return withHlsAudioIndex(fallbackUrl, audioIndex)
+  }
+  return null
+}
+
+function resolveInitialEngine(
+  props: PlayerProps,
+  files: VideoFile[],
+  quality: string,
+  audioIndex: number
+): VodEngine {
+  const desiredType: PlayerType = props.vodEngine ?? getLocalSettings().playerType
+  const classicUrl = findMuxedClassicHlsUrl(files, quality, props.url, audioIndex, props.streamingType)
+  const mseEligible = Boolean(classicUrl && canUseVodMseHls(classicUrl))
+  if (desiredType === 'builtin' && mseEligible) return 'mse'
+  if (window.webapis?.avplay) return 'avplay'
+  if (mseEligible) return 'mse'
+  return 'avplay'
+}
+
+function pickSuggestedServer(info: DeviceInfo): {
+  currentLabel: string
+  suggestedId: number | null
+  suggestedLabel: string | null
+} {
+  const servers = info.settings.serverLocation || []
+  const current = servers.find(opt => opt.selected === 1)
+  const others = servers.filter(opt => opt.id !== current?.id)
+  const nl = others.find(opt => /\bnetherlands\b|нидерланд|нідерланд|niederland|\bnl\b/i.test(opt.label))
+  const de = others.find(opt => /\bgermany\b|герман|німеччин|deutschland|\bde\b/i.test(opt.label))
+  const suggested = nl || de || others[0] || null
+  return {
+    currentLabel: current?.label || '',
+    suggestedId: suggested ? suggested.id : null,
+    suggestedLabel: suggested ? suggested.label : null
+  }
+}
+
+function syncAvplayDocumentClass(engine: VodEngine): void {
+  if (engine === 'avplay') {
+    document.body.classList.add('avplay-active')
+    document.documentElement.classList.add('avplay-active')
+  } else {
+    document.body.classList.remove('avplay-active')
+    document.documentElement.classList.remove('avplay-active')
+  }
+}
+
 export function SamsungPlayerScreen(props: PlayerProps) {
   const { t } = useI18n()
   const tRef = useRef(t)
   tRef.current = t
   const latest = useRef(props)
   latest.current = props
-  const session = useRef<SamsungAVPlayer | null>(null)
+
+  const mountedRef = useRef(true)
+  const mseVideoRef = useRef<HTMLVideoElement | null>(null)
+  const session = useRef<SamsungPlayerSession | null>(null)
+  const sessionEventsRef = useRef<PlayerEvents | null>(null)
+  const engineSwitchTimerRef = useRef(0)
+  const engineSwitchRafRef = useRef(0)
+  const mseFallbackTriedRef = useRef(false)
+  const transitioningEpisodeRef = useRef(false)
+
+  const initialEngine = resolveInitialEngine(
+    props,
+    props.files || [],
+    props.initialQuality || '',
+    props.initialAudioIndex || 0
+  )
+  const [activeEngine, setActiveEngine] = useState<VodEngine>(initialEngine)
+  const activeEngineRef = useRef<VodEngine>(activeEngine)
+  activeEngineRef.current = activeEngine
+
   const activeTarget = useRef<PlaybackProgressTarget | undefined>(buildProgressTarget(props.itemId, props.episode, props.season))
   const skipCleanupFlush = useRef(false)
   const time = useRef(props.startTime || 0)
@@ -165,7 +281,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const loadSequence = useRef(0)
   const loading = useRef(false)
   const resolvedFiles = useRef<VideoFile[]>(props.files || [])
+  const resolvedSubtitles = useRef<Subtitle[]>(props.subtitles || [])
   const refreshAbort = useRef<AbortController | null>(null)
+  const probeDeferTimerRef = useRef(0)
+  const probeAbortRef = useRef<AbortController | null>(null)
   const recoveryTimer = useRef(0)
   const recoveryAttempts = useRef(0)
   const stableSeconds = useRef(0)
@@ -175,8 +294,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const userCueShiftRef = useRef(0)
   const subtitleAbort = useRef<AbortController | null>(null)
   const nativeSubtitle = useRef<number | null>(null)
+  const nativeSubtitleLang = useRef<string | null>(null)
   const subtitleRestoredForEpisode = useRef(false)
-  const applySubtitleRef = useRef<(index: number, persist: boolean, extList?: Subtitle[], nativeList?: AVPlayTrack[]) => Promise<void>>(async () => {})
+  const applySubtitleRef = useRef<(index: number, persist: boolean, extList?: Subtitle[], nativeList?: AVPlayTrack[]) => Promise<boolean>>(async () => false)
   const lastDisplayedSecond = useRef(-1)
   const pendingSeek = useRef<number | null>(null)
   const seekOriginRef = useRef<number | null>(null)
@@ -186,11 +306,14 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const lastBufferPercent = useRef(0)
   const lastBufferUpdateAt = useRef(0)
   const recoverRef = useRef<(message: string, pausedOverride?: boolean) => void>(() => {})
+  const switchEngineRef = useRef<(nextEngine: VodEngine, persist: boolean, customNotice?: string, overrideUrl?: string) => void>(() => {})
   const noticeTimerRef = useRef(0)
   const deviceInfoSeq = useRef(0)
   const deviceSavingRef = useRef(false)
+  const deviceInfoRef = useRef<DeviceInfo | null>(null)
   const introSegmentsRef = useRef<IntroDbSegments | null>(null)
   const handledSkipKeysRef = useRef<Set<string>>(new Set())
+  const skipRetrySuppressUntilRef = useRef<Map<string, number>>(new Map())
   const activeSkipRef = useRef<ActiveSkipSegment | null>(null)
   const evaluateSkipRef = useRef<(seconds: number) => void>(() => {})
 
@@ -202,16 +325,25 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [buffering, setBuffering] = useState(true)
   const [bufferPercent, setBufferPercent] = useState(0)
+  const [startupStage, setStartupStage] = useState<PlaybackStartupStage | null>('connecting')
+  const [resumeTargetSec, setResumeTargetSec] = useState(props.startTime || 0)
+  const [deadCdnPrompt, setDeadCdnPrompt] = useState<DeadCdnPrompt | null>(null)
+  const deadCdnPromptRef = useRef<DeadCdnPrompt | null>(null)
+  deadCdnPromptRef.current = deadCdnPrompt
   const [live, setLive] = useState(false)
   const [tracks, setTracks] = useState<AVPlayTrack[]>([])
   const [availableFiles, setAvailableFiles] = useState<VideoFile[]>(() => props.files || [])
+  const [availableSubtitles, setAvailableSubtitles] = useState<Subtitle[]>(() => props.subtitles || [])
   const [subtitle, setSubtitle] = useState('')
   const [userCueShift, setUserCueShift] = useState(0)
   const [subtitleSize, setSubtitleSize] = useState<SubtitleSize>(resolveSubtitleSize)
   const [subtitleBackground, setSubtitleBackground] = useState<SubtitleBackground>(resolveSubtitleBackground)
   const [subtitlePosition, setSubtitlePosition] = useState<SubtitlePosition>(resolveSubtitlePosition)
   const [displayMode, setDisplayModeState] = useState<DisplayMode>(() => resolveInitialDisplayMode(props.itemId))
+  const displayModeRef = useRef<DisplayMode>(displayMode)
+  displayModeRef.current = displayMode
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null)
+  deviceInfoRef.current = deviceInfo
   const [deviceInfoLoading, setDeviceInfoLoading] = useState(false)
   const [deviceInfoError, setDeviceInfoError] = useState(false)
   const [deviceSaving, setDeviceSaving] = useState(false)
@@ -226,11 +358,33 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const audioSelection = useRef(props.initialAudioIndex || 0)
   const [subtitleIndex, setSubtitleIndex] = useState(-1)
   const [error, setError] = useState<string | null>(null)
+  const errorRef = useRef<string | null>(null)
+  errorRef.current = error
   const [notice, setNotice] = useState<string | null>(null)
 
   const clearNoticeTimer = useCallback(() => {
     window.clearTimeout(noticeTimerRef.current)
     noticeTimerRef.current = 0
+  }, [])
+
+  const cancelEngineSwitchTimers = useCallback(() => {
+    window.clearTimeout(engineSwitchTimerRef.current)
+    engineSwitchTimerRef.current = 0
+    if (engineSwitchRafRef.current) {
+      window.cancelAnimationFrame(engineSwitchRafRef.current)
+      engineSwitchRafRef.current = 0
+    }
+  }, [])
+
+  const stopCdnProbe = useCallback(() => {
+    window.clearTimeout(probeDeferTimerRef.current)
+    probeDeferTimerRef.current = 0
+    probeAbortRef.current?.abort()
+    probeAbortRef.current = null
+    if (deadCdnPromptRef.current !== null) {
+      deadCdnPromptRef.current = null
+      setDeadCdnPrompt(null)
+    }
   }, [])
 
   const showTransientNotice = useCallback((message: string, durationMs = TRANSIENT_NOTICE_MS) => {
@@ -261,6 +415,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const flushWithTarget = useCallback((target?: PlaybackProgressTarget) => {
     const callback = latest.current.onTimeUpdate
     if (!callback) return
+    if (!Number.isFinite(time.current) || Math.floor(time.current) <= 0) return
     if (target) callback(time.current, target)
     else callback(time.current)
   }, [])
@@ -274,36 +429,73 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     }
   }, [])
 
-  const performSkipSeek = useCallback((targetSec: number, noticeMessage?: string) => {
-    const player = session.current
-    if (!player || liveRef.current) return
+  const navigateEpisode = useCallback((callback?: () => void) => {
+    if (!callback || transitioningEpisodeRef.current) return
+    transitioningEpisodeRef.current = true
+    flush()
+    skipCleanupFlush.current = true
+    stopCdnProbe()
     clearPendingSeek()
+    try { session.current?.pause() } catch { /* ignore */ }
+    callback()
+  }, [clearPendingSeek, flush, stopCdnProbe])
+
+  const performSkipSeek = useCallback((
+    targetSec: number,
+    options?: { segKey?: string; noticeMessage?: string }
+  ) => {
+    const player = session.current
+    if (!player || liveRef.current || loading.current || seekInFlight.current) return
+    window.clearTimeout(seekTimer.current)
+    seekTimer.current = 0
+    pendingSeek.current = null
+    seekOriginRef.current = null
+    setSeekDelta(null)
+
     const maxTime = durationRef.current > 0 ? Math.max(0, durationRef.current - 1) : targetSec
     const clamped = Math.max(0, Math.min(targetSec, maxTime))
-    time.current = clamped
-    lastDisplayedSecond.current = Math.floor(clamped)
-    setCurrentTime(clamped)
-    if (noticeMessage) showTransientNotice(noticeMessage)
+    const startSeq = loadSequence.current
+    seekInFlight.current = true
+
     void player.seek(clamped).then(
       performed => {
-        if (performed) flush()
+        seekInFlight.current = false
+        if (startSeq !== loadSequence.current) return
+        if (performed) {
+          time.current = clamped
+          lastDisplayedSecond.current = Math.floor(clamped)
+          setCurrentTime(clamped)
+          if (options?.segKey) {
+            handledSkipKeysRef.current.add(options.segKey)
+          }
+          clearActiveSkip()
+          if (options?.noticeMessage) showTransientNotice(options.noticeMessage)
+          flush()
+        } else if (options?.segKey) {
+          skipRetrySuppressUntilRef.current.set(options.segKey, Date.now() + SKIP_RETRY_SUPPRESS_MS)
+        }
       },
-      reportError
+      err => {
+        seekInFlight.current = false
+        if (startSeq !== loadSequence.current) return
+        if (options?.segKey) {
+          skipRetrySuppressUntilRef.current.set(options.segKey, Date.now() + SKIP_RETRY_SUPPRESS_MS)
+        }
+        reportError(err)
+      }
     )
-  }, [clearPendingSeek, flush, reportError, showTransientNotice])
+  }, [clearActiveSkip, flush, reportError, showTransientNotice])
 
   const executeSkipSegment = useCallback((seg: ActiveSkipSegment) => {
     const segKey = `${seg.kind}:${Math.round(seg.startSec)}-${Math.round(seg.endSec)}`
-    handledSkipKeysRef.current.add(segKey)
-    clearActiveSkip()
     if (seg.kind === 'outro' && latest.current.onPlayNextEpisode) {
-      flush()
-      skipCleanupFlush.current = true
-      latest.current.onPlayNextEpisode()
+      handledSkipKeysRef.current.add(segKey)
+      clearActiveSkip()
+      navigateEpisode(latest.current.onPlayNextEpisode)
       return
     }
-    performSkipSeek(seg.endSec)
-  }, [clearActiveSkip, flush, performSkipSeek])
+    performSkipSeek(seg.endSec, { segKey })
+  }, [clearActiveSkip, navigateEpisode, performSkipSeek])
 
   const dismissSkipSegment = useCallback(() => {
     const current = activeSkipRef.current
@@ -335,9 +527,12 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       return
     }
     if (seg.kind === 'intro' && Boolean(getLocalSettings().autoSkipIntro)) {
-      handledSkipKeysRef.current.add(segKey)
+      const suppressedUntil = skipRetrySuppressUntilRef.current.get(segKey) || 0
+      if (Date.now() < suppressedUntil || seekInFlight.current) {
+        return
+      }
       clearActiveSkip()
-      performSkipSeek(seg.endSec, tRef.current.introSkipped)
+      performSkipSeek(seg.endSec, { segKey, noticeMessage: tRef.current.introSkipped })
       return
     }
     const prev = activeSkipRef.current
@@ -349,8 +544,76 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
   evaluateSkipRef.current = evaluateSkipAt
 
+  const startCdnProbe = useCallback((candidateUrl: string, sequence: number) => {
+    stopCdnProbe()
+    if (typeof fetch !== 'function' || typeof AbortController === 'undefined') return
+    probeDeferTimerRef.current = window.setTimeout(() => {
+      probeDeferTimerRef.current = 0
+      if (
+        !mountedRef.current ||
+        sequence !== loadSequence.current ||
+        !loading.current ||
+        lastBufferPercent.current > 0 ||
+        playing.current
+      ) {
+        return
+      }
+      const abort = new AbortController()
+      probeAbortRef.current = abort
+      void probeStreamCdn(candidateUrl, abort.signal).then(async result => {
+        if (
+          !mountedRef.current ||
+          abort.signal.aborted ||
+          probeAbortRef.current !== abort ||
+          sequence !== loadSequence.current ||
+          !loading.current ||
+          lastBufferPercent.current > 0 ||
+          playing.current
+        ) {
+          return
+        }
+        if (result.status === 'ok') {
+          setStartupStage(prev => (prev === 'connecting' ? 'preparing' : prev))
+          return
+        }
+        if (result.status === 'dead') {
+          let info = deviceInfoRef.current
+          if (!info) {
+            info = await getDeviceInfo().catch(() => null)
+            if (
+              !mountedRef.current ||
+              abort.signal.aborted ||
+              probeAbortRef.current !== abort ||
+              sequence !== loadSequence.current ||
+              !loading.current ||
+              lastBufferPercent.current > 0 ||
+              playing.current
+            ) {
+              return
+            }
+            if (info) {
+              deviceInfoRef.current = info
+              setDeviceInfo(info)
+            }
+          }
+          const picked = info ? pickSuggestedServer(info) : null
+          const nextPrompt: DeadCdnPrompt = {
+            currentLabel: picked?.currentLabel || result.host || 'CDN',
+            suggestedId: picked?.suggestedId ?? null,
+            suggestedLabel: picked?.suggestedLabel ?? null,
+            cdnHost: result.host
+          }
+          deadCdnPromptRef.current = nextPrompt
+          setDeadCdnPrompt(nextPrompt)
+        }
+      }).catch(() => {})
+    }, CDN_PROBE_DEFER_MS)
+  }, [stopCdnProbe])
+
   const leave = useCallback(() => {
     loadSequence.current++
+    cancelEngineSwitchTimers()
+    stopCdnProbe()
     clearPendingSeek()
     window.clearTimeout(recoveryTimer.current)
     refreshAbort.current?.abort()
@@ -358,12 +621,12 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     skipCleanupFlush.current = true
     session.current?.close()
     latest.current.onBack()
-  }, [clearPendingSeek, flush])
+  }, [cancelEngineSwitchTimers, clearPendingSeek, flush, stopCdnProbe])
 
   const reload = useCallback(async (
     url: string,
     position: number,
-    paused = !playing.current,
+    paused = !playing.current && !loading.current && !errorRef.current,
     refresh = false,
     initialNotice: string | null = null
   ) => {
@@ -372,6 +635,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     const sequence = ++loadSequence.current
     clearPendingSeek()
     clearNoticeTimer()
+    stopCdnProbe()
     window.clearTimeout(recoveryTimer.current)
     refreshAbort.current?.abort()
     stream.current = url
@@ -382,8 +646,13 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     setNotice(initialNotice)
     if (initialNotice) setVisible(true)
     lastBufferBusy.current = true
+    lastBufferPercent.current = 0
     setBuffering(true)
+    setBufferPercent(0)
+    setStartupStage('connecting')
+    setResumeTargetSec(position > 0 ? position : 0)
     loading.current = true
+
     if (refresh && latest.current.mediaId) {
       const abort = new AbortController()
       refreshAbort.current = abort
@@ -399,69 +668,149 @@ export function SamsungPlayerScreen(props: PlayerProps) {
             selectedQuality.current = refreshedQualities[0]
             setQuality(refreshedQualities[0])
           }
-          url = getStreamUrl(links.files, selectedQuality.current, latest.current.streamingType) || url
+          const normalizedType = latest.current.streamingType?.trim().toLowerCase()
+          url = getStreamUrl(
+            links.files,
+            selectedQuality.current,
+            normalizedType,
+            { preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' }
+          ) || url
+        }
+        if (links.subtitles && links.subtitles.length > 0) {
+          resolvedSubtitles.current = links.subtitles
+          setAvailableSubtitles(links.subtitles)
+          subtitleRestoredForEpisode.current = false
         }
       } catch { /* A temporary API failure can still be retried with the existing link. */ }
       finally { window.clearTimeout(timer) }
     }
     if (sequence !== loadSequence.current) return
-    const preferAc3 = Boolean(getLocalSettings().preferAc3)
-    const options = streamCandidates(url, resolvedFiles.current, selectedQuality.current, audioSelection.current, preferAc3)
+
+    const engine = activeEngineRef.current
+    let options: string[]
+    if (engine === 'mse') {
+      const muxedUrl = findMuxedClassicHlsUrl(
+        resolvedFiles.current,
+        selectedQuality.current,
+        url,
+        audioSelection.current,
+        latest.current.streamingType
+      )
+      if (!muxedUrl || !canUseVodMseHls(muxedUrl)) {
+        if (!mseFallbackTriedRef.current && window.webapis?.avplay) {
+          mseFallbackTriedRef.current = true
+          switchEngineRef.current('avplay', false, tRef.current.liveSwitchingEngine.replace('{engine}', 'AVPlay'))
+          return
+        }
+        loading.current = false
+        lastBufferBusy.current = false
+        setBuffering(false)
+        setStartupStage(null)
+        setError(tRef.current.playerNoStreamUrl)
+        return
+      }
+      options = [muxedUrl]
+    } else {
+      const preferAc3 = Boolean(getLocalSettings().preferAc3)
+      options = streamCandidates(
+        url,
+        resolvedFiles.current,
+        selectedQuality.current,
+        audioSelection.current,
+        preferAc3,
+        latest.current.streamingType
+      )
+    }
+
     if (!options.length) {
       loading.current = false
       lastBufferBusy.current = false
       setBuffering(false)
+      setStartupStage(null)
       setError(tRef.current.playerNoStreamUrl)
       return
     }
+
     for (let index = 0; index < options.length; index++) {
       if (sequence !== loadSequence.current) return
       try {
         stream.current = options[index]
         if (index) setNotice(tRef.current.playerTryingAltFormat)
+        startCdnProbe(options[index], sequence)
         const media = await player.load(options[index], position, paused, 45000)
         if (sequence !== loadSequence.current) return
+        stopCdnProbe()
         durationRef.current = media.duration
         liveRef.current = media.live
         setDuration(media.duration)
         setTracks(media.tracks)
         setLive(media.live)
         loading.current = false
+        setStartupStage(null)
         setNotice(media.warning ?? null)
         if (media.warning) setVisible(true)
         // A track unavailable in a different container must not discard a
         // working video or trigger another lengthy stream preparation.
         try {
-          if (!/master-v1a\d+/i.test(options[index]) && audioSelection.current > 0) {
+          if (engine === 'avplay' && !hasHlsAudioSegment(options[index]) && audioSelection.current > 0) {
             const audio = media.tracks.filter(track => track.type === 'AUDIO')[audioSelection.current]
             if (audio) player.selectAudio(audio.index)
           }
-          if (nativeSubtitle.current !== null) player.selectSubtitle(nativeSubtitle.current)
+          if (engine === 'avplay' && (nativeSubtitleLang.current || nativeSubtitle.current !== null)) {
+            const textTracks = media.tracks.filter(track => track.type === 'TEXT')
+            let matchedTrack: AVPlayTrack | undefined
+            if (nativeSubtitleLang.current) {
+              matchedTrack = textTracks.find(tr => nativeTrackLang(tr).toLowerCase() === nativeSubtitleLang.current)
+            }
+            if (!matchedTrack && nativeSubtitle.current !== null) {
+              matchedTrack = textTracks.find(tr => tr.index === nativeSubtitle.current)
+            }
+            if (matchedTrack) {
+              nativeSubtitle.current = matchedTrack.index
+              player.selectSubtitle(matchedTrack.index)
+            }
+          }
         } catch (trackError) { reportError(trackError) }
         if (!subtitleRestoredForEpisode.current) {
-          subtitleRestoredForEpisode.current = true
           if (latest.current.itemId) {
             const savedSub = getSavedSubtitlePreference(latest.current.itemId)
             if (savedSub && savedSub !== 'off') {
-              const sortedExt = sortSubtitleTracks((latest.current.subtitles || []).filter(sub => !!sub.url))
+              const sortedExt = sortSubtitleTracks(resolvedSubtitles.current.filter(sub => !!sub.url))
               const textTracks = media.tracks.filter(track => track.type === 'TEXT')
               const matchedIdx = findSubtitleIndex(sortedExt, textTracks, savedSub)
               if (matchedIdx >= 0) {
-                void applySubtitleRef.current(matchedIdx, false, sortedExt, textTracks)
+                void applySubtitleRef.current(matchedIdx, false, sortedExt, textTracks).then(ok => {
+                  if (ok && sequence === loadSequence.current) {
+                    subtitleRestoredForEpisode.current = true
+                  }
+                })
+              } else {
+                subtitleRestoredForEpisode.current = true
               }
+            } else {
+              subtitleRestoredForEpisode.current = true
             }
+          } else {
+            subtitleRestoredForEpisode.current = true
           }
         }
         return
       } catch (loadError) {
         if (sequence !== loadSequence.current) return
-        if (index < options.length - 1) continue
+        stopCdnProbe()
         const message = loadError instanceof Error ? loadError.message : tRef.current.playerAvplayError
+        if (engine === 'mse' && isMseFallbackError(message) && !mseFallbackTriedRef.current && window.webapis?.avplay) {
+          mseFallbackTriedRef.current = true
+          switchEngineRef.current('avplay', false, tRef.current.liveSwitchingEngine.replace('{engine}', 'AVPlay'))
+          return
+        }
+        if (index < options.length - 1) continue
         loading.current = false
         playing.current = false
         setIsPlaying(false)
         lastBufferBusy.current = false
         setBuffering(false)
+        setStartupStage(null)
         if (isRecoverableError(message) && !document.hidden && recoveryAttempts.current < MAX_RECOVERY_ATTEMPTS) {
           recoverRef.current(message, paused)
           return
@@ -470,11 +819,16 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setVisible(true)
       }
     }
-  }, [clearPendingSeek, clearNoticeTimer, reportError])
+  }, [clearPendingSeek, clearNoticeTimer, reportError, startCdnProbe, stopCdnProbe])
 
   const recoverConnection = useCallback((message: string, pausedOverride?: boolean) => {
     if (loading.current) return // Preparation failures are handled by format fallback.
-    const paused = pausedOverride ?? !playing.current
+    if (activeEngineRef.current === 'mse' && isMseFallbackError(message) && !mseFallbackTriedRef.current && window.webapis?.avplay) {
+      mseFallbackTriedRef.current = true
+      switchEngineRef.current('avplay', false, tRef.current.liveSwitchingEngine.replace('{engine}', 'AVPlay'))
+      return
+    }
+    const paused = pausedOverride ?? (!playing.current && !errorRef.current)
     playing.current = false
     stableSeconds.current = 0
     setIsPlaying(false)
@@ -501,21 +855,129 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
   recoverRef.current = recoverConnection
 
+  const createSessionForEngine = useCallback((engine: VodEngine, events: PlayerEvents): SamsungPlayerSession | null => {
+    if (engine === 'mse') {
+      const video = mseVideoRef.current
+      return video ? new SamsungVodMsePlayer(video, events) : null
+    }
+    const api = window.webapis?.avplay
+    return api ? new SamsungAVPlayer(api, events) : null
+  }, [])
+
+  const switchVodEngine = useCallback((
+    nextEngine: VodEngine,
+    persist: boolean,
+    customNotice?: string,
+    overrideUrl?: string
+  ) => {
+    const events = sessionEventsRef.current
+    if (!events) return
+    const prevEngine = activeEngineRef.current
+    const switchSeq = ++loadSequence.current
+    cancelEngineSwitchTimers()
+    stopCdnProbe()
+    clearPendingSeek()
+    window.clearTimeout(recoveryTimer.current)
+    refreshAbort.current?.abort()
+
+    const resumeAt = time.current
+    const keepPaused = !playing.current && !loading.current && !errorRef.current
+    flush()
+
+    // Strict Tizen 5.5 single-HW-decoder invariant: completely tear down active engine first.
+    session.current?.close()
+    session.current = null
+    playing.current = false
+    setIsPlaying(false)
+    setTracks([])
+
+    activeEngineRef.current = nextEngine
+    setActiveEngine(nextEngine)
+    syncAvplayDocumentClass(nextEngine)
+
+    if (persist) {
+      const nextPlayerType: PlayerType = nextEngine === 'mse' ? 'builtin' : 'native'
+      saveLocalSettings({ playerType: nextPlayerType })
+      latest.current.onVodEngineChange?.(nextPlayerType)
+    }
+
+    const launch = () => {
+      if (!mountedRef.current || switchSeq !== loadSequence.current) return
+      const nextPlayer = createSessionForEngine(nextEngine, events)
+      if (!nextPlayer) {
+        setError(nextEngine === 'avplay' ? tRef.current.playerAvplayUnavailable : tRef.current.playerNoStreamUrl)
+        lastBufferBusy.current = false
+        setBuffering(false)
+        setStartupStage(null)
+        return
+      }
+      session.current = nextPlayer
+      nextPlayer.setDisplayMode(displayModeRef.current)
+      let targetUrl = overrideUrl || stream.current
+      if (!overrideUrl) {
+        if (nextEngine === 'mse') {
+          targetUrl = findMuxedClassicHlsUrl(
+            resolvedFiles.current,
+            selectedQuality.current,
+            stream.current,
+            audioSelection.current,
+            latest.current.streamingType
+          ) || stream.current
+        } else {
+          const normalizedType = latest.current.streamingType?.trim().toLowerCase()
+          const preferred = getStreamUrl(
+            resolvedFiles.current,
+            selectedQuality.current,
+            normalizedType,
+            { preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' }
+          )
+          targetUrl = preferred ? withHlsAudioIndex(preferred, audioSelection.current) : stream.current
+        }
+      }
+      void reload(targetUrl, resumeAt, keepPaused, false, customNotice || null)
+    }
+
+    if (prevEngine === 'mse' && nextEngine === 'avplay') {
+      // Wait 1 animation frame + ~50ms after MSE teardown so Chromium releases HW decoder before avplay.open().
+      const scheduleAfterFrame = () => {
+        engineSwitchRafRef.current = 0
+        if (!mountedRef.current || switchSeq !== loadSequence.current) return
+        engineSwitchTimerRef.current = window.setTimeout(() => {
+          engineSwitchTimerRef.current = 0
+          launch()
+        }, MSE_TO_AVPLAY_SETTLE_MS)
+      }
+      if (typeof window.requestAnimationFrame === 'function') {
+        engineSwitchRafRef.current = window.requestAnimationFrame(scheduleAfterFrame)
+      } else {
+        scheduleAfterFrame()
+      }
+    } else {
+      launch()
+    }
+  }, [cancelEngineSwitchTimers, clearPendingSeek, createSessionForEngine, flush, reload, stopCdnProbe])
+
+  switchEngineRef.current = switchVodEngine
+
   useEffect(() => {
+    mountedRef.current = true
     const sessionTarget = buildProgressTarget(props.itemId, props.episode, props.season)
     activeTarget.current = sessionTarget
     skipCleanupFlush.current = false
+    transitioningEpisodeRef.current = false
+    mseFallbackTriedRef.current = false
     const flushSession = () => flushWithTarget(sessionTarget)
 
-    const api = window.webapis?.avplay
-    if (!api) {
-      setError(tRef.current.playerAvplayUnavailable)
-      lastBufferBusy.current = false
-      setBuffering(false)
-      return
-    }
-    document.body.classList.add('avplay-active')
-    document.documentElement.classList.add('avplay-active')
+    const resolvedStartEngine = resolveInitialEngine(
+      latest.current,
+      latest.current.files || [],
+      props.initialQuality || '',
+      props.initialAudioIndex || 0
+    )
+    activeEngineRef.current = resolvedStartEngine
+    setActiveEngine(resolvedStartEngine)
+    syncAvplayDocumentClass(resolvedStartEngine)
+
     time.current = props.startTime || 0
     durationRef.current = 0
     liveRef.current = false
@@ -523,8 +985,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     restoreFailed.current = false
     lastDisplayedSecond.current = -1
     audioSelection.current = props.initialAudioIndex || 0
-    resolvedFiles.current = props.files || []
-    setAvailableFiles(props.files || [])
+    resolvedFiles.current = latest.current.files || []
+    setAvailableFiles(latest.current.files || [])
+    resolvedSubtitles.current = latest.current.subtitles || []
+    setAvailableSubtitles(latest.current.subtitles || [])
     recoveryAttempts.current = 0
     stableSeconds.current = 0
     selectedQuality.current = props.initialQuality || ''
@@ -532,11 +996,14 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     baseCueShift.current = 0
     userCueShiftRef.current = 0
     nativeSubtitle.current = null
+    nativeSubtitleLang.current = null
     subtitleRestoredForEpisode.current = false
     const initialMode = resolveInitialDisplayMode(props.itemId)
     setDisplayModeState(initialMode)
     clearPendingSeek()
     clearNoticeTimer()
+    stopCdnProbe()
+    cancelEngineSwitchTimers()
     lastBufferBusy.current = true
     lastBufferPercent.current = 0
     lastBufferUpdateAt.current = 0
@@ -550,8 +1017,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     setTracks([])
     setToolbar(false)
     setVisible(true)
-    const player = new SamsungAVPlayer(api, {
+
+    const events: PlayerEvents = {
       onTime: seconds => {
+        if (transitioningEpisodeRef.current) return
         skipCleanupFlush.current = false
         time.current = seconds
         const integer = Math.floor(seconds)
@@ -580,6 +1049,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setSubtitle(subtitleAt(cues.current, seconds - (baseCueShift.current + userCueShiftRef.current)))
       },
       onBuffering: (busy, percent) => {
+        if (percent > 0 || !busy) {
+          stopCdnProbe()
+        }
         const now = Date.now()
         const busyChanged = busy !== lastBufferBusy.current
         const edgePercent = percent === 0 || percent === 100
@@ -588,6 +1060,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         if (busyChanged) {
           lastBufferBusy.current = busy
           setBuffering(busy)
+          if (!busy) setStartupStage(null)
         }
         if (busyChanged || edgePercent || (percentDelta && timeElapsed)) {
           if (percent !== lastBufferPercent.current || busyChanged) {
@@ -597,10 +1070,22 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           }
         }
       },
-      onPlaying: value => { playing.current = value; setIsPlaying(value) },
+      onStage: stage => {
+        setStartupStage(stage)
+      },
+      onPlaying: value => {
+        playing.current = value
+        setIsPlaying(value)
+        if (value) {
+          stopCdnProbe()
+          setStartupStage(null)
+        }
+      },
       onEnded: () => {
+        if (transitioningEpisodeRef.current) return
         flushSession()
         if (latest.current.onPlayNextEpisode) {
+          transitioningEpisodeRef.current = true
           skipCleanupFlush.current = true
         }
         ended.current = true
@@ -609,30 +1094,53 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       },
       onError: message => recoverConnection(message),
       onWarning: message => { setNotice(message); setVisible(true) }
-    })
+    }
+    sessionEventsRef.current = events
+
+    const player = createSessionForEngine(resolvedStartEngine, events)
+    if (!player) {
+      setError(tRef.current.playerAvplayUnavailable)
+      lastBufferBusy.current = false
+      setBuffering(false)
+      setStartupStage(null)
+      return () => {
+        mountedRef.current = false
+        document.body.classList.remove('avplay-active')
+        document.documentElement.classList.remove('avplay-active')
+      }
+    }
+
     session.current = player
     player.setDisplayMode(initialMode)
     void reload(props.url, props.startTime || 0, false)
+
     const lifecycle = () => {
+      const currentPlayer = session.current
       if (document.hidden) {
         window.clearTimeout(recoveryTimer.current)
         recoveryTimer.current = 0
         refreshAbort.current?.abort()
+        stopCdnProbe()
+        cancelEngineSwitchTimers()
         flushSession()
         if (loading.current) {
           loadSequence.current++
-          player.close()
+          currentPlayer?.close()
           loading.current = false
           lastBufferBusy.current = false
           setBuffering(false)
+          setStartupStage(null)
           restoreFailed.current = true
         } else {
-          player.suspend()
+          currentPlayer?.suspend()
         }
       } else {
-        if (!restoreFailed.current) {
-          const restored = player.restore()
+        if (!restoreFailed.current && currentPlayer) {
+          const restored = currentPlayer.restore()
           restoreFailed.current = !restored
+        }
+        if (restoreFailed.current) {
+          setNotice(tRef.current.playerResumeRequired)
         }
         setVisible(true)
       }
@@ -641,8 +1149,11 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     document.addEventListener('visibilitychange', lifecycle)
     window.addEventListener('pagehide', flushSession)
     return () => {
+      mountedRef.current = false
       loadSequence.current++
       deviceInfoSeq.current++
+      cancelEngineSwitchTimers()
+      stopCdnProbe()
       clearPendingSeek()
       clearNoticeTimer()
       window.clearTimeout(recoveryTimer.current)
@@ -651,19 +1162,37 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         flushSession()
       }
       subtitleAbort.current?.abort()
-      player.close()
+      session.current?.close()
       session.current = null
+      sessionEventsRef.current = null
       window.clearInterval(periodic)
       document.removeEventListener('visibilitychange', lifecycle)
       window.removeEventListener('pagehide', flushSession)
       document.body.classList.remove('avplay-active')
       document.documentElement.classList.remove('avplay-active')
     }
-  }, [props.url, props.itemId, props.season, props.episode, props.startTime, props.initialQuality, props.initialAudioIndex, reload, flushWithTarget, recoverConnection, clearPendingSeek, clearNoticeTimer])
+  }, [
+    props.url,
+    props.itemId,
+    props.season,
+    props.episode,
+    props.startTime,
+    props.initialQuality,
+    props.initialAudioIndex,
+    reload,
+    flushWithTarget,
+    recoverConnection,
+    clearPendingSeek,
+    clearNoticeTimer,
+    stopCdnProbe,
+    cancelEngineSwitchTimers,
+    createSessionForEngine
+  ])
 
   useEffect(() => {
     introSegmentsRef.current = null
     handledSkipKeysRef.current = new Set()
+    skipRetrySuppressUntilRef.current = new Map()
     clearActiveSkip()
 
     if (props.isLive || !props.imdbId) return
@@ -739,9 +1268,11 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       pendingSeek.current = null
       return
     }
+    const startSeq = loadSequence.current
     seekInFlight.current = true
     void player.seek(target).then(
       performed => {
+        if (startSeq !== loadSequence.current) return
         seekInFlight.current = false
         if (pendingSeek.current !== null && pendingSeek.current !== target) {
           if (!seekTimer.current) commitPendingSeek()
@@ -754,6 +1285,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         if (performed) flush()
       },
       seekError => {
+        if (startSeq !== loadSequence.current) return
         seekInFlight.current = false
         if (pendingSeek.current === target) {
           pendingSeek.current = null
@@ -802,11 +1334,15 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   }
 
   const qualities = useMemo(() => getAvailableQualities(availableFiles), [availableFiles])
-  const externalSubs = useMemo(() => sortSubtitleTracks((props.subtitles || []).filter(sub => !!sub.url)), [props.subtitles])
+  const externalSubs = useMemo(() => sortSubtitleTracks(availableSubtitles.filter(sub => !!sub.url)), [availableSubtitles])
   const nativeSubs = tracks.filter(track => track.type === 'TEXT')
   const nativeAudios = tracks.filter(track => track.type === 'AUDIO')
   const audios = props.audios || []
   const activeExternalSubtitle = subtitleIndex >= 0 && subtitleIndex < externalSubs.length
+  const canSwitchToMse = Boolean(
+    findMuxedClassicHlsUrl(availableFiles, quality, stream.current, audioIndex, props.streamingType) &&
+    canUseVodMseHls()
+  )
 
   const displayModeLabel = (mode: DisplayMode): string => (
     mode === 'fullscreen'
@@ -859,28 +1395,43 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
   const applyDeviceSettingChange = (
     patch: UpdateSettingsParams,
-    optimistic: (prev: DeviceInfo) => DeviceInfo
+    optimistic: (prev: DeviceInfo) => DeviceInfo,
+    options?: { forceAutoplay?: boolean }
   ) => {
-    if (!deviceInfo || deviceSavingRef.current) return
+    const info = deviceInfoRef.current
+    if (!info || deviceSavingRef.current) return
     deviceSavingRef.current = true
     setDeviceSaving(true)
-    const targetId = deviceInfo.id
+    const targetId = info.id
     const resumeAt = time.current
-    const keepPaused = !playing.current
+    const keepPaused = options?.forceAutoplay
+      ? false
+      : (!playing.current && !loading.current && !errorRef.current)
+    const startSeq = loadSequence.current
+    const startTarget = activeTarget.current
     void (async () => {
       try {
         await updateDeviceSettings(targetId, patch)
         invalidateCache('device:info')
         invalidateCache('media-links:')
+        if (
+          !mountedRef.current ||
+          !session.current ||
+          loadSequence.current !== startSeq ||
+          activeTarget.current !== startTarget
+        ) {
+          return
+        }
         setDeviceInfo(prev => (prev ? optimistic(prev) : prev))
         setPanel(null)
+        stopCdnProbe()
         flush()
         void reload(stream.current, resumeAt, keepPaused, true, tRef.current.playerSettingsApplying)
       } catch (err) {
-        reportError(err)
+        if (mountedRef.current) reportError(err)
       } finally {
         deviceSavingRef.current = false
-        setDeviceSaving(false)
+        if (mountedRef.current) setDeviceSaving(false)
       }
     })()
   }
@@ -920,64 +1471,106 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   }
 
   const chooseQuality = (selected: string) => {
-    let url = getStreamUrl(resolvedFiles.current, selected, props.streamingType, { preferClassicHls: props.streamingType !== 'hls4' })
+    if (selected === selectedQuality.current) return
+    const normalizedType = latest.current.streamingType?.trim().toLowerCase()
+    let url = getStreamUrl(
+      resolvedFiles.current,
+      selected,
+      normalizedType,
+      { preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' }
+    )
     if (!url) { setNotice(t.playerNoQualityUrl); return }
     url = withHlsAudioIndex(url, audioSelection.current)
     setQuality(selected)
     selectedQuality.current = selected
+    latest.current.onQualityChange?.(selected)
     flush()
-    void reload(url, time.current)
+    void reload(url, time.current, !playing.current && !loading.current && !errorRef.current)
   }
+
   const chooseAudio = (index: number) => {
+    if (index === audioSelection.current) return
     try {
-      const changed = withHlsAudioIndex(stream.current, index)
-      if (/master-v1a\d+/i.test(stream.current)) {
+      const keepPaused = !playing.current && !loading.current && !errorRef.current
+      if (hasHlsAudioSegment(stream.current)) {
+        const changed = withHlsAudioIndex(stream.current, index)
+        flush()
         audioSelection.current = index
-        void reload(changed, time.current)
-      } else {
-        const track = nativeAudios[index]
-        if (!track) throw new Error(t.playerTrackUnavailable)
-        session.current?.selectAudio(track.index)
-        audioSelection.current = index
+        setAudioIndex(index)
+        if (props.itemId && audios[index]) saveAudioPreference(props.itemId, audios[index])
+        void reload(changed, time.current, keepPaused)
+        return
       }
-      setAudioIndex(index)
-      if (props.itemId && audios[index]) saveAudioPreference(props.itemId, audios[index])
+      if (activeEngineRef.current === 'avplay' && nativeAudios[index]) {
+        session.current?.selectAudio(nativeAudios[index].index)
+        audioSelection.current = index
+        setAudioIndex(index)
+        if (props.itemId && audios[index]) saveAudioPreference(props.itemId, audios[index])
+        return
+      }
+      const currentFile = resolvedFiles.current.find(f => f.quality === selectedQuality.current)
+      const hls4Url = currentFile?.url.hls4
+      if (hls4Url && (stream.current !== hls4Url || activeEngineRef.current === 'mse')) {
+        audioSelection.current = index
+        setAudioIndex(index)
+        if (props.itemId && audios[index]) saveAudioPreference(props.itemId, audios[index])
+        if (activeEngineRef.current === 'mse') {
+          if (!window.webapis?.avplay) throw new Error(t.playerTrackUnavailable)
+          switchVodEngine(
+            'avplay',
+            false,
+            t.liveSwitchingEngine.replace('{engine}', 'AVPlay'),
+            hls4Url
+          )
+        } else {
+          flush()
+          void reload(hls4Url, time.current, keepPaused)
+        }
+        return
+      }
+      throw new Error(t.playerTrackUnavailable)
     } catch (audioError) { reportError(audioError) }
   }
+
   const applySubtitleTrack = async (
     index: number,
     persist: boolean,
     extList: Subtitle[] = externalSubs,
     nativeList: AVPlayTrack[] = nativeSubs
-  ) => {
+  ): Promise<boolean> => {
     subtitleAbort.current?.abort()
+    subtitleAbort.current = null
     cues.current = []
     setSubtitle('')
     nativeSubtitle.current = null
+    nativeSubtitleLang.current = null
     if (persist) subtitleRestoredForEpisode.current = true
     try {
       session.current?.selectSubtitle(null)
       if (index < 0) {
+        clearNoticeTimer()
+        setNotice(prev => (prev === tRef.current.playerLoadingSubtitles ? null : prev))
         setSubtitleIndex(-1)
         if (persist && latest.current.itemId) {
           saveSubtitlePreference(latest.current.itemId, 'off')
         }
-        return
+        return true
       }
       const external = extList[index]
       if (external) {
         const abort = new AbortController()
         subtitleAbort.current = abort
+        clearNoticeTimer()
         setNotice(tRef.current.playerLoadingSubtitles)
         const timer = window.setTimeout(() => abort.abort(), 15000)
         try {
           const loaded = await loadSubtitleCues(external.url, abort.signal)
-          if (abort.signal.aborted) return
+          if (abort.signal.aborted || subtitleAbort.current !== abort) return false
           cues.current = loaded
           baseCueShift.current = external.shift || 0
           setSubtitleIndex(index)
           setSubtitle(subtitleAt(loaded, time.current - (baseCueShift.current + userCueShiftRef.current)))
-          setNotice(null)
+          setNotice(prev => (prev === tRef.current.playerLoadingSubtitles ? null : prev))
           if (persist && latest.current.itemId) {
             saveSubtitlePreference(latest.current.itemId, {
               lang: external.lang,
@@ -985,28 +1578,39 @@ export function SamsungPlayerScreen(props: PlayerProps) {
               embed: false
             })
           }
-        } finally { window.clearTimeout(timer) }
-      } else {
-        const track = nativeList[index - extList.length]
-        if (!track) return
-        session.current?.selectSubtitle(track.index)
-        nativeSubtitle.current = track.index
-        setSubtitleIndex(index)
-        if (persist && latest.current.itemId) {
-          const lang = nativeTrackLang(track)
-          if (lang) {
-            saveSubtitlePreference(latest.current.itemId, {
-              lang,
-              forced: false,
-              embed: true
-            })
+          return true
+        } catch (subError) {
+          if (abort.signal.aborted || subtitleAbort.current !== abort) return false
+          setSubtitleIndex(-1)
+          reportError(subError)
+          return false
+        } finally {
+          window.clearTimeout(timer)
+          if (subtitleAbort.current === abort) {
+            subtitleAbort.current = null
           }
         }
+      } else {
+        const track = nativeList[index - extList.length]
+        if (!track) return false
+        session.current?.selectSubtitle(track.index)
+        nativeSubtitle.current = track.index
+        const lang = nativeTrackLang(track)
+        nativeSubtitleLang.current = lang ? lang.toLowerCase() : null
+        setSubtitleIndex(index)
+        if (persist && latest.current.itemId && lang) {
+          saveSubtitlePreference(latest.current.itemId, {
+            lang,
+            forced: false,
+            embed: true
+          })
+        }
+        return true
       }
     } catch (subError) {
-      if (subtitleAbort.current?.signal.aborted) return
       setSubtitleIndex(-1)
       reportError(subError)
+      return false
     }
   }
   applySubtitleRef.current = applySubtitleTrack
@@ -1018,9 +1622,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       episodeNumber: episode.number,
       label: `${season.number === 0 ? '' : `S${season.number} `}E${episode.number} ${episode.title || ''}`,
       apply: () => {
-        flush()
-        skipCleanupFlush.current = true
-        props.onPlayEpisode?.(season.number, episode.number)
+        const isCurrent = (props.season === undefined ? season.number === 0 : season.number === props.season)
+          && episode.number === props.episode
+        if (isCurrent) return
+        navigateEpisode(() => props.onPlayEpisode?.(season.number, episode.number))
       }
     })
     return list
@@ -1047,6 +1652,22 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       active: displayMode === 'auto',
       keepOpen: true,
       apply: () => chooseDisplayMode('auto')
+    },
+    {
+      id: 'vod-engine',
+      label: `${t.liveEngine}: ${activeEngine === 'mse' ? 'MSE (hls.js)' : 'AVPlay'}`,
+      hint: activeEngine === 'mse' ? t.playerEngineMseHint : t.playerEngineAvplayHint,
+      active: true,
+      keepOpen: false,
+      disabled: activeEngine === 'avplay' ? !canSwitchToMse : !window.webapis?.avplay,
+      apply: () => {
+        const nextEngine: VodEngine = activeEngine === 'avplay' ? 'mse' : 'avplay'
+        switchVodEngine(
+          nextEngine,
+          true,
+          t.liveSwitchingEngine.replace('{engine}', nextEngine === 'mse' ? 'MSE' : 'AVPlay')
+        )
+      }
     },
     ...(deviceInfoLoading
       ? [{
@@ -1200,6 +1821,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     episodes: episodeChoices,
     settings: settingsChoices
   }
+
   const openPanel = (target: Panel) => {
     if (!choices[target].length) { setNotice(t.playerNoOptions); setVisible(true); return }
     let nextIndex = 0
@@ -1222,6 +1844,31 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     setPanel(target)
     setVisible(true)
   }
+
+  const handleDeadCdnAction = () => {
+    const prompt = deadCdnPromptRef.current
+    if (!prompt) return
+    if (prompt.suggestedId !== null && deviceInfoRef.current) {
+      const suggestedId = prompt.suggestedId
+      applyDeviceSettingChange(
+        { serverLocation: suggestedId },
+        prev => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            serverLocation: prev.settings.serverLocation.map(opt => ({
+              ...opt,
+              selected: opt.id === suggestedId ? 1 : 0
+            }))
+          }
+        }),
+        { forceAutoplay: true }
+      )
+    } else {
+      openPanel('settings')
+    }
+  }
+
   const buttons: Choice[] = [
     { id: 'btn-play', label: isPlaying ? `Ⅱ ${t.pause}` : `▶ ${t.play}`, apply: toggle },
     { id: 'btn-quality', label: `1 · ${quality || t.quality}`, apply: () => openPanel('quality') },
@@ -1229,8 +1876,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     { id: 'btn-subtitles', label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
     ...(choices.episodes.length ? [{ id: 'btn-episodes', label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
     { id: 'btn-settings', label: `5 · ${t.playerSettings}`, apply: () => openPanel('settings') },
-    ...(props.onPlayPreviousEpisode ? [{ id: 'btn-prev', label: `◀ ${t.previousEpisode}`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayPreviousEpisode?.() } }] : []),
-    ...(props.onPlayNextEpisode ? [{ id: 'btn-next', label: `${t.nextEpisode} ▶`, apply: () => { flush(); skipCleanupFlush.current = true; props.onPlayNextEpisode?.() } }] : [])
+    ...(props.onPlayPreviousEpisode ? [{ id: 'btn-prev', label: `◀ ${t.previousEpisode}`, apply: () => navigateEpisode(props.onPlayPreviousEpisode) }] : []),
+    ...(props.onPlayNextEpisode ? [{ id: 'btn-next', label: `${t.nextEpisode} ▶`, apply: () => navigateEpisode(props.onPlayNextEpisode) }] : [])
   ]
   const safeButtonIndex = Math.min(buttonIndex, Math.max(0, buttons.length - 1))
   const activePanelLength = panel ? choices[panel].length : 0
@@ -1254,6 +1901,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   keydownRef.current = (event: KeyboardEvent) => {
     const key = event.keyCode
     const skipPromptVisible = Boolean(activeSkipRef.current && !toolbar && !panel && !error)
+    const deadBannerVisible = Boolean(deadCdnPromptRef.current && buffering && !toolbar && !panel && !error)
     if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
       if (panel) setPanel(null)
       else if (skipPromptVisible) dismissSkipSegment()
@@ -1267,8 +1915,12 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     else if (key === KEY_CODES.PLAY) {
       if (restoreFailed.current) {
         restoreFailed.current = false
+        recoveryAttempts.current = 0
+        stableSeconds.current = 0
         void reload(stream.current, time.current, false, true)
       } else {
+        recoveryAttempts.current = 0
+        stableSeconds.current = 0
         try { session.current?.play() } catch (playError) { reportError(playError) }
       }
     }
@@ -1289,6 +1941,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       else seek(delta * 10)
     } else if (key === KEY_CODES.ENTER) {
       if (toolbar) buttons[safeButtonIndex]?.apply()
+      else if (deadBannerVisible) handleDeadCdnAction()
       else if (skipPromptVisible && activeSkipRef.current) executeSkipSegment(activeSkipRef.current)
       else toggle()
     } else if (key === 457) { setVisible(true); setToolbar(true) }
@@ -1332,9 +1985,40 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           : t.skipOutroCredits
     : null
 
-  return <div class="player-screen samsung-player">
-    <object class="samsung-video" type="application/avplayer" aria-label="Samsung AVPlay" />
-    {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />{t.loading} {bufferPercent}%</div>}
+  const loadingStageText = startupStage === 'resuming' && resumeTargetSec > 0
+    ? t.playerStageResuming.replace('{time}', formatTime(resumeTargetSec))
+    : bufferPercent > 0
+      ? t.playerStageBuffering.replace('{percent}', String(bufferPercent))
+      : startupStage === 'preparing'
+        ? t.playerStagePreparing
+        : startupStage === 'connecting'
+          ? t.playerStageConnecting
+          : t.loading
+
+  const deadCdnBannerText = deadCdnPrompt
+    ? deadCdnPrompt.suggestedId !== null && deadCdnPrompt.suggestedLabel
+      ? t.playerDeadCdnSwitch
+          .replace('{current}', deadCdnPrompt.currentLabel)
+          .replace('{suggested}', deadCdnPrompt.suggestedLabel)
+      : t.playerDeadCdnOpenSettings.replace('{current}', deadCdnPrompt.currentLabel)
+    : null
+
+  return <div class={`player-screen samsung-player${activeEngine === 'mse' ? ' vod-engine-mse' : ''}`}>
+    {activeEngine === 'avplay' && (
+      <object class="samsung-video" type="application/avplayer" aria-label="Samsung AVPlay" />
+    )}
+    <video
+      ref={mseVideoRef}
+      class={`samsung-vod-mse-video${activeEngine === 'avplay' ? ' is-hidden' : ''}`}
+      playsInline
+    />
+    {buffering && <div class="samsung-buffer" role="status"><div class="spinner spinner-md" />{loadingStageText}</div>}
+    {deadCdnPrompt && deadCdnBannerText && buffering && !error && !panel && (
+      <div class="samsung-dead-cdn-banner" role="alert" onClick={handleDeadCdnAction}>
+        <div class="samsung-dead-cdn-title">{deadCdnBannerText}</div>
+        <div class="samsung-dead-cdn-hint">{t.playerDeadCdnHint}</div>
+      </div>
+    )}
     {subtitle && <div class={subtitleClass}><span class="samsung-subtitle-text">{subtitle}</span></div>}
     {activeSkip && skipPromptLabel && !panel && !toolbar && !error && (
       <button
@@ -1351,6 +2035,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         <div class="samsung-clock">
           <span class="samsung-clock-now">{currentClockText}</span>
           {endsAtText && <span class="samsung-clock-ends">{endsAtText}</span>}
+          <span class="vod-engine-badge">{activeEngine === 'mse' ? 'MSE' : 'AVPlay'}</span>
         </div>
       </div>
       {error && <div class="samsung-message" role="alert">{error}<br />{t.playerRetryOrBack}</div>}

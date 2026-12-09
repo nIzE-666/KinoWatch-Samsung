@@ -33,18 +33,21 @@ export function getStreamUrl(
   }
 
   const url = selectedFile.url
-  const type = streamingType?.toLowerCase() as keyof typeof url
+  const type = streamingType?.trim().toLowerCase() as keyof typeof url | undefined
 
   if (options?.preferHttp && url.http) return url.http
 
-  // Classic HLS embeds озвучка as master-v1a1/a2… — needed for builtin track switch
-  if (options?.preferClassicHls && url.hls) {
+  // Classic HLS embeds озвучка as master-v1a1/a2… — faster startup and needed for builtin/MSE track switch.
+  // Never override an explicit user preference for hls4 or hls2.
+  if (options?.preferClassicHls && type !== 'hls4' && type !== 'hls2' && url.hls) {
     return url.hls
   }
 
-  const fallbackOrder: (keyof typeof url)[] = ['hls4', 'hls2', 'hls', 'http']
-
   if (type && url[type]) return url[type]
+
+  const fallbackOrder: (keyof typeof url)[] = options?.preferClassicHls
+    ? ['hls', 'hls4', 'hls2', 'http']
+    : ['hls4', 'hls2', 'hls', 'http']
 
   for (const key of fallbackOrder) {
     if (url[key]) return url[key]
@@ -53,11 +56,17 @@ export function getStreamUrl(
   return null
 }
 
-/** Kinopub classic HLS: switch озвучка via master-v1aN playlist segment */
+const HLS_AUDIO_SEGMENT_RE = /((?:master|index)-v\d+-?a)\d+/i
+
+export function hasHlsAudioSegment(streamUrl?: string): boolean {
+  return !!streamUrl && HLS_AUDIO_SEGMENT_RE.test(streamUrl)
+}
+
+/** Kinopub classic HLS: switch озвучка via master-v1aN / index-v1-aN playlist segment */
 export function withHlsAudioIndex(streamUrl: string, audioListIndex: number): string {
   if (!streamUrl || audioListIndex < 0) return streamUrl
-  if (/master-v1a\d+/i.test(streamUrl)) {
-    return streamUrl.replace(/master-v1a\d+/i, `master-v1a${audioListIndex + 1}`)
+  if (HLS_AUDIO_SEGMENT_RE.test(streamUrl)) {
+    return streamUrl.replace(HLS_AUDIO_SEGMENT_RE, `$1${audioListIndex + 1}`)
   }
   return streamUrl
 }

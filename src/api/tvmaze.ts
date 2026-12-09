@@ -9,7 +9,7 @@ export const TVMAZE_ENDED_OR_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
 const TVMAZE_CACHE_STORAGE_KEY = 'kpuppy_tvmaze_cache'
 const DAY_MS = 24 * 60 * 60 * 1000
-const MAX_CACHED_EPISODES_PER_SHOW = 120
+const MAX_CACHED_EPISODES_PER_SHOW = 40
 
 export interface TvMazeEpisode {
   id: number
@@ -207,9 +207,10 @@ export function clearTvMazeCache(): void {
   removeStorage(TVMAZE_CACHE_STORAGE_KEY)
 }
 
-function normalizeEpisodes(raw: unknown): TvMazeEpisode[] {
+function normalizeEpisodes(raw: unknown, nowMs: number = Date.now()): TvMazeEpisode[] {
   if (!Array.isArray(raw)) return []
-  const list: TvMazeEpisode[] = []
+  const cutoff = getUtcDayStartMs(nowMs) - 2 * DAY_MS
+  const upcoming: TvMazeEpisode[] = []
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
@@ -220,26 +221,29 @@ function normalizeEpisodes(raw: unknown): TvMazeEpisode[] {
       continue
     }
     const rawId = Number(rec.id)
-    list.push({
+    const episode: TvMazeEpisode = {
       id: Number.isFinite(rawId) && rawId > 0 ? rawId : season * 10000 + number,
       season,
       number,
       name: typeof rec.name === 'string' ? rec.name.trim() : '',
       airdate,
       airstamp: typeof rec.airstamp === 'string' && rec.airstamp.trim() ? rec.airstamp.trim() : null
-    })
+    }
+    const airMs = getEpisodeSortMs(episode)
+    if (airMs !== null && airMs >= cutoff) {
+      upcoming.push(episode)
+    }
   }
-  if (list.length <= MAX_CACHED_EPISODES_PER_SHOW) return list
-  // Bound localStorage size for long-running shows: keep all future episodes plus recent tail.
-  const cutoff = getUtcDayStartMs(Date.now()) - 2 * DAY_MS
-  const recentOrFuture = list.filter(ep => {
-    const ms = getEpisodeSortMs(ep)
-    return ms !== null && ms >= cutoff
+  upcoming.sort((a, b) => {
+    const aMs = getEpisodeSortMs(a) ?? Number.POSITIVE_INFINITY
+    const bMs = getEpisodeSortMs(b) ?? Number.POSITIVE_INFINITY
+    if (aMs !== bMs) return aMs - bMs
+    if (a.season !== b.season) return a.season - b.season
+    return a.number - b.number
   })
-  if (recentOrFuture.length > 0 && recentOrFuture.length <= MAX_CACHED_EPISODES_PER_SHOW) {
-    return recentOrFuture
-  }
-  return list.slice(list.length - MAX_CACHED_EPISODES_PER_SHOW)
+  return upcoming.length > MAX_CACHED_EPISODES_PER_SHOW
+    ? upcoming.slice(0, MAX_CACHED_EPISODES_PER_SHOW)
+    : upcoming
 }
 
 /**

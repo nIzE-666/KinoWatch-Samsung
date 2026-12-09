@@ -20,6 +20,7 @@ vi.mock('../src/storage', () => ({
   saveTokens: vi.fn(),
   clearTokens: vi.fn(),
   getLocalSettings: vi.fn(() => ({ defaultQuality: 'auto', playerType: 'builtin', language: 'en' })),
+  saveLocalSettings: vi.fn(),
   sanitizeHiddenMenuItems: vi.fn((items?: ReadonlyArray<string> | null) => Array.isArray(items) ? items.filter(i => i !== 'home' && i !== 'settings' && i !== 'user') : []),
   saveReturnTo: vi.fn(),
   getReturnTo: vi.fn(() => null),
@@ -27,6 +28,7 @@ vi.mock('../src/storage', () => ({
   getContentTypesCache: vi.fn(() => null),
   saveContentTypesCache: vi.fn(),
   getLocalPlaybackProgress: vi.fn(() => 0),
+  clearAllPlaybackProgress: vi.fn(),
   getSavedAudioPreference: vi.fn(() => null),
   findAudioIndex: vi.fn(() => 0),
   writeStorage: vi.fn(),
@@ -40,11 +42,22 @@ vi.mock('../src/api/kinopub', () => {
       this.name = 'ApiError'
     }
   }
+  const refreshAccessTokenMock = vi.fn()
   return {
   ApiError: MockApiError,
   TOKEN_CLOCK_SKEW_MS: 60_000,
   isAuthFailure: (err: unknown) => err instanceof MockApiError && (err.status === 400 || err.status === 401),
-  refreshAccessToken: vi.fn(),
+  refreshAccessToken: refreshAccessTokenMock,
+  forceRefreshTokens: vi.fn(async (rt: string) => {
+    const res = await refreshAccessTokenMock(rt)
+    const next = {
+      access: res.accessToken,
+      refresh: res.refreshToken || rt,
+      expiresAt: Date.now() + (Number(res.expiresIn) || 3600) * 1000
+    }
+    storage.saveTokens(next)
+    return next
+  }),
   getItem: vi.fn(),
   getMediaLinks: vi.fn(() => Promise.resolve({ files: [], subtitles: [] })),
   setOnAuthError: vi.fn(),

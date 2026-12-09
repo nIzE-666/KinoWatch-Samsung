@@ -1,8 +1,8 @@
 import type { SelectOption } from './kinopub'
 
 export const SPEEDTEST_DEFAULT_CK_SIZE = 2
-export const SPEEDTEST_TIMEOUT_MS = 12000
-export const SPEEDTEST_CONNECT_TIMEOUT_MS = 3500
+export const SPEEDTEST_TIMEOUT_MS = 18000
+export const SPEEDTEST_CONNECT_TIMEOUT_MS = 6500
 export const SPEEDTEST_MAX_DURATION_MS = 4500
 export const SPEEDTEST_MIN_PARTIAL_BYTES = 65536
 
@@ -60,6 +60,11 @@ export const REGION_SPEEDTEST_HOSTS: Record<string, string[]> = {
     'speed.msk-static-07.cdntogo.net',
     'speed.msk-static-05.cdntogo.net'
   ],
+  ru2: [
+    'speed.spb-static-01.cdntogo.net',
+    'speed.msk-static-06.cdntogo.net',
+    'speed.msk-static-07.cdntogo.net'
+  ],
   de: [
     'speed.fra-static-01.cdntogo.net',
     'speed.ger-static-01.cdntogo.net',
@@ -107,6 +112,7 @@ const REGION_HOST_PREFIXES: Record<string, string[]> = {
   nl: ['ams', 'nl'],
   ams: ['ams', 'nl'],
   ru: ['msk', 'ru'],
+  ru2: ['spb', 'msk', 'ru'],
   msk: ['msk', 'ru'],
   de: ['fra', 'ger', 'de'],
   fra: ['fra', 'ger', 'de'],
@@ -361,6 +367,7 @@ async function probeSpeedtestHost(
           }
           if (getNowMs() - transferStart >= maxDurationMs) {
             await reader.cancel().catch(() => {})
+            controller?.abort()
             break
           }
         }
@@ -494,11 +501,7 @@ export async function measureServerSpeed(
     if (remainingMs <= 0) {
       break
     }
-    const remainingHosts = hosts.length - i
-    const candidateConnectTimeoutMs = Math.min(
-      baseConnectTimeoutMs,
-      remainingHosts > 1 ? Math.max(100, Math.floor(remainingMs / remainingHosts)) : remainingMs
-    )
+    const candidateConnectTimeoutMs = Math.min(baseConnectTimeoutMs, remainingMs)
 
     const result = await probeSpeedtestHost(server, region, hosts[i], {
       ...options,

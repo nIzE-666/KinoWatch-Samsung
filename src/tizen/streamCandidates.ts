@@ -20,26 +20,26 @@ export function streamCandidates(
   files: VideoFile[],
   quality: string,
   audioIndex: number,
-  preferAc3 = false
+  preferAc3 = false,
+  streamingType?: string
 ): string[] {
   const file = files.find(file => file.quality === quality)
   const urls = file?.url
   const isHttpMp4 = (url?: string) => !!url && (url === urls?.http || /\.mp4(?:\?|$)/i.test(url))
   const primaryIsHls = !!primary && !isHttpMp4(primary)
-  const primaryIsHls4 = !!urls?.hls4 && (
-    primary === urls.hls4 ||
-    withHlsAudioIndex(urls.hls4, audioIndex) === primary ||
-    withAc3Default(withHlsAudioIndex(urls.hls4, audioIndex), preferAc3) === primary
-  )
-  // Always prefer HLS streams (hls4 -> primary HLS -> hls -> hls2) because
-  // progressive MP4 hangs/crashes on seek in Samsung AVPlay and hls2 returns
-  // PLAYER_ERROR_NOT_SUPPORTED_FORMAT on tested Tizen 5.5 TVs. Keep HTTP MP4
-  // only as the final fallback.
+  const normalizedType = streamingType?.trim().toLowerCase()
+  const orderedFallbacks = normalizedType === 'hls4'
+    ? [urls?.hls4, urls?.hls, urls?.hls2]
+    : normalizedType === 'hls2'
+      ? [urls?.hls2, urls?.hls, urls?.hls4]
+      : [urls?.hls, urls?.hls4, urls?.hls2]
+
+  // Always preserve primary HLS first (e.g. audio-switched master-v1a2.m3u8 or
+  // explicit hls4 fallback), then order remaining HLS variants according to
+  // streamingType (default classic hls -> hls4 -> hls2), keeping HTTP MP4 last.
   const hlsCandidates = [
-    primaryIsHls4 ? primary : urls?.hls4,
     primaryIsHls ? primary : undefined,
-    urls?.hls,
-    urls?.hls2
+    ...orderedFallbacks
   ]
     .filter((url): url is string => !!url && /^https?:\/\//i.test(url))
     .map(url => withAc3Default(withHlsAudioIndex(url, audioIndex), preferAc3))
@@ -49,6 +49,8 @@ export function streamCandidates(
   ].filter((url): url is string => !!url && /^https?:\/\//i.test(url))
   return Array.from(new Set([...hlsCandidates, ...fallbackCandidates]))
 }
+
+export const buildStreamCandidates = streamCandidates
 
 /** Validated live stream candidates without firmware-incompatible suffixes. */
 export function liveStreamCandidates(url: string): string[] {

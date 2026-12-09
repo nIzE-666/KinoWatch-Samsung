@@ -8,12 +8,30 @@ html.avplay-active {
   background: transparent;
 }
 
+.player-screen.samsung-player.vod-engine-mse {
+  background: #000000;
+}
+
 .samsung-video {
   position: absolute;
   top: 0;
   left: 0;
   width: 1920px;
   height: 1080px;
+}
+
+.samsung-vod-mse-video {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1920px;
+  height: 1080px;
+  background: #000000;
+  object-fit: contain;
+}
+
+.samsung-vod-mse-video.is-hidden {
+  display: none;
 }
 
 .samsung-buffer {
@@ -310,4 +328,43 @@ html.avplay-active {
 
 .samsung-skip-prompt:hover {
   background: #e50914;
+}
+
+.vod-engine-badge {
+  margin-top: 8px;
+  padding: 3px 10px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+}
+
+.samsung-dead-cdn-banner {
+  position: absolute;
+  top: 58%;
+  left: 16%;
+  right: 16%;
+  z-index: 26;
+  padding: 24px 32px;
+  border-radius: 12px;
+  border: 3px solid #e50914;
+  background: rgba(18, 18, 18, 0.94);
+  color: #ffffff;
+  text-align: center;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.8);
+}
+
+.samsung-dead-cdn-title {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.samsung-dead-cdn-hint {
+  margin-top: 10px;
+  font-size: 20px;
+  color: rgba(255, 255, 255, 0.78);
 }

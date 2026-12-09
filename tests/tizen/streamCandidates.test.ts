@@ -36,7 +36,7 @@ describe('Samsung format fallback', () => {
     ])
   })
 
-  it('orders hls4 before other HLS variants and always keeps MP4 last', () => {
+  it('preserves primary HLS first (classic hls audio switch not hijacked by hls4) and keeps MP4 last', () => {
     const urls = {
       hls4: 'https://example.test/avc4.m3u8',
       hls2: 'https://example.test/avc2.m3u8',
@@ -44,8 +44,8 @@ describe('Samsung format fallback', () => {
       http: 'https://example.test/avc.mp4'
     }
     expect(streamCandidates(urls.hls, [{ quality: '1080p', url: urls }], '1080p', 2)).toEqual([
-      'https://example.test/avc4.m3u8',
       'https://example.test/master-v1a3.m3u8',
+      'https://example.test/avc4.m3u8',
       'https://example.test/avc2.m3u8',
       'https://example.test/avc.mp4'
     ])

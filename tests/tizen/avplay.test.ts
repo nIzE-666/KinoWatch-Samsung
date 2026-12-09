@@ -97,13 +97,20 @@ describe('Samsung AVPlay', () => {
     expect(events.onTime).not.toHaveBeenCalled()
     expect(events.onError).not.toHaveBeenCalled()
   })
-  it('reports firmware errors without leaking signed URLs', async () => {
+  it('reports firmware errors without leaking signed URLs and avoids double-delivering load errors', async () => {
     const player = new SamsungAVPlayer(api, events)
     const result = player.load('https://example.test/a.mp4?token=private').catch(error => error.message)
     listener.onerror('Cannot play https://example.test/a.mp4?token=private')
     expect(await result).toBe('AVPlay: UnknownError')
-    expect(events.onError).toHaveBeenCalledWith('AVPlay: UnknownError')
+    expect(events.onError).not.toHaveBeenCalled()
     expect(api.close).toHaveBeenCalledOnce()
+
+    // Post-preparation runtime errors ARE forwarded via events.onError.
+    const runtimeLoad = player.load('https://example.test/b.mp4')
+    prepare()
+    await runtimeLoad
+    listener.onerror('Cannot play https://example.test/b.mp4?token=secret')
+    expect(events.onError).toHaveBeenCalledWith('AVPlay: UnknownError')
   })
   it('closes a hung preparation after 30 seconds', async () => {
     const player = new SamsungAVPlayer(api, events)
@@ -185,7 +192,7 @@ describe('Samsung AVPlay', () => {
     let badPromise: Promise<unknown> | undefined
     expect(() => { badPromise = player.load('not a valid url') }).not.toThrow()
     await expect(badPromise).rejects.toThrow('AVPlay: Error')
-    expect(events.onError).toHaveBeenCalledWith('AVPlay: Error')
+    expect(events.onError).not.toHaveBeenCalled()
     expect(api.open).not.toHaveBeenCalled()
 
     let emptyPromise: Promise<unknown> | undefined
@@ -351,7 +358,7 @@ describe('Samsung AVPlay', () => {
     prepare()
     listener.oncurrentplaytime(173)
     expect(await result).toBe('AVPlay(seekTo): TypeMismatchError')
-    expect(events.onError).toHaveBeenCalledWith('AVPlay(seekTo): TypeMismatchError')
+    expect(events.onError).not.toHaveBeenCalled()
     expect(api.close).toHaveBeenCalledOnce()
   })
 

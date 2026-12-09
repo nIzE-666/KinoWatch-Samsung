@@ -479,10 +479,11 @@ describe('Samsung player recovery and remote controls', () => {
     expect(getSavedDisplayModePreference(888)).toBe('fullscreen')
     expect(getLocalSettings().displayMode).toBe('fullscreen')
 
-    // Navigate down to HEVC toggle (index 4: letterbox=0, fullscreen=1, auto=2, 4k=3, hevc=4) and press Enter.
+    // Navigate down to HEVC toggle (index 5: letterbox=0, fullscreen=1, auto=2, engine=3, 4k=4, hevc=5) and press Enter.
     key(40) // 2: auto
-    key(40) // 3: 4k
-    key(40) // 4: hevc
+    key(40) // 3: engine
+    key(40) // 4: 4k
+    key(40) // 5: hevc
     key(13)
 
     await waitFor(() => expect(updateDeviceSettings).toHaveBeenCalledWith(99, { supportHevc: 1 }))
@@ -490,13 +491,13 @@ describe('Samsung player recovery and remote controls', () => {
     await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/fresh.mp4'))
     expect(api.seekTo).toHaveBeenLastCalledWith(54000, expect.any(Function), expect.any(Function))
 
-    // Open panel 5 again and switch CDN server to Germany (index 7: 5=hdr, 6=Netherlands, 7=Germany).
+    // Open panel 5 again and switch CDN server to Germany (index 8: 6=hdr, 7=Netherlands, 8=Germany).
     vi.mocked(updateDeviceSettings).mockClear()
     vi.mocked(getMediaLinks).mockClear()
     key(53)
     await waitFor(() => expect(document.querySelector('.samsung-settings-panel')?.textContent).toContain('Germany'))
-    // Focus starts on index 1 (fullscreen) -> 6 steps down to index 7 (Germany)
-    for (let i = 0; i < 6; i++) key(40)
+    // Focus starts on index 1 (fullscreen) -> 7 steps down to index 8 (Germany)
+    for (let i = 0; i < 7; i++) key(40)
     key(13)
 
     await waitFor(() => expect(updateDeviceSettings).toHaveBeenCalledWith(99, { serverLocation: 2 }))

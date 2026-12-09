@@ -163,10 +163,12 @@ describe('SamsungLivePlayerScreen', () => {
     expect(document.querySelector('.player-progress-bar')).toBeNull()
     expect(document.querySelector('.samsung-clock-ends')).toBeNull()
 
-    // Playing disables screensaver and caches MSE engine for channel.
+    // Playing disables screensaver and caches MSE engine only after 10s health gate.
     const video = document.querySelector('video.live-video') as HTMLVideoElement
     fireEvent.playing(video)
     expect(setScreenSaver).toHaveBeenCalledWith('SCREEN_SAVER_OFF')
+    expect(getCachedLiveEngine(1)).toBeUndefined()
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
     expect(getCachedLiveEngine(1)).toBe('mse')
   })
 

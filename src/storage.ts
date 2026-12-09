@@ -443,6 +443,10 @@ export function getLocalPlaybackProgress(
   return entry?.time ?? 0
 }
 
+export function clearAllPlaybackProgress(): void {
+  removeStorage(PLAYBACK_PROGRESS_KEY)
+}
+
 export function findAudioIndex(
   audios: Array<{ id: number; lang?: string; codec?: string | null; type?: { title?: string } | null; author?: { title?: string } | null }>,
   saved: SavedAudioPreference | null
