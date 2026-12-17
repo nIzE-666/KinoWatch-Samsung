@@ -368,6 +368,8 @@ export interface Translations {
   playerEngineAvplayHint: string
   playerEngineMseHint: string
   playerResumeRequired: string
+  playerResumeBookmarkPreserved: string
+  playerSubtitleTimeout: string
 }
 
 const en: Translations = {
@@ -698,6 +700,8 @@ const en: Translations = {
   playerEngineAvplayHint: 'Best format & multi-audio compatibility',
   playerEngineMseHint: 'Faster startup on classic HLS',
   playerResumeRequired: 'Playback paused in background. Press OK to resume.',
+  playerResumeBookmarkPreserved: 'Saved position ({time}) preserved.',
+  playerSubtitleTimeout: 'Subtitle loading timed out. Try again.',
 }
 
 const ru: Translations = {
@@ -1028,6 +1032,8 @@ const ru: Translations = {
   playerEngineAvplayHint: 'Максимальная совместимость форматов и дорожек',
   playerEngineMseHint: 'Быстрый запуск на классическом HLS',
   playerResumeRequired: 'Воспроизведение остановлено в фоне. Нажмите OK для продолжения.',
+  playerResumeBookmarkPreserved: 'Сохранённая позиция ({time}) не перезаписана.',
+  playerSubtitleTimeout: 'Истекло время загрузки субтитров. Попробуйте снова.',
 }
 
 const de: Translations = {
@@ -1358,6 +1364,8 @@ const de: Translations = {
   playerEngineAvplayHint: 'Beste Format- & Tonspur-Kompatibilität',
   playerEngineMseHint: 'Schnellerer Start bei klassischem HLS',
   playerResumeRequired: 'Wiedergabe im Hintergrund pausiert. OK zum Fortsetzen drücken.',
+  playerResumeBookmarkPreserved: 'Gespeicherte Position ({time}) bleibt erhalten.',
+  playerSubtitleTimeout: 'Zeitüberschreitung beim Laden der Untertitel. Erneut versuchen.',
 }
 
 const uk: Translations = {
@@ -1688,6 +1696,8 @@ const uk: Translations = {
   playerEngineAvplayHint: 'Максимальна сумісність форматів і доріжок',
   playerEngineMseHint: 'Швидкий запуск на класичному HLS',
   playerResumeRequired: 'Відтворення зупинено у фоні. Натисніть OK для продовження.',
+  playerResumeBookmarkPreserved: 'Збережену позицію ({time}) не перезаписано.',
+  playerSubtitleTimeout: 'Час завантаження субтитрів вичерпано. Спробуйте ще раз.',
 }
 
 export const translations: Record<Language, Translations> = { en, ru, uk, de }

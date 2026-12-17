@@ -196,6 +196,7 @@ export function App() {
   stateRef.current = state
   const playInFlightRef = useRef(false)
   const playRequestIdRef = useRef(0)
+  const playCancelRef = useRef<(() => void) | null>(null)
   const selectedQualityRef = useRef<string | undefined>(undefined)
 
   const checkAndRefreshToken = useCallback(async () => {
@@ -287,6 +288,8 @@ export function App() {
   const handleLogout = useCallback(() => {
     playRequestIdRef.current += 1
     playInFlightRef.current = false
+    playCancelRef.current?.()
+    playCancelRef.current = null
     screenFocusRef.current = {}
     if (typeof cancelPendingMarkTime === 'function') cancelPendingMarkTime()
     clearTokens()
@@ -592,14 +595,34 @@ export function App() {
     })
   }, [])
 
-  const handlePlay = useCallback(async (itemId: number, season?: number, episode?: number, options?: { quality?: string; video?: number }) => {
-    if (playInFlightRef.current) return
+  const handlePlay = useCallback((
+    itemId: number,
+    season?: number,
+    episode?: number,
+    options?: { quality?: string; video?: number }
+  ): Promise<boolean> => {
+    if (playInFlightRef.current) return Promise.resolve(false)
     playInFlightRef.current = true
     const requestId = ++playRequestIdRef.current
-
     const playAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     const localSettings = getLocalSettings()
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null }))
+
+    let settled = false
+    let resolveOutcome!: (started: boolean) => void
+    const outcomePromise = new Promise<boolean>(resolve => {
+      resolveOutcome = resolve
+    })
+    const settle = (started: boolean) => {
+      if (settled) return
+      settled = true
+      if (playCancelRef.current === cancel) {
+        playCancelRef.current = null
+      }
+      resolveOutcome(started)
+    }
+    const cancel = () => settle(false)
+    playCancelRef.current = cancel
 
     if (localSettings.playerType === 'native' && !isTizen()) {
       const { itemId: currentItemId, seriesId, selectedMenuId } = stateRef.current
@@ -611,186 +634,201 @@ export function App() {
       }))
     }
 
-    try {
-      // Ensure the service knows this TV client's codec capabilities before
-      // requesting playback links, without letting transient API errors block VOD.
-      if (isTizen()) {
-        await applyPreferredDeviceDefaultsOnce().catch(err => {
-          if (isAuthFailure(err)) throw err
-          if (import.meta.env.DEV) console.warn('applyPreferredDeviceDefaultsOnce preflight failed:', err)
-        })
-      }
-      if (playRequestIdRef.current !== requestId) return
-      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
-      const item = await getItem(itemId)
-      if (playRequestIdRef.current !== requestId) return
-      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
-      const isSeries = Boolean(item.seasons && item.seasons.length > 0)
-      const episodeNeighbors = isSeries
-        ? getEpisodeNeighbors(item.seasons, season, episode)
-        : { previousEpisode: undefined, nextEpisode: undefined }
-      const nextEpisodeMediaId = isSeries && episodeNeighbors.nextEpisode
-        ? item.seasons
-            ?.find(s => s.number === episodeNeighbors.nextEpisode!.season)
-            ?.episodes.find(e => e.number === episodeNeighbors.nextEpisode!.episode)
-            ?.id
-        : undefined
+    const isStillCurrent = () => (
+      playRequestIdRef.current === requestId &&
+      (typeof getAuthSessionGeneration !== 'function' || playAuthGen === getAuthSessionGeneration())
+    )
 
-      let files = item.videos?.[0]?.files
-      let audios = item.videos?.[0]?.audios || []
-      let subtitles = item.videos?.[0]?.subtitles || []
-      let title = item.title
-      let videoNumber = item.videos?.[0]?.number || 1
-      let mediaId = item.videos?.[0]?.id
-      let serverWatching = item.videos?.[0]?.watching
-      let durationForResume = item.videos?.[0]?.duration
-
-      if (isSeries && season !== undefined && episode !== undefined) {
-        const seasonData = item.seasons?.find(s => s.number === season)
-        const episodeData = seasonData?.episodes.find(e => e.number === episode)
-        if (episodeData) {
-          files = episodeData.files
-          audios = episodeData.audios || []
-          subtitles = episodeData.subtitles || []
-          videoNumber = episodeData.number
-          mediaId = episodeData.id
-          title = `${item.title} - S${season}E${episode}`
-          if (episodeData.title) title += ` - ${episodeData.title}`
-          serverWatching = episodeData.watching
-          durationForResume = episodeData.duration
+    void (async () => {
+      try {
+        // Ensure the service knows this TV client's codec capabilities before
+        // requesting playback links, without letting transient API errors block VOD.
+        if (isTizen()) {
+          await applyPreferredDeviceDefaultsOnce().catch(err => {
+            if (isAuthFailure(err)) throw err
+            if (import.meta.env.DEV) console.warn('applyPreferredDeviceDefaultsOnce preflight failed:', err)
+          })
         }
-      } else {
-        const requestedVideo = options?.video ?? (!isSeries && episode !== undefined ? episode : undefined)
-        const video = findVideoByNumber(item.videos, requestedVideo)
-        if (video) {
-          files = video.files
-          audios = video.audios || []
-          subtitles = video.subtitles || []
-          videoNumber = video.number || 1
-          mediaId = video.id
-          serverWatching = video.watching
-          durationForResume = video.duration
-          const versionName = (video.title || '').trim()
-          if (versionName) title = `${item.title} — ${versionName}`
-        }
-      }
-
-      const [linksResult, progressResult, deviceResult] = await Promise.all([
-        mediaId
-          ? getMediaLinks(mediaId).catch(err => {
-              if (import.meta.env.DEV) console.error('getMediaLinks failed:', err)
-              return null
-            })
-          : Promise.resolve(null),
-        getWatchingProgress(itemId, videoNumber, isSeries ? season : undefined).catch(() => null),
-        getDeviceInfo().catch(() => null)
-      ])
-      if (playRequestIdRef.current !== requestId) return
-      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
-
-      if (linksResult) {
-        if (linksResult.files.length > 0) files = linksResult.files
-        if (linksResult.subtitles.length > 0) subtitles = linksResult.subtitles
-      }
-      const startTime = mergeResumeTime(
-        progressResult || serverWatching,
-        getLocalPlaybackProgress(itemId, videoNumber, isSeries ? season : undefined),
-        durationForResume
-      )
-
-      const preferredQuality = options?.quality || (localSettings.defaultQuality === 'auto' ? undefined : localSettings.defaultQuality)
-
-      const streamingType: string | undefined = deviceResult?.settings.streamingType
-        ?.find(t => t.selected === 1)
-        ?.label
-        ?.toLowerCase()
-
-      const normalizedStreamingType = streamingType?.trim().toLowerCase()
-      let streamUrl = getStreamUrl(
-        files || [],
-        preferredQuality,
-        normalizedStreamingType,
-        localSettings.playerType === 'builtin' || isTizen()
-          ? { preferClassicHls: normalizedStreamingType !== 'hls4' && normalizedStreamingType !== 'hls2' }
+        if (!isStillCurrent()) { settle(false); return }
+        const item = await getItem(itemId)
+        if (!isStillCurrent()) { settle(false); return }
+        const isSeries = Boolean(item.seasons && item.seasons.length > 0)
+        const episodeNeighbors = isSeries
+          ? getEpisodeNeighbors(item.seasons, season, episode)
+          : { previousEpisode: undefined, nextEpisode: undefined }
+        const nextEpisodeMediaId = isSeries && episodeNeighbors.nextEpisode
+          ? item.seasons
+              ?.find(s => s.number === episodeNeighbors.nextEpisode!.season)
+              ?.episodes.find(e => e.number === episodeNeighbors.nextEpisode!.episode)
+              ?.id
           : undefined
-      )
-      if (!streamUrl) {
-        setState(prev => ({
-          ...prev,
-          playerPreparing: false,
-          playbackError: tRef.current.playerNoStreamUrl
-        }))
-        return
-      }
 
-      const savedAudio = getSavedAudioPreference(itemId)
-      const initialAudioIndex = findAudioIndex(audios, savedAudio)
-      if ((localSettings.playerType === 'builtin' || isTizen()) && initialAudioIndex > 0) {
-        streamUrl = withHlsAudioIndex(streamUrl, initialAudioIndex)
-      }
+        let files = item.videos?.[0]?.files
+        let audios = item.videos?.[0]?.audios || []
+        let subtitles = item.videos?.[0]?.subtitles || []
+        let title = item.title
+        let videoNumber = item.videos?.[0]?.number || 1
+        let mediaId = item.videos?.[0]?.id
+        let serverWatching = item.videos?.[0]?.watching
+        let durationForResume = item.videos?.[0]?.duration
 
-      if (localSettings.playerType === 'builtin' || isTizen()) {
-        const available = getAvailableQualities(files)
-        const initialQuality = preferredQuality && available.includes(preferredQuality)
-          ? preferredQuality
-          : available[0]
-        selectedQualityRef.current = initialQuality
-
-        setState(prev => ({
-          ...prev,
-          playerPreparing: false,
-          playbackError: null,
-          player: {
-            url: streamUrl,
-            title,
-            poster: item.posters?.wide || item.posters?.big || item.posters?.medium,
-            audios,
-            subtitles,
-            files: files || [],
-            streamingType,
-            initialQuality,
-            itemId,
-            imdbId: formatImdbId(item.imdb),
-            mediaId,
-            nextEpisodeMediaId,
-            video: videoNumber,
-            season: isSeries ? season : undefined,
-            episode: isSeries ? episode : videoNumber,
-            previousEpisode: episodeNeighbors.previousEpisode,
-            nextEpisode: episodeNeighbors.nextEpisode,
-            seasonsSummary: isSeries ? buildSeasonsSummary(item.seasons) : buildVideosSummary(item.videos),
-            startTime,
-            initialAudioIndex,
-            authGeneration: playAuthGen
+        if (isSeries && season !== undefined && episode !== undefined) {
+          const seasonData = item.seasons?.find(s => s.number === season)
+          const episodeData = seasonData?.episodes.find(e => e.number === episode)
+          if (episodeData) {
+            files = episodeData.files
+            audios = episodeData.audios || []
+            subtitles = episodeData.subtitles || []
+            videoNumber = episodeData.number
+            mediaId = episodeData.id
+            title = `${item.title} - S${season}E${episode}`
+            if (episodeData.title) title += ` - ${episodeData.title}`
+            serverWatching = episodeData.watching
+            durationForResume = episodeData.duration
           }
+        } else {
+          const requestedVideo = options?.video ?? (!isSeries && episode !== undefined ? episode : undefined)
+          const video = findVideoByNumber(item.videos, requestedVideo)
+          if (video) {
+            files = video.files
+            audios = video.audios || []
+            subtitles = video.subtitles || []
+            videoNumber = video.number || 1
+            mediaId = video.id
+            serverWatching = video.watching
+            durationForResume = video.duration
+            const versionName = (video.title || '').trim()
+            if (versionName) title = `${item.title} — ${versionName}`
+          }
+        }
+
+        const [linksResult, progressResult, deviceResult] = await Promise.all([
+          mediaId
+            ? getMediaLinks(mediaId).catch(err => {
+                if (import.meta.env.DEV) console.error('getMediaLinks failed:', err)
+                return null
+              })
+            : Promise.resolve(null),
+          getWatchingProgress(itemId, videoNumber, isSeries ? season : undefined).catch(() => null),
+          getDeviceInfo().catch(() => null)
+        ])
+        if (!isStillCurrent()) { settle(false); return }
+
+        if (linksResult) {
+          if (linksResult.files.length > 0) files = linksResult.files
+          if (linksResult.subtitles.length > 0) subtitles = linksResult.subtitles
+        }
+        const startTime = mergeResumeTime(
+          progressResult || serverWatching,
+          getLocalPlaybackProgress(itemId, videoNumber, isSeries ? season : undefined),
+          durationForResume
+        )
+
+        const preferredQuality = options?.quality || (localSettings.defaultQuality === 'auto' ? undefined : localSettings.defaultQuality)
+
+        const streamingType: string | undefined = deviceResult?.settings.streamingType
+          ?.find(t => t.selected === 1)
+          ?.label
+          ?.toLowerCase()
+
+        const normalizedStreamingType = streamingType?.trim().toLowerCase()
+        let streamUrl = getStreamUrl(
+          files || [],
+          preferredQuality,
+          normalizedStreamingType,
+          localSettings.playerType === 'builtin' || isTizen()
+            ? {
+                preferClassicHls:
+                  normalizedStreamingType !== 'hls4' &&
+                  normalizedStreamingType !== 'hls2' &&
+                  normalizedStreamingType !== 'http'
+              }
+            : undefined
+        )
+        if (!streamUrl) {
+          setState(prev => ({
+            ...prev,
+            playerPreparing: false,
+            playbackError: tRef.current.playerNoStreamUrl
+          }))
+          settle(false)
+          return
+        }
+
+        const savedAudio = getSavedAudioPreference(itemId)
+        const initialAudioIndex = findAudioIndex(audios, savedAudio)
+        if ((localSettings.playerType === 'builtin' || isTizen()) && initialAudioIndex > 0) {
+          streamUrl = withHlsAudioIndex(streamUrl, initialAudioIndex)
+        }
+
+        if (localSettings.playerType === 'builtin' || isTizen()) {
+          const available = getAvailableQualities(files)
+          const initialQuality = preferredQuality && available.includes(preferredQuality)
+            ? preferredQuality
+            : available[0]
+          selectedQualityRef.current = initialQuality
+
+          setState(prev => ({
+            ...prev,
+            playerPreparing: false,
+            playbackError: null,
+            player: {
+              url: streamUrl,
+              title,
+              poster: item.posters?.wide || item.posters?.big || item.posters?.medium,
+              audios,
+              subtitles,
+              files: files || [],
+              streamingType,
+              initialQuality,
+              itemId,
+              imdbId: formatImdbId(item.imdb),
+              mediaId,
+              nextEpisodeMediaId,
+              video: videoNumber,
+              season: isSeries ? season : undefined,
+              episode: isSeries ? episode : videoNumber,
+              previousEpisode: episodeNeighbors.previousEpisode,
+              nextEpisode: episodeNeighbors.nextEpisode,
+              seasonsSummary: isSeries ? buildSeasonsSummary(item.seasons) : buildVideosSummary(item.videos),
+              startTime,
+              initialAudioIndex,
+              authGeneration: playAuthGen
+            }
+          }))
+          settle(true)
+        } else {
+          await launchNativePlayer({
+            fullPath: streamUrl,
+            fileName: title,
+            thumbnail: item.posters?.wide || item.posters?.medium,
+            lastPlayPosition: startTime > 0 ? startTime : -1
+          })
+          settle(true)
+        }
+      } catch (err) {
+        if (!isStillCurrent()) { settle(false); return }
+        const rawMessage = err instanceof Error ? err.message.trim() : ''
+        const safeDetail = rawMessage && !/https?:\/\//i.test(rawMessage) ? rawMessage : ''
+        const message = safeDetail
+          ? `${tRef.current.playbackStartFailed}: ${safeDetail}`
+          : tRef.current.playbackStartFailed
+        setState(prev => ({
+          ...prev,
+          playerPreparing: false,
+          playbackError: message
         }))
-      } else {
-        await launchNativePlayer({
-          fullPath: streamUrl,
-          fileName: title,
-          thumbnail: item.posters?.wide || item.posters?.medium,
-          lastPlayPosition: startTime > 0 ? startTime : -1
-        })
+        settle(false)
+      } finally {
+        if (playRequestIdRef.current === requestId) {
+          playInFlightRef.current = false
+          setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
+        }
+        settle(false)
       }
-    } catch (err) {
-      if (playRequestIdRef.current !== requestId) return
-      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
-      const rawMessage = err instanceof Error ? err.message.trim() : ''
-      const safeDetail = rawMessage && !/https?:\/\//i.test(rawMessage) ? rawMessage : ''
-      const message = safeDetail
-        ? `${tRef.current.playbackStartFailed}: ${safeDetail}`
-        : tRef.current.playbackStartFailed
-      setState(prev => ({
-        ...prev,
-        playerPreparing: false,
-        playbackError: message
-      }))
-    } finally {
-      if (playRequestIdRef.current === requestId) {
-        playInFlightRef.current = false
-        setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
-      }
-    }
+    })()
+
+    return outcomePromise
   }, [])
 
   useEffect(() => {
@@ -812,6 +850,8 @@ export function App() {
         ) {
           playRequestIdRef.current += 1
           playInFlightRef.current = false
+          playCancelRef.current?.()
+          playCancelRef.current = null
           setState(prev => (prev.playerPreparing ? { ...prev, playerPreparing: false } : prev))
         }
         event.preventDefault()
@@ -1051,16 +1091,25 @@ export function App() {
               onPlayPreviousEpisode={state.player.previousEpisode ? () => {
                 const player = stateRef.current.player
                 const target = player?.previousEpisode
-                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: selectedQualityRef.current || player.initialQuality })
+                if (player && target) {
+                  return handlePlay(player.itemId, target.season, target.episode, { quality: selectedQualityRef.current || player.initialQuality })
+                }
+                return Promise.resolve(false)
               } : undefined}
               onPlayNextEpisode={state.player.nextEpisode ? () => {
                 const player = stateRef.current.player
                 const target = player?.nextEpisode
-                if (player && target) void handlePlay(player.itemId, target.season, target.episode, { quality: selectedQualityRef.current || player.initialQuality })
+                if (player && target) {
+                  return handlePlay(player.itemId, target.season, target.episode, { quality: selectedQualityRef.current || player.initialQuality })
+                }
+                return Promise.resolve(false)
               } : undefined}
               onPlayEpisode={state.player.seasonsSummary?.length ? (targetSeason, targetEpisode) => {
                 const player = stateRef.current.player
-                if (player) void handlePlay(player.itemId, targetSeason, targetEpisode, { quality: selectedQualityRef.current || player.initialQuality })
+                if (player) {
+                  return handlePlay(player.itemId, targetSeason, targetEpisode, { quality: selectedQualityRef.current || player.initialQuality })
+                }
+                return Promise.resolve(false)
               } : undefined}
               onBack={handleClosePlayer}
               onTimeUpdate={handleTimeUpdate}

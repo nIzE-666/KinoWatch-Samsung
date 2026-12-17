@@ -39,6 +39,8 @@ interface ActiveChannel {
   currentTitle?: string
 }
 
+type LiveStreamPhase = 'idle' | 'refresh' | 'prepare' | 'playback' | 'reconnecting'
+
 const RECONNECT_DELAYS_MS = [1500, 3000, 6000, 10000]
 const MAX_RECONNECT_ATTEMPTS = RECONNECT_DELAYS_MS.length
 const STALL_WATCHDOG_MS = 12000
@@ -47,6 +49,7 @@ const HEALTHY_RESET_MS = 10000
 const PAUSE_STALE_MS = 10000
 const ZAP_DEBOUNCE_MS = 300
 const OVERLAY_AUTO_HIDE_MS = 4500
+const ENGINE_SETTLE_MS = 50
 
 const AVPLAY_FORMAT_ERROR_CODES = new Set([
   'PLAYER_ERROR_NOT_SUPPORTED_FORMAT',
@@ -109,18 +112,20 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     ? props.channelIndex
     : (props.channelId !== undefined ? Math.max(0, channels.findIndex(ch => ch.id === props.channelId)) : 0)
 
-  const [activeChannel, setActiveChannel] = useState<ActiveChannel>(() => ({
+  const initialChannel: ActiveChannel = {
     id: props.channelId,
     title: props.title,
     url: props.url,
     currentTitle: props.currentTitle
-  }))
-  const activeChannelRef = useRef<ActiveChannel>(activeChannel)
-  activeChannelRef.current = activeChannel
+  }
+  const [displayChannel, setDisplayChannel] = useState<ActiveChannel>(() => initialChannel)
+  const committedChannelRef = useRef<ActiveChannel>(initialChannel)
 
-  const [activeIndex, setActiveIndex] = useState(initialIndex)
-  const activeIndexRef = useRef(activeIndex)
-  activeIndexRef.current = activeIndex
+  const [displayIndex, setDisplayIndex] = useState(initialIndex)
+  const displayIndexRef = useRef(initialIndex)
+  displayIndexRef.current = displayIndex
+  const committedIndexRef = useRef(initialIndex)
+  const pendingZapRef = useRef<{ channel: TVChannel; index: number } | null>(null)
 
   const [engine, setEngine] = useState<LiveEngine>(() => pickDefaultEngine(props.url, props.channelId))
   const engineRef = useRef<LiveEngine>(engine)
@@ -146,8 +151,11 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const sessionSeqRef = useRef(0)
   const reconnectTimerRef = useRef(0)
   const zapTimerRef = useRef(0)
-  const healthyTimerRef = useRef(0)
   const noticeTimerRef = useRef(0)
+  const transitionRafRef = useRef(0)
+  const transitionRafFallbackRef = useRef(0)
+  const transitionTimerRef = useRef(0)
+  const transitionCancelRef = useRef<(() => void) | null>(null)
   const refreshAbortRef = useRef<AbortController | null>(null)
 
   const reconnectAttemptsRef = useRef(0)
@@ -160,23 +168,49 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const playingRef = useRef(false)
   const bufferingRef = useRef(true)
   const bufferingSinceRef = useRef(Date.now())
-  const lastProgressAtRef = useRef(Date.now())
+  const streamPhaseRef = useRef<LiveStreamPhase>('idle')
+  const phaseStartedAtRef = useRef(Date.now())
+  const lastClockAdvanceAtRef = useRef(Date.now())
+  const lastNetworkActivityAtRef = useRef(Date.now())
   const lastMediaTimeRef = useRef(-1)
+  const healthyMediaSecRef = useRef(0)
+  const healthyConfirmedRef = useRef(false)
+  const mseReleasedAtRef = useRef(0)
   const errorRef = useRef<string | null>(null)
   errorRef.current = error
   const wasHiddenRef = useRef(false)
   const mountedRef = useRef(true)
 
-  const clearTimers = useCallback(() => {
-    window.clearTimeout(reconnectTimerRef.current)
-    reconnectTimerRef.current = 0
-    window.clearTimeout(healthyTimerRef.current)
-    healthyTimerRef.current = 0
-    window.clearTimeout(noticeTimerRef.current)
-    noticeTimerRef.current = 0
+  const cancelEngineTransition = useCallback(() => {
+    if (transitionRafRef.current) {
+      window.cancelAnimationFrame(transitionRafRef.current)
+      transitionRafRef.current = 0
+    }
+    if (transitionRafFallbackRef.current) {
+      window.clearTimeout(transitionRafFallbackRef.current)
+      transitionRafFallbackRef.current = 0
+    }
+    if (transitionTimerRef.current) {
+      window.clearTimeout(transitionTimerRef.current)
+      transitionTimerRef.current = 0
+    }
+    if (transitionCancelRef.current) {
+      const cancel = transitionCancelRef.current
+      transitionCancelRef.current = null
+      cancel()
+    }
   }, [])
 
+  const clearTimers = useCallback(() => {
+    cancelEngineTransition()
+    window.clearTimeout(reconnectTimerRef.current)
+    reconnectTimerRef.current = 0
+    window.clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = 0
+  }, [cancelEngineTransition])
+
   const teardownMse = useCallback(() => {
+    const hadActiveMse = Boolean(hlsRef.current || hlsCleanupRef.current)
     if (hlsCleanupRef.current) {
       hlsCleanupRef.current()
       hlsCleanupRef.current = null
@@ -190,6 +224,9 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       try { video.pause() } catch { /* ignore */ }
       video.removeAttribute('src')
       try { video.load() } catch { /* ignore */ }
+    }
+    if (hadActiveMse) {
+      mseReleasedAtRef.current = Date.now()
     }
   }, [])
 
@@ -209,25 +246,121 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     teardownMse()
     teardownAvplay()
     playingRef.current = false
+    healthyMediaSecRef.current = 0
+    healthyConfirmedRef.current = false
+    streamPhaseRef.current = 'idle'
+    phaseStartedAtRef.current = Date.now()
     setIsPlaying(false)
     setScreensaver(true)
   }, [clearTimers, teardownMse, teardownAvplay])
 
-  const markHealthyPlayback = useCallback((seq: number, activeEng: LiveEngine, channelId?: number) => {
+  const waitForDecoderRelease = useCallback((seq: number): Promise<boolean> => {
+    cancelEngineTransition()
+    return new Promise<boolean>(resolve => {
+      let done = false
+      const finish = (ok: boolean) => {
+        if (done) return
+        done = true
+        if (transitionCancelRef.current === cancel) {
+          transitionCancelRef.current = null
+        }
+        resolve(ok)
+      }
+      const cancel = () => finish(false)
+      transitionCancelRef.current = cancel
+
+      let frameSettled = false
+      const scheduleSettle = () => {
+        if (frameSettled) return
+        frameSettled = true
+        if (transitionRafRef.current) {
+          window.cancelAnimationFrame(transitionRafRef.current)
+          transitionRafRef.current = 0
+        }
+        if (transitionRafFallbackRef.current) {
+          window.clearTimeout(transitionRafFallbackRef.current)
+          transitionRafFallbackRef.current = 0
+        }
+        if (seq !== sessionSeqRef.current || !mountedRef.current || document.hidden) {
+          finish(false)
+          return
+        }
+        transitionTimerRef.current = window.setTimeout(() => {
+          transitionTimerRef.current = 0
+          finish(seq === sessionSeqRef.current && mountedRef.current && !document.hidden)
+        }, ENGINE_SETTLE_MS)
+      }
+
+      if (typeof window.requestAnimationFrame === 'function') {
+        transitionRafRef.current = window.requestAnimationFrame(scheduleSettle)
+        // Guard against throttled/paused rAF frames so engine handoff never stalls indefinitely.
+        transitionRafFallbackRef.current = window.setTimeout(scheduleSettle, 32)
+      } else {
+        scheduleSettle()
+      }
+    })
+  }, [cancelEngineTransition])
+
+  const recordMediaClockTick = useCallback((
+    seq: number,
+    activeEng: LiveEngine,
+    channelId: number | undefined,
+    seconds: number
+  ) => {
     if (seq !== sessionSeqRef.current || !mountedRef.current) return
-    if (healthyTimerRef.current) return
-    healthyTimerRef.current = window.setTimeout(() => {
-      healthyTimerRef.current = 0
-      if (seq !== sessionSeqRef.current || !mountedRef.current || pausedRef.current || bufferingRef.current) return
+    if (!Number.isFinite(seconds) || seconds < 0) return
+    const now = Date.now()
+
+    if (lastMediaTimeRef.current < 0) {
+      lastMediaTimeRef.current = seconds
+      lastClockAdvanceAtRef.current = now
+      return
+    }
+    if (seconds < lastMediaTimeRef.current - 0.5) {
+      lastMediaTimeRef.current = seconds
+      lastClockAdvanceAtRef.current = now
+      return
+    }
+    if (seconds <= lastMediaTimeRef.current + 0.05) return
+
+    const mediaDeltaSec = seconds - lastMediaTimeRef.current
+    const wallDeltaSec = Math.max(0, (now - lastClockAdvanceAtRef.current) / 1000)
+    lastMediaTimeRef.current = seconds
+    lastClockAdvanceAtRef.current = now
+
+    if (pausedRef.current) return
+
+    if (bufferingRef.current) {
+      bufferingRef.current = false
+      setBuffering(false)
+    }
+    if (!playingRef.current) {
+      playingRef.current = true
+      setIsPlaying(true)
+      setScreensaver(false)
+      setNotice(null)
+      setError(null)
+    }
+    if (streamPhaseRef.current !== 'playback') {
+      streamPhaseRef.current = 'playback'
+      phaseStartedAtRef.current = now
+    }
+
+    // Require genuine continuous media advancement bounded by elapsed wall clock
+    // so live-edge PTS jumps or frozen frames never prematurely reset backoff.
+    const creditedSec = Math.min(mediaDeltaSec, wallDeltaSec + 0.25)
+    healthyMediaSecRef.current += creditedSec
+    if (!healthyConfirmedRef.current && healthyMediaSecRef.current >= HEALTHY_RESET_MS / 1000) {
+      healthyConfirmedRef.current = true
       reconnectAttemptsRef.current = 0
       fallbackTriedRef.current = false
       if (channelId !== undefined) {
         channelEngineCache.set(channelId, activeEng)
       }
-    }, HEALTHY_RESET_MS)
+    }
   }, [])
 
-  const startStreamRef = useRef<(channel: ActiveChannel, targetEngine: LiveEngine, options?: { forceRefresh?: boolean; resetAttempts?: boolean }) => Promise<void>>(async () => {})
+  const startStreamRef = useRef<(channel: ActiveChannel, targetEngine: LiveEngine, options?: { forceRefresh?: boolean; resetAttempts?: boolean; preservePaused?: boolean }) => Promise<void>>(async () => {})
 
   const handleEngineFailure = useCallback((
     seq: number,
@@ -237,16 +370,23 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     if (seq !== sessionSeqRef.current || !mountedRef.current || document.hidden) return
     if (reconnectingRef.current) return
 
+    // Invalidate the failed run immediately so no in-flight continuation can fire during backoff.
+    const failureSeq = ++sessionSeqRef.current
+
     clearTimers()
+    refreshAbortRef.current?.abort()
+    refreshAbortRef.current = null
     teardownMse()
     teardownAvplay()
     playingRef.current = false
     bufferingRef.current = false
+    healthyMediaSecRef.current = 0
+    healthyConfirmedRef.current = false
     setIsPlaying(false)
     setBuffering(false)
     setScreensaver(true)
 
-    const currentChan = activeChannelRef.current
+    const currentChan = committedChannelRef.current
     const currentEng = engineRef.current
     const altEngine: LiveEngine = currentEng === 'mse' ? 'avplay' : 'mse'
     const canFallbackToAlt = !fallbackTriedRef.current && (
@@ -265,7 +405,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       playerDiagnostic('live-engine-fallback', { from: currentEng, to: altEngine })
       void startStreamRef.current(currentChan, altEngine, {
         forceRefresh: Boolean(opts?.forceRefresh),
-        resetAttempts: false
+        resetAttempts: false,
+        preservePaused: true
       })
       return
     }
@@ -274,6 +415,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       const attemptIndex = reconnectAttemptsRef.current
       reconnectAttemptsRef.current += 1
       reconnectingRef.current = true
+      streamPhaseRef.current = 'reconnecting'
+      phaseStartedAtRef.current = Date.now()
       const delayMs = RECONNECT_DELAYS_MS[attemptIndex]
       const shouldRefreshUrl = Boolean(opts?.forceRefresh)
         || isAvplayInvalidUriError(message)
@@ -291,15 +434,18 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       reconnectTimerRef.current = window.setTimeout(() => {
         reconnectTimerRef.current = 0
         reconnectingRef.current = false
-        if (seq !== sessionSeqRef.current || !mountedRef.current || document.hidden) return
-        void startStreamRef.current(activeChannelRef.current, engineRef.current, {
+        if (failureSeq !== sessionSeqRef.current || !mountedRef.current || document.hidden) return
+        void startStreamRef.current(committedChannelRef.current, engineRef.current, {
           forceRefresh: shouldRefreshUrl,
-          resetAttempts: false
+          resetAttempts: false,
+          preservePaused: true
         })
       }, delayMs)
       return
     }
 
+    streamPhaseRef.current = 'idle'
+    phaseStartedAtRef.current = Date.now()
     setNotice(null)
     setError(message)
     setVisible(true)
@@ -308,7 +454,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const startStream = useCallback(async (
     channel: ActiveChannel,
     targetEngine: LiveEngine,
-    options?: { forceRefresh?: boolean; resetAttempts?: boolean }
+    options?: { forceRefresh?: boolean; resetAttempts?: boolean; preservePaused?: boolean }
   ) => {
     const seq = ++sessionSeqRef.current
     reconnectingRef.current = false
@@ -322,23 +468,33 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       forbiddenLevelsRef.current.clear()
     }
 
+    const switchingFromActiveMse = Boolean(hlsRef.current || hlsCleanupRef.current)
+      || (mseReleasedAtRef.current > 0 && Date.now() - mseReleasedAtRef.current < 100)
+
     // Strict HW-decoder serialization: always fully tear down any active engine first.
     teardownAll()
 
-    pausedRef.current = false
-    pausedAtRef.current = null
-    bufferingRef.current = true
+    if (!options?.preservePaused) {
+      pausedRef.current = false
+      pausedAtRef.current = null
+    }
+    bufferingRef.current = !pausedRef.current
     bufferingSinceRef.current = Date.now()
-    lastProgressAtRef.current = Date.now()
+    lastClockAdvanceAtRef.current = Date.now()
+    lastNetworkActivityAtRef.current = Date.now()
     lastMediaTimeRef.current = -1
+    healthyMediaSecRef.current = 0
+    healthyConfirmedRef.current = false
     setError(null)
-    setBuffering(true)
+    setBuffering(!pausedRef.current)
     setBufferPercent(0)
     engineRef.current = targetEngine
     setEngine(targetEngine)
 
     let streamUrl = channel.url
     if (options?.forceRefresh && channel.id !== undefined) {
+      streamPhaseRef.current = 'refresh'
+      phaseStartedAtRef.current = Date.now()
       const abort = new AbortController()
       refreshAbortRef.current = abort
       const refreshTimer = window.setTimeout(() => abort.abort(), 12000)
@@ -348,8 +504,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         if (freshUrl) {
           streamUrl = freshUrl
           const updated = { ...channel, url: freshUrl }
-          activeChannelRef.current = updated
-          setActiveChannel(updated)
+          committedChannelRef.current = updated
+          if (!pendingZapRef.current) {
+            setDisplayChannel(updated)
+          }
         }
       } catch {
         // Keep current stream URL if refresh fails transiently.
@@ -366,6 +524,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     const candidates = liveStreamCandidates(streamUrl)
     const resolvedUrl = candidates[0]
     if (!resolvedUrl) {
+      streamPhaseRef.current = 'idle'
+      phaseStartedAtRef.current = Date.now()
       bufferingRef.current = false
       setBuffering(false)
       setError(tRef.current.liveChannelUnavailable)
@@ -378,8 +538,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       if (!video || !canUseLiveMseHls(resolvedUrl, true)) {
         if (window.webapis?.avplay) {
           fallbackTriedRef.current = true
-          void startStreamRef.current(activeChannelRef.current, 'avplay', { resetAttempts: false })
+          void startStreamRef.current(committedChannelRef.current, 'avplay', {
+            resetAttempts: false,
+            preservePaused: true
+          })
         } else {
+          streamPhaseRef.current = 'idle'
+          phaseStartedAtRef.current = Date.now()
           bufferingRef.current = false
           setBuffering(false)
           setError(tRef.current.liveChannelUnavailable)
@@ -387,6 +552,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         }
         return
       }
+
+      mseReleasedAtRef.current = 0
+      streamPhaseRef.current = 'prepare'
+      phaseStartedAtRef.current = Date.now()
+      bufferingRef.current = !pausedRef.current
+      bufferingSinceRef.current = Date.now()
+      lastClockAdvanceAtRef.current = Date.now()
 
       const hls = createTizenLiveHls()
       hlsRef.current = hls
@@ -397,62 +569,81 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         if (!startupSeekDone) {
           startupSeekDone = seekIntoBuffered(video) || startupSeekDone
         }
+        if (pausedRef.current) {
+          try { video.pause() } catch { /* ignore */ }
+          playingRef.current = false
+          bufferingRef.current = false
+          setIsPlaying(false)
+          setBuffering(false)
+          setScreensaver(true)
+          return
+        }
         video.play().catch(() => {})
       }
 
       const onFragBuffered = () => {
         if (seq !== sessionSeqRef.current) return
+        lastNetworkActivityAtRef.current = Date.now()
         if (!startupSeekDone) {
           startupSeekDone = seekIntoBuffered(video) || startupSeekDone
         }
-        if (video.paused && !pausedRef.current) {
+        if (pausedRef.current) {
+          if (!video.paused) {
+            try { video.pause() } catch { /* ignore */ }
+          }
+          return
+        }
+        if (video.paused) {
           video.play().catch(() => {})
         }
-        lastProgressAtRef.current = Date.now()
       }
 
       const onPlaying = () => {
         if (seq !== sessionSeqRef.current) return
+        if (pausedRef.current) {
+          try { video.pause() } catch { /* ignore */ }
+          playingRef.current = false
+          bufferingRef.current = false
+          setIsPlaying(false)
+          setBuffering(false)
+          setScreensaver(true)
+          return
+        }
+        const now = Date.now()
         playingRef.current = true
         bufferingRef.current = false
-        lastProgressAtRef.current = Date.now()
+        streamPhaseRef.current = 'playback'
+        phaseStartedAtRef.current = now
+        lastClockAdvanceAtRef.current = now
+        if (lastMediaTimeRef.current < 0 && Number.isFinite(video.currentTime) && video.currentTime >= 0) {
+          lastMediaTimeRef.current = video.currentTime
+        }
         setIsPlaying(true)
         setBuffering(false)
         setNotice(null)
         setError(null)
         setScreensaver(false)
-        markHealthyPlayback(seq, 'mse', channel.id)
       }
 
       const onWaiting = () => {
         if (seq !== sessionSeqRef.current || pausedRef.current) return
-        bufferingRef.current = true
-        bufferingSinceRef.current = Date.now()
-        setBuffering(true)
+        if (!bufferingRef.current) {
+          bufferingRef.current = true
+          bufferingSinceRef.current = Date.now()
+          setBuffering(true)
+        }
+        healthyMediaSecRef.current = 0
         if (recoverLiveEdge(video)) {
           hls.startLoad()
         }
-        video.play().catch(() => {})
+        if (!pausedRef.current) {
+          video.play().catch(() => {})
+        }
       }
 
       const onTimeUpdate = () => {
         if (seq !== sessionSeqRef.current) return
-        const ct = video.currentTime
-        if (Number.isFinite(ct) && ct > lastMediaTimeRef.current + 0.05) {
-          lastMediaTimeRef.current = ct
-          lastProgressAtRef.current = Date.now()
-          if (bufferingRef.current) {
-            bufferingRef.current = false
-            setBuffering(false)
-          }
-          if (!playingRef.current && !pausedRef.current) {
-            playingRef.current = true
-            setIsPlaying(true)
-            setScreensaver(false)
-            setNotice(null)
-            markHealthyPlayback(seq, 'mse', channel.id)
-          }
-        }
+        recordMediaClockTick(seq, 'mse', channel.id, video.currentTime)
       }
 
       const onEnded = () => {
@@ -509,8 +700,11 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
               hls.loadLevel = fallbackLevel
               hls.currentLevel = fallbackLevel
               hls.startLoad()
-              lastProgressAtRef.current = Date.now()
-              bufferingSinceRef.current = Date.now()
+              const now = Date.now()
+              lastClockAdvanceAtRef.current = now
+              phaseStartedAtRef.current = now
+              bufferingSinceRef.current = now
+              healthyMediaSecRef.current = 0
               playerDiagnostic('live-level-fallback', {
                 from: failingLevel,
                 to: fallbackLevel,
@@ -575,15 +769,33 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     if (!api) {
       if (canUseLiveMseHls(resolvedUrl, true)) {
         fallbackTriedRef.current = true
-        void startStreamRef.current(activeChannelRef.current, 'mse', { resetAttempts: false })
+        void startStreamRef.current(committedChannelRef.current, 'mse', {
+          resetAttempts: false,
+          preservePaused: true
+        })
         return
       }
+      streamPhaseRef.current = 'idle'
+      phaseStartedAtRef.current = Date.now()
       bufferingRef.current = false
       setBuffering(false)
       setError(tRef.current.playerAvplayUnavailable)
       setVisible(true)
       return
     }
+
+    // Single cancellable HW-decoder settle wait only when transitioning from active MSE -> AVPlay.
+    if (switchingFromActiveMse) {
+      mseReleasedAtRef.current = 0
+      const settled = await waitForDecoderRelease(seq)
+      if (!settled || seq !== sessionSeqRef.current || !mountedRef.current) return
+    }
+
+    streamPhaseRef.current = 'prepare'
+    phaseStartedAtRef.current = Date.now()
+    bufferingRef.current = !pausedRef.current
+    bufferingSinceRef.current = Date.now()
+    lastClockAdvanceAtRef.current = Date.now()
 
     document.body.classList.add('avplay-active')
     document.documentElement.classList.add('avplay-active')
@@ -592,15 +804,15 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     const avplay = new SamsungAVPlayer(api, {
       onTime: seconds => {
         if (seq !== sessionSeqRef.current) return
-        if (seconds > lastMediaTimeRef.current + 0.05) {
-          lastMediaTimeRef.current = seconds
-          lastProgressAtRef.current = Date.now()
-        }
+        recordMediaClockTick(seq, 'avplay', channel.id, seconds)
       },
       onBuffering: (busy, percent) => {
         if (seq !== sessionSeqRef.current) return
-        if (busy && !bufferingRef.current) {
-          bufferingSinceRef.current = Date.now()
+        if (busy) {
+          if (!bufferingRef.current) {
+            bufferingSinceRef.current = Date.now()
+          }
+          healthyMediaSecRef.current = 0
         }
         bufferingRef.current = busy
         setBuffering(busy)
@@ -608,14 +820,25 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       },
       onPlaying: value => {
         if (seq !== sessionSeqRef.current) return
+        if (value && pausedRef.current) {
+          try { avplay.pause() } catch { /* ignore */ }
+          playingRef.current = false
+          bufferingRef.current = false
+          setIsPlaying(false)
+          setBuffering(false)
+          setScreensaver(true)
+          return
+        }
         playingRef.current = value
         setIsPlaying(value)
         if (value) {
-          lastProgressAtRef.current = Date.now()
+          const now = Date.now()
+          streamPhaseRef.current = 'playback'
+          phaseStartedAtRef.current = now
+          lastClockAdvanceAtRef.current = now
           setNotice(null)
           setError(null)
           setScreensaver(false)
-          markHealthyPlayback(seq, 'avplay', channel.id)
         }
       },
       onEnded: () => {
@@ -640,7 +863,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     avplayRef.current = avplay
 
     try {
-      await avplay.load(resolvedUrl, 0, false, 20000, {
+      await avplay.load(resolvedUrl, 0, pausedRef.current, 20000, {
         isLive: true,
         hardTimeoutMs: 35000,
         bufferForPlaySec: 3,
@@ -648,6 +871,15 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         bufferingTimeoutSec: 10,
         adaptiveInfo: 'STARTBITRATE=AVERAGE'
       })
+      if (seq !== sessionSeqRef.current || !mountedRef.current) return
+      if (pausedRef.current) {
+        try { avplay.pause() } catch { /* ignore */ }
+        playingRef.current = false
+        bufferingRef.current = false
+        setIsPlaying(false)
+        setBuffering(false)
+        setScreensaver(true)
+      }
     } catch (loadErr) {
       if (seq !== sessionSeqRef.current) return
       const msg = loadErr instanceof Error ? loadErr.message : tRef.current.playerAvplayError
@@ -656,13 +888,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         formatError: isAvplayFormatError(msg)
       })
     }
-  }, [teardownAll, handleEngineFailure, markHealthyPlayback])
+  }, [teardownAll, handleEngineFailure, recordMediaClockTick, waitForDecoderRelease])
 
   startStreamRef.current = startStream
 
   // Initial mount & external stream URL / channel ID sync (EPG title changes do not restart stream)
   useEffect(() => {
     mountedRef.current = true
+    window.clearTimeout(zapTimerRef.current)
+    zapTimerRef.current = 0
+    pendingZapRef.current = null
     const currentProps = latestProps.current
     const nextChannel: ActiveChannel = {
       id: props.channelId,
@@ -670,11 +905,12 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       url: props.url,
       currentTitle: currentProps.currentTitle
     }
-    activeChannelRef.current = nextChannel
-    setActiveChannel(nextChannel)
+    committedChannelRef.current = nextChannel
+    setDisplayChannel(nextChannel)
     if (currentProps.channelIndex !== undefined) {
-      activeIndexRef.current = currentProps.channelIndex
-      setActiveIndex(currentProps.channelIndex)
+      committedIndexRef.current = currentProps.channelIndex
+      displayIndexRef.current = currentProps.channelIndex
+      setDisplayIndex(currentProps.channelIndex)
     }
     const defaultEng = pickDefaultEngine(props.url, props.channelId)
     void startStreamRef.current(nextChannel, defaultEng, { resetAttempts: true })
@@ -683,31 +919,49 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       sessionSeqRef.current += 1
       window.clearTimeout(zapTimerRef.current)
       zapTimerRef.current = 0
+      pendingZapRef.current = null
       teardownAll()
     }
   }, [props.url, props.channelId, teardownAll])
 
   // Lightweight metadata sync for OSD/EPG updates without tearing down decoder
   useEffect(() => {
-    setActiveChannel(prev => {
-      if (prev.title === props.title && prev.currentTitle === props.currentTitle) return prev
-      const updated = { ...prev, title: props.title, currentTitle: props.currentTitle }
-      activeChannelRef.current = updated
-      return updated
-    })
-    if (props.channelIndex !== undefined && props.channelIndex !== activeIndexRef.current) {
-      activeIndexRef.current = props.channelIndex
-      setActiveIndex(props.channelIndex)
+    const cur = committedChannelRef.current
+    if (cur.title !== props.title || cur.currentTitle !== props.currentTitle) {
+      const updated = { ...cur, title: props.title, currentTitle: props.currentTitle }
+      committedChannelRef.current = updated
+      if (!pendingZapRef.current) {
+        setDisplayChannel(updated)
+      }
+    }
+    if (props.channelIndex !== undefined && props.channelIndex !== committedIndexRef.current) {
+      committedIndexRef.current = props.channelIndex
+      if (!pendingZapRef.current) {
+        displayIndexRef.current = props.channelIndex
+        setDisplayIndex(props.channelIndex)
+      }
     }
   }, [props.title, props.currentTitle, props.channelIndex])
 
-  // 12s stall watchdog
+  // Phase-aware 12s stall watchdog: never aborts in-flight URL refresh or AVPlay's 20s/35s prepare
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.hidden || pausedRef.current || reconnectingRef.current || errorRef.current) return
+      const phase = streamPhaseRef.current
+      if (phase === 'idle' || phase === 'refresh' || phase === 'reconnecting') return
       const now = Date.now()
+      if (phase === 'prepare') {
+        if (engineRef.current === 'avplay') return
+        if (now - phaseStartedAtRef.current >= STALL_WATCHDOG_MS) {
+          handleEngineFailure(sessionSeqRef.current, 'LiveStallTimeout', {
+            forceRefresh: reconnectAttemptsRef.current >= 1,
+            reasonNotice: tRef.current.liveStalled
+          })
+        }
+        return
+      }
       const stalledBuffering = bufferingRef.current && (now - bufferingSinceRef.current >= STALL_WATCHDOG_MS)
-      const stalledClock = playingRef.current && !bufferingRef.current && (now - lastProgressAtRef.current >= STALL_WATCHDOG_MS)
+      const stalledClock = playingRef.current && !bufferingRef.current && (now - lastClockAdvanceAtRef.current >= STALL_WATCHDOG_MS)
       if (stalledBuffering || stalledClock) {
         handleEngineFailure(sessionSeqRef.current, 'LiveStallTimeout', {
           forceRefresh: reconnectAttemptsRef.current >= 1,
@@ -718,7 +972,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     return () => window.clearInterval(id)
   }, [handleEngineFailure])
 
-  // visibilitychange lifecycle: close active engine on hidden, reconnect to live edge with fresh URL on return
+  // visibilitychange lifecycle: close active engine on hidden, roll back uncommitted zap preview, reconnect on return
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.hidden) {
@@ -726,11 +980,17 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         sessionSeqRef.current += 1
         window.clearTimeout(zapTimerRef.current)
         zapTimerRef.current = 0
+        if (pendingZapRef.current) {
+          pendingZapRef.current = null
+          displayIndexRef.current = committedIndexRef.current
+          setDisplayIndex(committedIndexRef.current)
+          setDisplayChannel(committedChannelRef.current)
+        }
         teardownAll()
       } else if (wasHiddenRef.current) {
         wasHiddenRef.current = false
         setVisible(true)
-        void startStreamRef.current(activeChannelRef.current, engineRef.current, {
+        void startStreamRef.current(committedChannelRef.current, engineRef.current, {
           forceRefresh: true,
           resetAttempts: true
         })
@@ -765,25 +1025,21 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     sessionSeqRef.current += 1
     window.clearTimeout(zapTimerRef.current)
     zapTimerRef.current = 0
+    pendingZapRef.current = null
     teardownAll()
     latestProps.current.onBack()
   }, [teardownAll])
 
   const switchToChannel = useCallback((channel: TVChannel, index: number, debounceMs: number) => {
-    bannedLevelsRef.current.clear()
-    forbiddenLevelsRef.current.clear()
     const next: ActiveChannel = {
       id: channel.id,
       title: channel.title,
       url: channel.url || '',
       currentTitle: channel.currentTitle
     }
-    activeChannelRef.current = next
-    activeIndexRef.current = index
-    setActiveChannel(next)
-    setActiveIndex(index)
-    setError(null)
-    setNotice(null)
+    displayIndexRef.current = index
+    setDisplayChannel(next)
+    setDisplayIndex(index)
     setVisible(true)
     setToolbar(false)
     setChannelsOpen(false)
@@ -793,14 +1049,36 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
 
     const commit = () => {
       if (!mountedRef.current) return
+      pendingZapRef.current = null
+      bannedLevelsRef.current.clear()
+      forbiddenLevelsRef.current.clear()
+      committedChannelRef.current = next
+      committedIndexRef.current = index
+      displayIndexRef.current = index
+      setDisplayChannel(next)
+      setDisplayIndex(index)
+      setError(null)
+      setNotice(null)
+
+      // Bump generation once on commit and tear down the previous channel before switching.
+      sessionSeqRef.current += 1
+      teardownAll()
+
       if (!channel.url) {
-        teardownAll()
+        bufferingRef.current = false
         setBuffering(false)
         setError(tRef.current.liveChannelUnavailable)
+        setVisible(true)
         return
       }
       if (latestProps.current.onSelectChannel) {
+        const sameExternalTarget = latestProps.current.url === channel.url
+          && latestProps.current.channelId === channel.id
         latestProps.current.onSelectChannel(channel, index)
+        if (sameExternalTarget) {
+          const nextEng = pickDefaultEngine(channel.url, channel.id)
+          void startStreamRef.current(next, nextEng, { resetAttempts: true })
+        }
       } else {
         const nextEng = pickDefaultEngine(channel.url, channel.id)
         void startStreamRef.current(next, nextEng, { resetAttempts: true })
@@ -808,11 +1086,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
 
     if (debounceMs > 0) {
+      pendingZapRef.current = { channel, index }
       zapTimerRef.current = window.setTimeout(() => {
         zapTimerRef.current = 0
         commit()
       }, debounceMs)
     } else {
+      pendingZapRef.current = null
       commit()
     }
   }, [teardownAll])
@@ -820,7 +1100,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const zapChannel = useCallback((delta: 1 | -1) => {
     const list = latestProps.current.channels || []
     if (list.length <= 1) return
-    const nextIndex = (activeIndexRef.current + delta + list.length) % list.length
+    const nextIndex = (displayIndexRef.current + delta + list.length) % list.length
     const target = list[nextIndex]
     if (target) {
       switchToChannel(target, nextIndex, ZAP_DEBOUNCE_MS)
@@ -828,17 +1108,33 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   }, [switchToChannel])
 
   const handleManualRefresh = useCallback(() => {
+    window.clearTimeout(zapTimerRef.current)
+    zapTimerRef.current = 0
+    if (pendingZapRef.current) {
+      pendingZapRef.current = null
+      displayIndexRef.current = committedIndexRef.current
+      setDisplayIndex(committedIndexRef.current)
+      setDisplayChannel(committedChannelRef.current)
+    }
     setToolbar(false)
     setVisible(true)
-    void startStreamRef.current(activeChannelRef.current, engineRef.current, {
+    void startStreamRef.current(committedChannelRef.current, engineRef.current, {
       forceRefresh: true,
       resetAttempts: true
     })
   }, [])
 
   const handleToggleEngine = useCallback(() => {
+    window.clearTimeout(zapTimerRef.current)
+    zapTimerRef.current = 0
+    if (pendingZapRef.current) {
+      pendingZapRef.current = null
+      displayIndexRef.current = committedIndexRef.current
+      setDisplayIndex(committedIndexRef.current)
+      setDisplayChannel(committedChannelRef.current)
+    }
     const nextEngine: LiveEngine = engineRef.current === 'mse' ? 'avplay' : 'mse'
-    const currentChan = activeChannelRef.current
+    const currentChan = committedChannelRef.current
     if (nextEngine === 'mse' && !canUseLiveMseHls(currentChan.url, true)) {
       setNotice(tRef.current.playerNoOptions)
       return
@@ -860,7 +1156,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     pausedRef.current = true
     pausedAtRef.current = Date.now()
     playingRef.current = false
+    bufferingRef.current = false
+    healthyMediaSecRef.current = 0
     setIsPlaying(false)
+    setBuffering(false)
     setVisible(true)
     setScreensaver(true)
     if (engineRef.current === 'mse') {
@@ -873,7 +1172,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const handleResume = useCallback(() => {
     setVisible(true)
     if (errorRef.current) {
-      void startStreamRef.current(activeChannelRef.current, engineRef.current, {
+      void startStreamRef.current(committedChannelRef.current, engineRef.current, {
         forceRefresh: true,
         resetAttempts: true
       })
@@ -883,13 +1182,15 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     pausedRef.current = false
     pausedAtRef.current = null
     if (pausedSince !== null && Date.now() - pausedSince > PAUSE_STALE_MS) {
-      void startStreamRef.current(activeChannelRef.current, engineRef.current, {
+      void startStreamRef.current(committedChannelRef.current, engineRef.current, {
         forceRefresh: true,
         resetAttempts: true
       })
       return
     }
-    lastProgressAtRef.current = Date.now()
+    const now = Date.now()
+    lastClockAdvanceAtRef.current = now
+    phaseStartedAtRef.current = now
     setScreensaver(false)
     if (engineRef.current === 'mse') {
       videoRef.current?.play().catch(() => {})
@@ -902,7 +1203,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     const list = latestProps.current.channels || []
     if (!list.length) return
     setToolbar(false)
-    setChannelPanelIndex(Math.max(0, Math.min(activeIndexRef.current, list.length - 1)))
+    setChannelPanelIndex(Math.max(0, Math.min(committedIndexRef.current, list.length - 1)))
     setChannelsOpen(true)
     setVisible(true)
   }, [])
@@ -929,8 +1230,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       else if (toolbar) setToolbar(false)
       else leave()
     } else if (key === KEY_CODES.PLAY_PAUSE || key === KEY_CODES.TIZEN_PLAY_PAUSE || key === 32) {
-      if (playingRef.current) handlePause()
-      else handleResume()
+      if (pausedRef.current || errorRef.current) handleResume()
+      else handlePause()
     } else if (key === KEY_CODES.PLAY) {
       handleResume()
     } else if (key === KEY_CODES.PAUSE) {
@@ -1016,10 +1317,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
                   <span class="live-badge-dot" aria-hidden="true" />
                   LIVE
                 </span>
-                <h1 class="player-title">{activeChannel.title}</h1>
+                <h1 class="player-title">{displayChannel.title}</h1>
               </div>
-              {activeChannel.currentTitle && (
-                <div class="live-current-program">{activeChannel.currentTitle}</div>
+              {displayChannel.currentTitle && (
+                <div class="live-current-program">{displayChannel.currentTitle}</div>
               )}
             </div>
             <div class="samsung-clock">
@@ -1067,7 +1368,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
               <button
                 type="button"
                 key={channel.id}
-                class={`player-panel-item${index === channelPanelIndex ? ' selected focused' : ''}${index === activeIndex ? ' live-channel-active' : ''}`}
+                class={`player-panel-item${index === channelPanelIndex ? ' selected focused' : ''}${index === displayIndex ? ' live-channel-active' : ''}`}
                 onClick={() => switchToChannel(channel, index, 0)}
               >
                 <span class="live-channel-num">{index + 1}.</span>

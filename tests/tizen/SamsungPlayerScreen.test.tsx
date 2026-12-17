@@ -707,6 +707,12 @@ describe('Samsung player recovery and remote controls', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(900)
     })
+    // Ambiguous network/CORS probe failure must not immediately show the dead-CDN banner before 3.5s at 0%.
+    expect(document.querySelector('.samsung-dead-cdn-banner')).toBeNull()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3600)
+    })
 
     await waitFor(() => {
       const banner = document.querySelector('.samsung-dead-cdn-banner')

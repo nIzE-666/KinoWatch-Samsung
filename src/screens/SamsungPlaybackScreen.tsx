@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { getMediaLinks } from '../api/kinopub'
-import { getAvailableQualities, withHlsAudioIndex } from '../platform/media'
+import { getAvailableQualities, hasHlsAudioSegment, withHlsAudioIndex } from '../platform/media'
 import { canUseVodMseHls } from '../player/mseHls'
 import { setScreensaver } from '../platform/tizen'
 import { safeHostname } from '../tizen/avplay'
@@ -146,8 +146,12 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     const effectiveVodEngine = props.vodEngine ?? localSettings.playerType
     const withAudio = withHlsAudioIndex(nativeHlsUrl, props.initialAudioIndex || 0)
     // Never append ?ac3default=1 when starting on MSE (Chromium 69 MediaSource rejects AC-3 in SourceBuffer).
+    // Only consider MSE when confirmed muxed classic HLS (selectedFile.url.hls or master-v1aN/index-v1-aN).
+    const isConfirmedMuxedClassicHls = selectedFile
+      ? (nativeStreamingType === 'hls' && Boolean(selectedFile.url.hls))
+      : (nativeStreamingType !== 'hls4' && nativeStreamingType !== 'hls2' && hasHlsAudioSegment(withAudio))
     const willStartInMse = effectiveVodEngine === 'builtin'
-      && nativeStreamingType !== 'hls4'
+      && isConfirmedMuxedClassicHls
       && canUseVodMseHls(withAudio)
     const resolvedNativeUrl = willStartInMse
       ? withAudio

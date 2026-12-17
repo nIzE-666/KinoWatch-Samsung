@@ -69,7 +69,13 @@ export interface PlayerEvents {
   onHttpError?: (status: number) => void
   onStage?: (stage: PlaybackStartupStage) => void
 }
-export interface PreparedMedia { duration: number; tracks: AVPlayTrack[]; live: boolean; warning?: string }
+export interface PreparedMedia {
+  duration: number
+  tracks: AVPlayTrack[]
+  live: boolean
+  warning?: string
+  resumeSeekFailed?: boolean
+}
 
 const SEEK_TIMEOUT_MS = 15000
 const MAX_WEBIDL_LONG = 0x7fffffff
@@ -136,6 +142,8 @@ export class SamsungAVPlayer {
   private pendingSeekCancel: (() => void) | null = null
   private seeking = false
   private loaded = false
+  private loading = false
+  private desiredPausedDuringLoad = false
   private suspended = false
   private isLive = false
   private displayMode: DisplayMode = 'letterbox'
@@ -187,6 +195,8 @@ export class SamsungAVPlayer {
     playerDiagnostic('load', { host: safeHostname(url), kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused, live: Boolean(options?.isLive) })
     this.close()
     this.isLive = Boolean(options?.isLive)
+    this.loading = true
+    this.desiredPausedDuringLoad = Boolean(paused)
     const generation = this.generation
     const current = () => generation === this.generation
     const hardTimeoutMs = options?.hardTimeoutMs ?? 120000
@@ -206,6 +216,7 @@ export class SamsungAVPlayer {
       const finish = (error?: Error, media?: PreparedMedia) => {
         if (settled) return
         settled = true
+        this.loading = false
         window.clearTimeout(timer)
         window.clearTimeout(resumeTimer)
         resumeTimer = 0
@@ -381,20 +392,28 @@ export class SamsungAVPlayer {
                 }, [])
               }
             } catch { /* optional */ }
-            const complete = (warning?: string) => {
+            const complete = (warning?: string, resumeSeekFailed = false) => {
               if (!current() || settled) return
               window.clearTimeout(resumeTimer)
               resumeTimer = 0
               let completeMethod: string | undefined
               try {
-                if (paused) {
+                const shouldPause = Boolean(this.desiredPausedDuringLoad)
+                if (shouldPause) {
                   completeMethod = 'pause'
                   this.api.pause()
                 }
-                this.events.onPlaying(!paused)
-                setScreensaver(paused)
+                this.events.onPlaying(!shouldPause)
+                setScreensaver(shouldPause)
                 this.events.onBuffering(false, 100)
-                finish(undefined, warning ? { duration, tracks, live, warning } : { duration, tracks, live })
+                const result: PreparedMedia = {
+                  duration,
+                  tracks,
+                  live,
+                  ...(warning ? { warning } : {}),
+                  ...(resumeSeekFailed ? { resumeSeekFailed: true } : {})
+                }
+                finish(undefined, result)
               } catch (error) { fail(error, completeMethod) }
             }
             const targetMs = !live ? toSeekMilliseconds(startSeconds, duration) : null
@@ -432,7 +451,7 @@ export class SamsungAVPlayer {
                     // Keep working playback alive when firmware rejects resume seek
                     // (e.g. TypeMismatchError on progressive MP4 or unseekable HLS).
                     this.events.onWarning?.(safe.message)
-                    complete(safe.message)
+                    complete(safe.message, true)
                     return
                   }
                   fail(error, 'seekTo')
@@ -455,6 +474,10 @@ export class SamsungAVPlayer {
   }
 
   play(): void {
+    if (this.loading) {
+      this.desiredPausedDuringLoad = false
+      return
+    }
     if (!this.loaded || this.seeking) return
     const state = this.safeState()
     if (state !== 'READY' && state !== 'PAUSED' && state !== 'PLAYING') return
@@ -464,6 +487,12 @@ export class SamsungAVPlayer {
   }
 
   pause(): void {
+    if (this.loading) {
+      this.desiredPausedDuringLoad = true
+      setScreensaver(true)
+      this.events.onPlaying(false)
+      return
+    }
     if (!this.loaded || this.seeking || this.safeState() !== 'PLAYING') return
     this.api.pause()
     setScreensaver(true)
@@ -535,6 +564,7 @@ export class SamsungAVPlayer {
       const cancelSeek = () => {
         if (settled) return
         settled = true
+        this.loading = false
         window.clearTimeout(timer)
         if (this.pendingSeekCancel === cancelSeek) this.pendingSeekCancel = null
         if (generation === this.generation) this.seeking = false
@@ -543,6 +573,7 @@ export class SamsungAVPlayer {
       const finish = (error?: unknown) => {
         if (settled) return
         settled = true
+        this.loading = false
         window.clearTimeout(timer)
         if (this.pendingSeekCancel === cancelSeek) this.pendingSeekCancel = null
         if (generation !== this.generation) {
@@ -604,6 +635,8 @@ export class SamsungAVPlayer {
     this.pendingCancel?.()
     this.pendingCancel = null
     this.seeking = false
+    this.loading = false
+    this.desiredPausedDuringLoad = false
     this.suspended = false
     this.isLive = false
     if (this.loaded) {

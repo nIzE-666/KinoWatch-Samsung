@@ -77,6 +77,9 @@ export interface PlaybackProgressTarget {
   season?: number
 }
 
+export type EpisodePlayOutcome = 'started' | 'cancelled' | 'failed'
+export type EpisodePlayCallbackResult = void | boolean | EpisodePlayOutcome | Promise<void | boolean | EpisodePlayOutcome>
+
 export interface PlayerProps {
   url: string
   title: string
@@ -108,9 +111,9 @@ export interface PlayerProps {
   season?: number
   episode?: number
   seasonsSummary?: SeasonSummary[]
-  onPlayPreviousEpisode?: () => void
-  onPlayNextEpisode?: () => void
-  onPlayEpisode?: (season: number, episode: number) => void
+  onPlayPreviousEpisode?: () => EpisodePlayCallbackResult
+  onPlayNextEpisode?: () => EpisodePlayCallbackResult
+  onPlayEpisode?: (season: number, episode: number) => EpisodePlayCallbackResult
   onBack: () => void
   onTimeUpdate?: (time: number, target?: PlaybackProgressTarget) => void
 }
@@ -654,12 +657,30 @@ export function PlayerScreen({
     }
   }, [])
 
-  const playAdjacentEpisode = useCallback((callback?: () => void) => {
+  const playAdjacentEpisode = useCallback((callback?: () => EpisodePlayCallbackResult) => {
     if (!callback) return
+    const video = videoRef.current
+    const wasPlaying = Boolean(video && !video.paused && !video.ended)
     flushTime()
     skipCleanupFlushRef.current = true
-    videoRef.current?.pause()
-    callback()
+    video?.pause()
+    const result = callback()
+    if (result && typeof (result as Promise<unknown>).then === 'function') {
+      void (result as Promise<void | boolean | EpisodePlayOutcome>).then(
+        outcome => {
+          if (outcome === false || outcome === 'cancelled' || outcome === 'failed') {
+            skipCleanupFlushRef.current = false
+            endedNavigationRef.current = false
+            if (wasPlaying) playVideo(videoRef.current)
+          }
+        },
+        () => {
+          skipCleanupFlushRef.current = false
+          endedNavigationRef.current = false
+          if (wasPlaying) playVideo(videoRef.current)
+        }
+      )
+    }
   }, [flushTime])
 
   const clearAudioApplyTimer = useCallback(() => {
@@ -946,10 +967,28 @@ export function PlayerScreen({
       setControls(prev => ({ ...prev, activePanel: 'none' }))
       return
     }
+    const video = videoRef.current
+    const wasPlaying = Boolean(video && !video.paused && !video.ended)
     flushTime()
     skipCleanupFlushRef.current = true
-    videoRef.current?.pause()
-    onPlayEpisode(seasonNumber, episodeNumber)
+    video?.pause()
+    const result = onPlayEpisode(seasonNumber, episodeNumber)
+    if (result && typeof (result as Promise<unknown>).then === 'function') {
+      void (result as Promise<void | boolean | EpisodePlayOutcome>).then(
+        outcome => {
+          if (outcome === false || outcome === 'cancelled' || outcome === 'failed') {
+            skipCleanupFlushRef.current = false
+            endedNavigationRef.current = false
+            if (wasPlaying) playVideo(videoRef.current)
+          }
+        },
+        () => {
+          skipCleanupFlushRef.current = false
+          endedNavigationRef.current = false
+          if (wasPlaying) playVideo(videoRef.current)
+        }
+      )
+    }
   }, [onPlayEpisode, season, episode, flushTime])
 
   const playSelectedEpisode = useCallback(() => {
@@ -999,7 +1038,21 @@ export function PlayerScreen({
       if (onPlayNextEpisode && !endedNavigationRef.current) {
         endedNavigationRef.current = true
         skipCleanupFlushRef.current = true
-        onPlayNextEpisode()
+        const result = onPlayNextEpisode()
+        if (result && typeof (result as Promise<unknown>).then === 'function') {
+          void (result as Promise<void | boolean | EpisodePlayOutcome>).then(
+            outcome => {
+              if (outcome === false || outcome === 'cancelled' || outcome === 'failed') {
+                endedNavigationRef.current = false
+                skipCleanupFlushRef.current = false
+              }
+            },
+            () => {
+              endedNavigationRef.current = false
+              skipCleanupFlushRef.current = false
+            }
+          )
+        }
       }
     }
     const handleTimeUpdate = () => {

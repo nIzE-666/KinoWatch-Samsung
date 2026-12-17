@@ -34,6 +34,10 @@ export interface ActiveSkipSegment {
   endSec: number
 }
 
+export interface ValidatedSkipSegment extends ActiveSkipSegment {
+  allowAutoSkip: boolean
+}
+
 export interface FetchIntroDbParams {
   imdbId: string | number | null | undefined
   isMovie?: boolean
@@ -240,6 +244,41 @@ export async function fetchIntroDbSegments(params: FetchIntroDbParams): Promise<
     if (params.signal && onExternalAbort) {
       params.signal.removeEventListener('abort', onExternalAbort)
     }
+  }
+}
+
+/**
+ * Validate an IntroDB skip segment against actual playback duration so a
+ * mismatched cut (e.g. 0–9999s for a shorter release) cannot auto-skip to the end.
+ */
+export function validateSkipSegmentForDuration(
+  seg: ActiveSkipSegment | null | undefined,
+  durationSec: number
+): ValidatedSkipSegment | null {
+  if (!seg || !Number.isFinite(seg.startSec) || !Number.isFinite(seg.endSec)) return null
+  if (seg.startSec < 0 || seg.endSec - seg.startSec < 1) return null
+
+  // Never execute auto-skip before duration is known.
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    return { ...seg, allowAutoSkip: false }
+  }
+
+  if (seg.startSec >= durationSec - 1) return null
+
+  if (seg.kind === 'intro' || seg.kind === 'recap') {
+    if (seg.endSec > durationSec + 2) return null
+    const spanRatio = (seg.endSec - seg.startSec) / durationSec
+    const landsNearEnd = seg.endSec >= durationSec - 5
+    const allowAutoSkip = seg.kind === 'intro' && spanRatio <= 0.4 && !landsNearEnd
+    return { ...seg, allowAutoSkip }
+  }
+
+  // Outro segment: reject grossly mismatched bounds, otherwise manual confirmation only.
+  if (seg.endSec > durationSec + 30) return null
+  return {
+    ...seg,
+    endSec: Math.min(seg.endSec, durationSec),
+    allowAutoSkip: false
   }
 }
 

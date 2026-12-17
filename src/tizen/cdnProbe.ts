@@ -7,6 +7,7 @@ const MAX_PLAYLIST_BYTES = 128 * 1024
 
 export type CdnProbeResult =
   | { status: 'ok'; host: string; elapsedMs: number; httpStatus?: number }
+  | { status: 'auth-expired'; host: string; elapsedMs: number; httpStatus: number }
   | { status: 'dead'; host: string; elapsedMs: number; reason: 'network' | 'http'; httpStatus?: number }
   | { status: 'slow'; host: string; elapsedMs: number }
   | { status: 'aborted' }
@@ -30,6 +31,10 @@ function isPlaylistUrl(url: string): boolean {
 
 function isDeadHttpStatus(status: number): boolean {
   return status === 502 || status === 503 || status === 504
+}
+
+function isAuthExpiredHttpStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 410
 }
 
 function cancelBody(response: Response): void {
@@ -125,7 +130,7 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
 }
 
 interface SingleProbeAttempt {
-  kind: 'ok' | 'dead_http' | 'dead_network' | 'slow_network' | 'aborted'
+  kind: 'ok' | 'auth_expired' | 'dead_http' | 'dead_network' | 'slow_network' | 'aborted'
   response?: Response
   effectiveUrl: string
   host: string
@@ -153,6 +158,16 @@ async function fetchPlainOnce(
     const attemptMs = Math.max(1, Math.round(getNowMs() - startedAt))
     const effectiveUrl = response.url || url
     const effectiveHost = safeHostname(effectiveUrl) || host
+    if (isAuthExpiredHttpStatus(response.status)) {
+      cancelBody(response)
+      return {
+        kind: 'auth_expired',
+        effectiveUrl,
+        host: effectiveHost,
+        httpStatus: response.status,
+        attemptMs
+      }
+    }
     if (isDeadHttpStatus(response.status)) {
       cancelBody(response)
       return {
@@ -195,6 +210,17 @@ async function probeWithSingleRetry(
 ): Promise<{ result?: CdnProbeResult; okResponse?: Response; effectiveUrl?: string; host: string }> {
   const first = await fetchPlainOnce(url, signal, externalSignal, timedOutRef, fastFailThresholdMs)
   if (first.kind === 'aborted') return { result: { status: 'aborted' }, host: first.host }
+  if (first.kind === 'auth_expired') {
+    return {
+      result: {
+        status: 'auth-expired',
+        host: first.host,
+        elapsedMs: Math.max(1, Math.round(getNowMs() - startedAt)),
+        httpStatus: first.httpStatus || 403
+      },
+      host: first.host
+    }
+  }
   if (first.kind === 'slow_network') {
     return {
       result: { status: 'slow', host: first.host, elapsedMs: Math.max(1, Math.round(getNowMs() - startedAt)) },
@@ -202,7 +228,7 @@ async function probeWithSingleRetry(
     }
   }
   if (first.kind === 'ok' && first.response) {
-    if (cancelOkBody) {
+    if (cancelOkBody || first.response.status >= 400) {
       cancelBody(first.response)
       return {
         result: {
@@ -231,8 +257,19 @@ async function probeWithSingleRetry(
   const second = await fetchPlainOnce(url, signal, externalSignal, timedOutRef, fastFailThresholdMs)
   const elapsedMs = Math.max(1, Math.round(getNowMs() - startedAt))
   if (second.kind === 'aborted') return { result: { status: 'aborted' }, host: second.host }
+  if (second.kind === 'auth_expired') {
+    return {
+      result: {
+        status: 'auth-expired',
+        host: second.host,
+        elapsedMs,
+        httpStatus: second.httpStatus || 403
+      },
+      host: second.host
+    }
+  }
   if (second.kind === 'ok' && second.response) {
-    if (cancelOkBody) {
+    if (cancelOkBody || second.response.status >= 400) {
       cancelBody(second.response)
       return {
         result: { status: 'ok', host: second.host, elapsedMs, httpStatus: second.httpStatus },
@@ -341,10 +378,9 @@ export async function probeStreamCdn(
     }
 
     let currentHost = step1.host
-    let targetHost = safeHostname(targetUrl)
 
-    // Follow 1 hop if a master playlist points to a variant .m3u8 still on the same API host.
-    if (targetHost === currentHost && isPlaylistUrl(targetUrl)) {
+    // Follow 1 bounded hop if a master playlist points to a variant .m3u8 on the same OR another host.
+    if (isPlaylistUrl(targetUrl)) {
       const hop = await probeWithSingleRetry(
         targetUrl,
         controller.signal,
@@ -369,7 +405,6 @@ export async function probeStreamCdn(
           const nextUri = extractFirstPlaylistUri(hopText, effectiveHop)
           if (nextUri) {
             targetUrl = nextUri
-            targetHost = safeHostname(nextUri)
           } else {
             return {
               status: 'ok',
@@ -390,17 +425,8 @@ export async function probeStreamCdn(
       }
     }
 
-    // If the media target shares the same host that already answered HTTP 200, we're done.
-    if (!targetHost || targetHost === currentHost) {
-      return {
-        status: 'ok',
-        host: currentHost,
-        elapsedMs: Math.max(1, Math.round(getNowMs() - startedAt)),
-        httpStatus: step1.okResponse.status
-      }
-    }
-
-    // Probe the actual CDN host (e.g. *.cdntogo.net) and immediately cancel body on headers.
+    // Probe the actual media segment URL regardless of whether it shares the playlist host or
+    // resides on a separate CDN host, cancelling response body immediately on headers.
     const step2 = await probeWithSingleRetry(
       targetUrl,
       controller.signal,

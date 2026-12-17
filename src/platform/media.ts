@@ -82,13 +82,13 @@ export function getStreamUrl(
 
   if (options?.preferHttp && url.http) return url.http
 
+  // Respect an explicit user/device streamingType (http, hls4, hls2, hls) before preferClassicHls.
+  if (type && url[type]) return url[type]
+
   // Classic HLS embeds озвучка as master-v1a1/a2… — faster startup and needed for builtin/MSE track switch.
-  // Never override an explicit user preference for hls4 or hls2.
-  if (options?.preferClassicHls && type !== 'hls4' && type !== 'hls2' && url.hls) {
+  if (options?.preferClassicHls && url.hls) {
     return url.hls
   }
-
-  if (type && url[type]) return url[type]
 
   const fallbackOrder: (keyof typeof url)[] = options?.preferClassicHls
     ? ['hls', 'hls4', 'hls2', 'http']

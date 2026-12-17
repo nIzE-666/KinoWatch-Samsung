@@ -30,21 +30,52 @@ export interface SamsungPlayerSession {
 }
 
 const SEEK_TIMEOUT_MS = 15000
+const RESUME_TOLERANCE_SEC = 0.75
+const SEEK_VERIFY_TOLERANCE_SEC = 1.5
+const RESUME_CORRECTION_TIMEOUT_MS = 4000
+const VIDEO_ERROR_RECOVERY_MS = 2500
+const POST_START_STALL_MS = 12000
+const STALL_POLL_MS = 2000
 
 const MSE_UNSUPPORTED_MEDIA_DETAILS = new Set([
   'manifestIncompatibleCodecsError',
   'bufferAddCodecError'
 ])
 
-function stripAc3DefaultParam(url: string): string {
-  if (!url || !/ac3default=1/i.test(url)) return url
-  return url
-    .replace(/([?&])ac3default=1(&)?/gi, (_match, prefix: string, trailing: string | undefined) => {
-      if (prefix === '?' && trailing) return '?'
-      if (prefix === '&' && trailing) return '&'
-      return ''
-    })
-    .replace(/[?&]$/, '')
+/** Remove only exact `ac3default=1` query parameter while preserving every other signed byte. */
+export function stripAc3DefaultParam(url: string): string {
+  if (!url) return url
+  const hashIdx = url.indexOf('#')
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : ''
+  const queryIdx = base.indexOf('?')
+  if (queryIdx < 0) return url
+  const pathPart = base.slice(0, queryIdx)
+  const queryPart = base.slice(queryIdx + 1)
+  const kept = queryPart
+    .split('&')
+    .filter(segment => segment.toLowerCase() !== 'ac3default=1')
+  if (kept.length === 0) return `${pathPart}${hash}`
+  return `${pathPart}?${kept.join('&')}${hash}`
+}
+
+function rangeCovers(ranges: TimeRanges | null | undefined, seconds: number): boolean {
+  if (!ranges || typeof ranges.length !== 'number') return false
+  for (let i = 0; i < ranges.length; i++) {
+    try {
+      const start = ranges.start(i)
+      const end = ranges.end(i)
+      if (Number.isFinite(start) && Number.isFinite(end) && seconds >= start - 0.5 && seconds <= end + 0.5) {
+        return true
+      }
+    } catch { /* ignore out-of-bounds */ }
+  }
+  return false
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  return 'name' in err && String((err as { name: unknown }).name) === 'AbortError'
 }
 
 export function displayModeToCssObjectFit(mode: DisplayMode | 'stretch' | 'zoom'): string {
@@ -77,6 +108,12 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
   private displayMode: DisplayMode = 'letterbox'
   private durationSec = 0
   private currentTimeSec = 0
+  private pendingResumeSec = 0
+  private isCurrentlyPlaying = false
+  private stallTimer = 0
+  private videoErrorRecoveryTimer = 0
+  private resumeCorrectionTimer = 0
+  private resumeSeekListenerCleanup: (() => void) | null = null
 
   constructor(private video: HTMLVideoElement, private events: PlayerEvents) {}
 
@@ -150,6 +187,8 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
     this.userPaused = Boolean(paused)
     this.isLive = Boolean(options?.isLive)
     this.suspended = false
+    this.isCurrentlyPlaying = false
+    this.pendingResumeSec = !this.isLive && startSeconds > 0 ? startSeconds : 0
     this.currentTimeSec = startSeconds > 0 ? startSeconds : 0
     this.setDisplayMode(this.displayMode)
 
@@ -157,10 +196,36 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
     return new Promise<PreparedMedia>((resolve, reject) => {
       let settled = false
+      let prepareStarting = false
       let timer = 0
       let mediaRecoveries = 0
       let networkRecoveries = 0
+      let resumeCorrectionAttempted = false
+      let resumeCorrectionInFlight = false
+      let lastClockAdvanceAt = Date.now()
+      let lastObservedTime = -1
+      let stallRecoveries = 0
       const began = Date.now()
+
+      const clampTarget = (sec: number): number => {
+        const dur = this.getDuration()
+        return dur > 1 ? Math.max(0, Math.min(sec, dur - 1)) : Math.max(0, sec)
+      }
+
+      const clearVideoErrorRecovery = () => {
+        window.clearTimeout(this.videoErrorRecoveryTimer)
+        this.videoErrorRecoveryTimer = 0
+      }
+
+      const clearResumeCorrection = () => {
+        window.clearTimeout(this.resumeCorrectionTimer)
+        this.resumeCorrectionTimer = 0
+        if (this.resumeSeekListenerCleanup) {
+          this.resumeSeekListenerCleanup()
+          this.resumeSeekListenerCleanup = null
+        }
+        resumeCorrectionInFlight = false
+      }
 
       const armTimeout = () => {
         window.clearTimeout(timer)
@@ -179,11 +244,102 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const fail = (error: Error) => {
         if (!current()) return
+        clearVideoErrorRecovery()
+        clearResumeCorrection()
         const wasSettled = settled
         if (!wasSettled) finish(error)
         this.close()
         this.events.onBuffering(false, 0)
         if (wasSettled) this.events.onError(error.message)
+      }
+
+      const startStallWatchdog = () => {
+        if (this.stallTimer) return
+        lastClockAdvanceAt = Date.now()
+        this.stallTimer = window.setInterval(() => {
+          if (!current() || !this.loaded) {
+            window.clearInterval(this.stallTimer)
+            this.stallTimer = 0
+            return
+          }
+          if (!settled || this.userPaused || this.seeking || this.suspended || !this.isCurrentlyPlaying || document.hidden) {
+            lastClockAdvanceAt = Date.now()
+            return
+          }
+          const ct = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+          if (lastObservedTime < 0) {
+            lastObservedTime = ct
+            return
+          }
+          if (Math.abs(ct - lastObservedTime) > 0.05) {
+            lastObservedTime = ct
+            lastClockAdvanceAt = Date.now()
+            stallRecoveries = 0
+            return
+          }
+          if (Date.now() - lastClockAdvanceAt >= POST_START_STALL_MS) {
+            if (stallRecoveries < 1 && this.hls) {
+              stallRecoveries += 1
+              lastClockAdvanceAt = Date.now()
+              try {
+                this.hls.recoverMediaError()
+                return
+              } catch {
+                // Fall through to fallback error
+              }
+            }
+            fail(new Error('MSE_CODEC_UNSUPPORTED'))
+          }
+        }, STALL_POLL_MS)
+      }
+
+      const verifyOrCorrectResume = () => {
+        if (!current() || this.pendingResumeSec <= 0 || this.isLive || resumeCorrectionInFlight || this.seeking) return
+        const target = clampTarget(this.pendingResumeSec)
+        const actual = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+        if (Math.abs(actual - target) <= RESUME_TOLERANCE_SEC) {
+          this.pendingResumeSec = 0
+          this.currentTimeSec = actual
+          this.events.onTime(actual)
+          return
+        }
+        const canSeekTarget = rangeCovers(this.video.buffered, target) || rangeCovers(this.video.seekable, target)
+        if (!resumeCorrectionAttempted && !this.video.seeking && canSeekTarget) {
+          resumeCorrectionAttempted = true
+          resumeCorrectionInFlight = true
+          this.events.onStage?.('resuming')
+          let done = false
+          const settleCorrection = () => {
+            if (done) return
+            done = true
+            clearResumeCorrection()
+            if (!current()) return
+            const after = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+            this.pendingResumeSec = 0
+            this.currentTimeSec = after
+            if (Math.abs(after - target) > RESUME_TOLERANCE_SEC) {
+              this.events.onWarning?.('MSE(resume): PositionMismatch')
+            }
+            this.events.onTime(after)
+          }
+          this.video.addEventListener('seeked', settleCorrection)
+          this.resumeSeekListenerCleanup = () => {
+            this.video.removeEventListener('seeked', settleCorrection)
+          }
+          this.resumeCorrectionTimer = window.setTimeout(settleCorrection, RESUME_CORRECTION_TIMEOUT_MS)
+          try {
+            this.video.currentTime = target
+          } catch {
+            settleCorrection()
+          }
+          return
+        }
+        if (resumeCorrectionAttempted && !this.video.seeking) {
+          this.pendingResumeSec = 0
+          this.currentTimeSec = actual
+          this.events.onWarning?.('MSE(resume): PositionMismatch')
+          this.events.onTime(actual)
+        }
       }
 
       this.pendingCancel = () => finish(new Error('Playback cancelled'))
@@ -196,25 +352,88 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
       this.hls = hls
       this.loaded = true
 
-      const completePrepare = () => {
+      const finalizePlayingStart = () => {
         if (!current() || settled) return
-        const rawDur = this.video.duration
-        this.durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.durationSec
         if (this.userPaused) {
           try { this.video.pause() } catch { /* ignore */ }
+          this.isCurrentlyPlaying = false
           setScreensaver(true)
           this.events.onPlaying(false)
-        } else {
-          this.video.play().catch(() => {})
-          setScreensaver(false)
-          this.events.onPlaying(true)
+          this.events.onBuffering(false, 100)
+          finish(undefined, { duration: this.durationSec, tracks: [], live: this.isLive })
+          return
         }
+        this.isCurrentlyPlaying = true
+        lastClockAdvanceAt = Date.now()
+        lastObservedTime = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+        setScreensaver(false)
+        this.events.onPlaying(true)
         this.events.onBuffering(false, 100)
+        startStallWatchdog()
         finish(undefined, {
           duration: this.durationSec,
           tracks: [],
           live: this.isLive
         })
+      }
+
+      const completePrepare = (alreadyPlayingEvent = false) => {
+        if (!current() || settled || prepareStarting) return
+        const rawDur = this.video.duration
+        this.durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.durationSec
+        verifyOrCorrectResume()
+        if (this.userPaused) {
+          try { this.video.pause() } catch { /* ignore */ }
+          this.isCurrentlyPlaying = false
+          setScreensaver(true)
+          this.events.onPlaying(false)
+          this.events.onBuffering(false, 100)
+          finish(undefined, {
+            duration: this.durationSec,
+            tracks: [],
+            live: this.isLive
+          })
+          return
+        }
+        if (alreadyPlayingEvent) {
+          finalizePlayingStart()
+          return
+        }
+        prepareStarting = true
+        let playResult: Promise<void> | undefined
+        try {
+          playResult = this.video.play()
+        } catch (err) {
+          prepareStarting = false
+          if (!isAbortError(err)) {
+            this.isCurrentlyPlaying = false
+            setScreensaver(true)
+            this.events.onPlaying(false)
+            fail(new Error('MSE_CODEC_UNSUPPORTED'))
+          }
+          return
+        }
+        if (playResult && typeof playResult.then === 'function') {
+          playResult.then(
+            () => {
+              prepareStarting = false
+              if (!current() || settled) return
+              finalizePlayingStart()
+            },
+            (err: unknown) => {
+              prepareStarting = false
+              if (!current() || this.userPaused) return
+              if (isAbortError(err)) return
+              this.isCurrentlyPlaying = false
+              setScreensaver(true)
+              this.events.onPlaying(false)
+              fail(new Error('MSE_CODEC_UNSUPPORTED'))
+            }
+          )
+        } else {
+          prepareStarting = false
+          finalizePlayingStart()
+        }
       }
 
       const onManifestParsed = () => {
@@ -224,7 +443,19 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           this.events.onStage?.('preparing')
         }
         if (!this.userPaused) {
-          this.video.play().catch(() => {})
+          const p = this.video.play()
+          if (p && typeof p.catch === 'function') {
+            p.catch((err: unknown) => {
+              if (!current() || this.userPaused || isAbortError(err)) return
+              // Wait for canplay/completePrepare or fail if play is definitively rejected.
+              if (!settled && !prepareStarting) {
+                this.isCurrentlyPlaying = false
+                setScreensaver(true)
+                this.events.onPlaying(false)
+                fail(new Error('MSE_CODEC_UNSUPPORTED'))
+              }
+            })
+          }
         }
       }
 
@@ -233,6 +464,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         if (data?.details) {
           if (typeof data.details.live === 'boolean') {
             this.isLive = data.details.live
+            if (this.isLive) this.pendingResumeSec = 0
           }
           if (typeof data.details.totalduration === 'number' && Number.isFinite(data.details.totalduration) && data.details.totalduration > 0) {
             this.durationSec = data.details.totalduration
@@ -246,8 +478,10 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           armTimeout()
           this.events.onStage?.('buffering')
         }
-        if (this.video.paused && !this.userPaused) {
-          this.video.play().catch(() => {})
+        verifyOrCorrectResume()
+        if (this.video.paused && !this.userPaused && !prepareStarting) {
+          const p = this.video.play()
+          if (p && typeof p.catch === 'function') p.catch(() => {})
         }
         if (!settled && this.userPaused) {
           completePrepare()
@@ -295,6 +529,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const onCanPlay = () => {
         if (!current()) return
+        verifyOrCorrectResume()
         completePrepare()
       }
 
@@ -303,25 +538,34 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         if (Number.isFinite(this.video.duration) && this.video.duration > 0) {
           this.durationSec = this.video.duration
         }
+        verifyOrCorrectResume()
       }
 
       const onPlaying = () => {
         if (!current()) return
+        clearVideoErrorRecovery()
         if (this.userPaused) {
           try { this.video.pause() } catch { /* ignore */ }
+          this.isCurrentlyPlaying = false
           return
         }
+        this.isCurrentlyPlaying = true
+        lastClockAdvanceAt = Date.now()
+        verifyOrCorrectResume()
         if (!settled) {
-          completePrepare()
+          prepareStarting = false
+          completePrepare(true)
         } else {
           this.events.onBuffering(false, 100)
           this.events.onPlaying(true)
           setScreensaver(false)
+          startStallWatchdog()
         }
       }
 
       const onPause = () => {
         if (!current() || !settled) return
+        this.isCurrentlyPlaying = false
         setScreensaver(true)
         this.events.onPlaying(false)
       }
@@ -333,24 +577,70 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
       }
 
       const onTimeUpdate = () => {
-        if (!current() || this.seeking) return
+        if (!current() || this.seeking || resumeCorrectionInFlight) return
         const sec = this.video.currentTime
         if (!Number.isFinite(sec)) return
+        if (lastObservedTime >= 0 && Math.abs(sec - lastObservedTime) > 0.05) {
+          clearVideoErrorRecovery()
+          lastClockAdvanceAt = Date.now()
+          stallRecoveries = 0
+        }
+        lastObservedTime = sec
+        if (this.pendingResumeSec > 0 && !this.isLive) {
+          const target = clampTarget(this.pendingResumeSec)
+          if (Math.abs(sec - target) <= RESUME_TOLERANCE_SEC) {
+            this.pendingResumeSec = 0
+            this.currentTimeSec = sec
+            this.events.onTime(sec)
+            return
+          }
+          verifyOrCorrectResume()
+          if (this.pendingResumeSec > 0) {
+            // Suppress early startup 0s ticks until resume position is verified.
+            if (sec < 2) return
+            // Playback genuinely advanced from start without seeking — accept real clock and warn.
+            this.pendingResumeSec = 0
+            this.currentTimeSec = sec
+            this.events.onWarning?.('MSE(resume): PositionMismatch')
+            this.events.onTime(sec)
+          }
+          return
+        }
         this.currentTimeSec = sec
         this.events.onTime(sec)
       }
 
       const onEnded = () => {
         if (!current()) return
+        this.isCurrentlyPlaying = false
         this.events.onPlaying(false)
         setScreensaver(true)
         this.events.onEnded()
       }
 
       const onVideoError = () => {
-        if (!current() || this.hls) return
+        if (!current()) return
         const code = this.video.error?.code || 0
-        fail(new Error(code === 3 || code === 4 ? 'MSE_CODEC_UNSUPPORTED' : `MSE_MEDIA_ERR_${code}`))
+        if (code === 1) return // MEDIA_ERR_ABORTED during teardown/pause
+        if (code === 3 || code === 4) {
+          if (this.hls && mediaRecoveries < 1) {
+            mediaRecoveries += 1
+            clearVideoErrorRecovery()
+            this.videoErrorRecoveryTimer = window.setTimeout(() => {
+              this.videoErrorRecoveryTimer = 0
+              if (current()) fail(new Error('MSE_CODEC_UNSUPPORTED'))
+            }, VIDEO_ERROR_RECOVERY_MS)
+            try {
+              this.hls.recoverMediaError()
+              return
+            } catch {
+              clearVideoErrorRecovery()
+            }
+          }
+          fail(new Error('MSE_CODEC_UNSUPPORTED'))
+          return
+        }
+        fail(new Error(`MSE_NETWORK: MEDIA_ERR_${code}`))
       }
 
       hls.on(Hls.Events.MANIFEST_PARSED, onManifestParsed)
@@ -402,14 +692,46 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
   play(): void {
     if (!this.loaded || this.seeking) return
     this.userPaused = false
-    this.video.play().catch(() => {})
-    setScreensaver(false)
-    this.events.onPlaying(true)
+    const gen = this.generation
+    let playResult: Promise<void> | undefined
+    try {
+      playResult = this.video.play()
+    } catch (err) {
+      if (!isAbortError(err)) {
+        this.isCurrentlyPlaying = false
+        setScreensaver(true)
+        this.events.onPlaying(false)
+        this.events.onError('MSE_CODEC_UNSUPPORTED')
+      }
+      return
+    }
+    if (playResult && typeof playResult.then === 'function') {
+      playResult.then(
+        () => {
+          if (gen !== this.generation || this.userPaused) return
+          this.isCurrentlyPlaying = true
+          setScreensaver(false)
+          this.events.onPlaying(true)
+        },
+        (err: unknown) => {
+          if (gen !== this.generation || this.userPaused || isAbortError(err)) return
+          this.isCurrentlyPlaying = false
+          setScreensaver(true)
+          this.events.onPlaying(false)
+          this.events.onError('MSE_CODEC_UNSUPPORTED')
+        }
+      )
+    } else {
+      this.isCurrentlyPlaying = true
+      setScreensaver(false)
+      this.events.onPlaying(true)
+    }
   }
 
   pause(): void {
     if (!this.loaded) return
     this.userPaused = true
+    this.isCurrentlyPlaying = false
     try { this.video.pause() } catch { /* ignore */ }
     setScreensaver(true)
     this.events.onPlaying(false)
@@ -446,6 +768,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
     }
     const clamped = Math.max(0, Math.min(seconds, Math.max(0, duration - 1)))
     const generation = this.generation
+    this.pendingResumeSec = 0
     this.seeking = true
 
     return new Promise<boolean>((resolve, reject) => {
@@ -476,9 +799,15 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           return
         }
         this.seeking = false
-        this.currentTimeSec = clamped
-        this.events.onTime(clamped)
-        resolve(true)
+        const actual = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+        this.currentTimeSec = actual
+        this.events.onTime(actual)
+        if (Math.abs(actual - clamped) <= SEEK_VERIFY_TOLERANCE_SEC) {
+          resolve(true)
+        } else {
+          this.events.onWarning?.('MSE(seek): PositionMismatch')
+          resolve(false)
+        }
       }
 
       this.pendingSeekCancel = cancelSeek
@@ -524,6 +853,18 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
   private teardownMedia(): void {
     this.generation++
+    window.clearInterval(this.stallTimer)
+    this.stallTimer = 0
+    window.clearTimeout(this.videoErrorRecoveryTimer)
+    this.videoErrorRecoveryTimer = 0
+    window.clearTimeout(this.resumeCorrectionTimer)
+    this.resumeCorrectionTimer = 0
+    if (this.resumeSeekListenerCleanup) {
+      this.resumeSeekListenerCleanup()
+      this.resumeSeekListenerCleanup = null
+    }
+    this.pendingResumeSec = 0
+    this.isCurrentlyPlaying = false
     this.pendingSeekCancel?.()
     this.pendingSeekCancel = null
     this.pendingCancel?.()
