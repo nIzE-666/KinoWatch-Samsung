@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { getMediaLinks } from '../api/kinopub'
-import { getAvailableQualities, hasHlsAudioSegment, withHlsAudioIndex } from '../platform/media'
+import {
+  filterSafeVideoFiles,
+  getAvailableQualities,
+  withHlsAudioIndex
+} from '../platform/media'
 import { canUseVodMseHls } from '../player/mseHls'
-import { setScreensaver } from '../platform/tizen'
+import { isHevcMain10UnsafeModel, setScreensaver } from '../platform/tizen'
 import { safeHostname } from '../tizen/avplay'
 import { withAc3Default } from '../tizen/streamCandidates'
 import { playerDiagnostic, probeManifest } from '../tizen/diagnostics'
@@ -15,13 +19,19 @@ import { SamsungLivePlayerScreen } from './SamsungLivePlayerScreen'
 /** MP4 seek blocks AVPlay on the tested TV. Prefer HLS in AVPlay; use HTML video for MP4-only streams or after HLS fallback. */
 export function SamsungPlaybackScreen(props: PlayerProps) {
   const { t } = useI18n()
-  const quality = props.initialQuality || getAvailableQualities(props.files)[0]
-  const selectedFile = props.files?.find(file => file.quality === quality)
+  const unsafeHevcModel = typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()
+  const safeFiles = props.files?.length ? filterSafeVideoFiles(props.files, unsafeHevcModel) : (props.files || [])
+  const routingFiles = safeFiles.length > 0 ? safeFiles : (props.files || [])
+  const quality = props.initialQuality || getAvailableQualities(routingFiles)[0]
+  const selectedFile = routingFiles.find(file => file.quality === quality)
+    || (routingFiles.length === 1 ? routingFiles[0] : undefined)
   const requestedType = props.streamingType?.trim().toLowerCase()
+  const isConfirmedHlsUrl = (u?: string) => Boolean(u && /\.m3u8(?:\?|$|#)/i.test(u))
   const mp4 = selectedFile?.url.http
-    || (/\.mp4(?:\?|$|#)/i.test(props.url) ? props.url : '')
+    || ((requestedType === 'http' || !isConfirmedHlsUrl(props.url)) ? props.url : '')
   let nativeHlsUrl = ''
   let nativeStreamingType = props.streamingType
+  let selectedFromClassicHlsField = false
   if (requestedType === 'http' && mp4) {
     // Explicit HTTP MP4 preference routes directly to HTML <video> without entering AVPlay.
     nativeHlsUrl = ''
@@ -35,6 +45,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     } else if (selectedFile.url.hls) {
       nativeHlsUrl = selectedFile.url.hls
       nativeStreamingType = 'hls'
+      selectedFromClassicHlsField = true
     } else if (selectedFile.url.hls4) {
       nativeHlsUrl = selectedFile.url.hls4
       nativeStreamingType = 'hls4'
@@ -42,7 +53,10 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       nativeHlsUrl = selectedFile.url.hls2
       nativeStreamingType = 'hls2'
     }
-  } else if (/\.m3u8(?:\?|$|#)/i.test(props.url)) {
+  } else if (
+    requestedType !== 'http' &&
+    (requestedType === 'hls' || requestedType === 'hls4' || requestedType === 'hls2' || isConfirmedHlsUrl(props.url))
+  ) {
     nativeHlsUrl = props.url
   }
   const [htmlMp4Fallback, setHtmlMp4Fallback] = useState<HtmlMp4FallbackRequest | null>(null)
@@ -56,7 +70,9 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   const effectiveFiles = restart.files || htmlMp4Fallback?.files || props.files
   const source = restart.url || htmlMp4Fallback?.url || mp4
   const position = restart.startTime ?? htmlMp4Fallback?.startTime ?? props.startTime ?? 0
-  const initialPaused = restart.count > 0 ? false : Boolean(htmlMp4Fallback?.paused ?? props.initialPaused)
+  const initialPaused = restart.count > 0
+    ? Boolean(restart.initialPaused)
+    : Boolean(htmlMp4Fallback?.paused ?? props.initialPaused)
 
   useEffect(() => {
     attempts.current = 0
@@ -64,11 +80,13 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     setRestart({ count: 0 })
   }, [props.url, props.mediaId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (props.isLive || !source || !usingHtmlMp4) return
     const video = document.querySelector('.player-video') as HTMLVideoElement | null
     if (!video) return
-    setBuffering(true)
+    const initiallyReadyPaused = video.paused && video.readyState >= 2
+    setBuffering(!initiallyReadyPaused)
+    if (initiallyReadyPaused) setScreensaver(true)
     let active = true
     let timer = 0
     let firstTime = false
@@ -77,6 +95,12 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     const hls = effectiveFiles?.find(file => file.quality === effectiveQuality)?.url.hls
     if (hls) void probeManifest(hls)
     const metadata = () => playerDiagnostic('html-metadata', { duration: Number.isFinite(video.duration) ? video.duration : 0 })
+    const readyWhilePaused = () => {
+      if (video.paused) {
+        setBuffering(false)
+        setScreensaver(true)
+      }
+    }
     const playing = () => { setBuffering(false); setScreensaver(false); playerDiagnostic('html-playing', { resume: video.currentTime }) }
     const pause = () => { setBuffering(false); setScreensaver(true) }
     const waiting = () => { setBuffering(true); playerDiagnostic('html-wait', { resume: video.currentTime }) }
@@ -92,6 +116,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       if (video.error?.code !== 2 || document.hidden || attempts.current >= 2 || timer) return
       attempts.current++
       const resume = video.currentTime > 0 ? video.currentTime : position
+      const wasPaused = video.paused
       const currentSource = video.currentSrc || source
       const currentFiles = effectiveFiles || []
       const selected = currentFiles.find(file => file.url.http === currentSource)?.quality || effectiveQuality
@@ -106,11 +131,28 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
         if (!active) return
         const url = files.find(file => file.quality === selected)?.url.http || currentSource
         playerDiagnostic('html-reconnect', { resume, attempt: attempts.current })
-        setRestart(previous => ({ count: previous.count + 1, url, startTime: resume, files, initialQuality: selected }))
+        setRestart(previous => ({
+          count: previous.count + 1,
+          url,
+          startTime: resume,
+          files,
+          initialQuality: selected,
+          initialPaused: wasPaused
+        }))
       }, attempts.current * 1500)
     }
     const hidden = () => { if (document.hidden) video.pause() }
-    const listeners = { loadedmetadata: metadata, playing, pause, waiting, timeupdate: time, error }
+    const listeners = {
+      loadedmetadata: metadata,
+      loadeddata: readyWhilePaused,
+      canplay: readyWhilePaused,
+      seeked: readyWhilePaused,
+      playing,
+      pause,
+      waiting,
+      timeupdate: time,
+      error
+    }
     for (const [name, handler] of Object.entries(listeners)) video.addEventListener(name, handler)
     document.addEventListener('visibilitychange', hidden)
     return () => {
@@ -146,10 +188,11 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     const effectiveVodEngine = props.vodEngine ?? localSettings.playerType
     const withAudio = withHlsAudioIndex(nativeHlsUrl, props.initialAudioIndex || 0)
     // Never append ?ac3default=1 when starting on MSE (Chromium 69 MediaSource rejects AC-3 in SourceBuffer).
-    // Only consider MSE when confirmed muxed classic HLS (selectedFile.url.hls or master-v1aN/index-v1-aN).
+    // Only route to MSE when confirmed muxed classic HLS (selectedFile.url.hls or explicit streamingType === 'hls').
+    // Never guess muxed classic HLS from filename alone (e.g. /hls4/master-v1a1.m3u8).
     const isConfirmedMuxedClassicHls = selectedFile
-      ? (nativeStreamingType === 'hls' && Boolean(selectedFile.url.hls))
-      : (nativeStreamingType !== 'hls4' && nativeStreamingType !== 'hls2' && hasHlsAudioSegment(withAudio))
+      ? selectedFromClassicHlsField
+      : (nativeStreamingType === 'hls' && isConfirmedHlsUrl(withAudio))
     const willStartInMse = effectiveVodEngine === 'builtin'
       && isConfirmedMuxedClassicHls
       && canUseVodMseHls(withAudio)

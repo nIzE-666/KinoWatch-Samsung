@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
-import { getLocalPlaybackProgress, saveLocalSettings } from '../../src/storage'
+import { getLocalPlaybackProgress, saveLocalSettings, trustCustomApiOrigin } from '../../src/storage'
 import {
   DEFAULT_API_BASE_URL,
   FAILOVER_PROBE_TIMEOUT_MS,
@@ -2984,6 +2984,7 @@ describe('kinopub API', () => {
     })
 
     it('fails over to backup mirror on non-JSON 403 or 5xx and remembers working host', async () => {
+      trustCustomApiOrigin('https://mirror.example.com/')
       saveLocalSettings({ apiBaseUrl: 'https://mirror.example.com/' })
       setLastGoodApiBase(DEFAULT_API_BASE_URL)
       expect(getApiBaseCandidates()).toEqual([DEFAULT_API_BASE_URL, 'https://mirror.example.com'])
@@ -3020,6 +3021,7 @@ describe('kinopub API', () => {
 
     it('uses fast 5000ms probe timeout to failover when active host hangs', async () => {
       vi.useFakeTimers()
+      trustCustomApiOrigin('https://backup.example.com')
       saveLocalSettings({ apiBaseUrl: 'https://backup.example.com' })
       setLastGoodApiBase(DEFAULT_API_BASE_URL)
 
@@ -3048,6 +3050,7 @@ describe('kinopub API', () => {
 
     it('gives the final candidate host the full request timeout instead of the shorter failover probe timeout', async () => {
       vi.useFakeTimers()
+      trustCustomApiOrigin('https://backup.example.com')
       saveLocalSettings({ apiBaseUrl: 'https://backup.example.com' })
       setLastGoodApiBase(DEFAULT_API_BASE_URL)
 

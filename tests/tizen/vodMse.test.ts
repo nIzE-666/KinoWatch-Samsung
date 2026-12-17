@@ -160,7 +160,11 @@ describe('SamsungVodMsePlayer', () => {
 
     hls.emit(Hls.Events.MANIFEST_PARSED)
     expect(events.onStage).toHaveBeenCalledWith('preparing')
+    video.currentTime = 245
     video.dispatch('canplay')
+    video.dispatch('playing')
+    video.currentTime = 245.5
+    video.dispatch('timeupdate')
 
     const media = await loadPromise
     expect(media).toEqual({ duration: 3600, tracks: [], live: false })
@@ -243,7 +247,11 @@ describe('SamsungVodMsePlayer', () => {
     expect(video.style.objectFit).toBe('contain')
 
     const loadPromise = player.load('https://cdn.test/hls/master-v1a1.m3u8', 10, false)
+    video.currentTime = 10
     video.dispatch('canplay')
+    video.dispatch('playing')
+    video.currentTime = 10.5
+    video.dispatch('timeupdate')
     await loadPromise
 
     const hls = mockHlsInstances[0]

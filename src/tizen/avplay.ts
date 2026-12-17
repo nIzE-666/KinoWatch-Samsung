@@ -50,6 +50,7 @@ export interface AVPlayApi {
 }
 export interface AVPlayLoadOptions {
   isLive?: boolean
+  confirmedHls?: boolean
   hardTimeoutMs?: number
   bufferForPlaySec?: number
   bufferForResumeSec?: number
@@ -239,9 +240,11 @@ export class SamsungAVPlayer {
       let setupMethod: string | undefined
       try {
         if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('InvalidURL')
-        if (/\.mp4(?:\?|$|#)/i.test(url)) {
+        const looksLikeMp4 = /\.mp4(?:\?|$|#)/i.test(url) || /[?&]format=mp4(?:&|$|#)/i.test(url)
+        const isHlsPlaylist = /\.m3u8(?:\?|$|#)/i.test(url)
+        if (looksLikeMp4 || (!options?.isLive && !options?.confirmedHls && !isHlsPlaylist)) {
           setupMethod = 'open'
-          const mp4Err = new Error('HTTP MP4 is unsupported in AVPlay')
+          const mp4Err = new Error('HTTP MP4 or unconfirmed non-HLS URL is unsupported in AVPlay')
           mp4Err.name = 'UnsupportedMp4Url'
           throw mp4Err
         }

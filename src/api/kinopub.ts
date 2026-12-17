@@ -2,6 +2,7 @@ import { isTizen } from '../platform/tizen'
 import {
   DEFAULT_API_BASES,
   getApiBaseUrl,
+  isTrustedApiBaseUrl,
   isTrustedDefaultApiBase,
   getAuthSessionGeneration,
   bumpAuthSessionGeneration,
@@ -39,9 +40,17 @@ let cachedLastGoodVal: string | null = null
 
 export function getLastGoodApiBase(): string | null {
   const raw = readStorage(LAST_GOOD_API_BASE_KEY)
-  if (raw === cachedLastGoodRaw) return cachedLastGoodVal
+  if (raw === cachedLastGoodRaw) {
+    if (cachedLastGoodVal && !isTrustedApiBaseUrl(cachedLastGoodVal)) {
+      removeStorage(LAST_GOOD_API_BASE_KEY)
+      cachedLastGoodRaw = null
+      cachedLastGoodVal = null
+      return null
+    }
+    return cachedLastGoodVal
+  }
   const normalized = normalizeApiBaseUrl(raw) || null
-  if (raw && !normalized) {
+  if (raw && (!normalized || !isTrustedApiBaseUrl(normalized))) {
     removeStorage(LAST_GOOD_API_BASE_KEY)
     cachedLastGoodRaw = null
     cachedLastGoodVal = null
@@ -54,7 +63,7 @@ export function getLastGoodApiBase(): string | null {
 
 export function setLastGoodApiBase(base: string | null): void {
   const normalized = base ? (normalizeApiBaseUrl(base) || null) : null
-  if (normalized) {
+  if (normalized && isTrustedApiBaseUrl(normalized)) {
     writeStorage(LAST_GOOD_API_BASE_KEY, normalized)
     cachedLastGoodRaw = normalized
     cachedLastGoodVal = normalized
@@ -73,7 +82,7 @@ export function resetApiBaseState(): void {
 
 export function getApiBaseCandidates(): string[] {
   const configured = normalizeApiBaseUrl(getLocalSettings().apiBaseUrl)
-  if (!configured || configured === DEFAULT_API_BASE_URL) {
+  if (!configured || configured === DEFAULT_API_BASE_URL || !isTrustedApiBaseUrl(configured)) {
     return [DEFAULT_API_BASE_URL]
   }
   const lastGood = getLastGoodApiBase()
@@ -344,9 +353,7 @@ export interface ItemDetails extends MovieItem {
     average: number
     total: number
   }
-  trailer?: {
-    url: string
-  }
+  trailer?: ItemTrailer
 }
 
 export interface Pagination {
@@ -1641,7 +1648,7 @@ export async function getItem(id: number): Promise<ItemDetails> {
         ? (item.seasons as Record<string, unknown>[]).map(normalizeSeasonEntry)
         : item.seasons,
       duration: item.duration,
-      trailer: item.trailer
+      trailer: item.trailer ? (extractTrailerFromRecord({ trailer: item.trailer }) || undefined) : undefined
     }
 
     if (isCurrent()) {
@@ -1730,19 +1737,28 @@ interface PendingMarkTimeEntry {
   resolvers: Array<{ resolve: () => void; reject: (err: unknown) => void }>
 }
 
+interface ActiveMarkTimeOp {
+  generation: number
+  controller: AbortController | null
+  settleWaiters: () => void
+}
+
 const pendingMarkTime = new Map<string, PendingMarkTimeEntry>()
-let markTimeDraining = false
-let activeMarkTimeAbort: AbortController | null = null
+const activeMarkTimeOps = new Set<ActiveMarkTimeOp>()
+let activeMarkTimeDrainGeneration: number | null = null
 
 /**
  * Invalidate pending and in-flight markTime operations on logout/account switch.
- * Resolves all pending promises cleanly so callers never hang or reject unhandled.
+ * Resolves both queued and active in-flight subscribers immediately and releases
+ * the queue processor so a subsequent account's markTime starts without blocking.
  */
 export function cancelPendingMarkTime(): void {
   bumpAuthSessionGeneration()
-  if (activeMarkTimeAbort) {
-    activeMarkTimeAbort.abort()
-    activeMarkTimeAbort = null
+  activeMarkTimeDrainGeneration = null
+  for (const op of Array.from(activeMarkTimeOps)) {
+    activeMarkTimeOps.delete(op)
+    try { op.controller?.abort() } catch { /* ignore */ }
+    op.settleWaiters()
   }
   for (const entry of pendingMarkTime.values()) {
     for (const waiter of entry.resolvers) {
@@ -1754,7 +1770,11 @@ export function cancelPendingMarkTime(): void {
 
 export const resetMarkTimeQueue = cancelPendingMarkTime
 
-async function sendMarkTime(params: MarkTimeParams, generation: number): Promise<void> {
+async function sendMarkTime(
+  params: MarkTimeParams,
+  generation: number,
+  controller: AbortController | null
+): Promise<void> {
   if (generation !== getAuthSessionGeneration()) return
   const searchParams = new URLSearchParams()
   searchParams.set('id', params.id.toString())
@@ -1762,55 +1782,82 @@ async function sendMarkTime(params: MarkTimeParams, generation: number): Promise
   if (params.video !== undefined) searchParams.set('video', params.video.toString())
   if (params.season !== undefined) searchParams.set('season', params.season.toString())
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-  activeMarkTimeAbort = controller
-  try {
-    const response = await authFetch(
-      `/v1/watching/marktime?${searchParams}`,
-      {
-        ...(controller ? { signal: controller.signal } : {}),
-        allowFailoverRetry: false
-      },
-      20000,
-      false,
-      generation
-    )
-    if (!response.ok) {
-      throw new ApiError('Failed to mark playback time', response.status)
-    }
-  } finally {
-    if (activeMarkTimeAbort === controller) {
-      activeMarkTimeAbort = null
-    }
+  const response = await authFetch(
+    `/v1/watching/marktime?${searchParams}`,
+    {
+      ...(controller ? { signal: controller.signal } : {}),
+      allowFailoverRetry: false
+    },
+    20000,
+    false,
+    generation
+  )
+  if (generation !== getAuthSessionGeneration()) return
+  if (!response.ok) {
+    throw new ApiError('Failed to mark playback time', response.status)
   }
 }
 
-async function drainMarkTimeQueue(): Promise<void> {
-  if (markTimeDraining) return
-  markTimeDraining = true
+function nextPendingMarkTimeForGeneration(generation: number): [string, PendingMarkTimeEntry] | null {
+  for (const pair of pendingMarkTime.entries()) {
+    if (pair[1].generation === generation) return pair
+  }
+  return null
+}
+
+async function drainMarkTimeQueue(drainGeneration: number): Promise<void> {
+  if (activeMarkTimeDrainGeneration === drainGeneration) return
+  if (drainGeneration !== getAuthSessionGeneration()) return
+  activeMarkTimeDrainGeneration = drainGeneration
   try {
-    while (pendingMarkTime.size > 0) {
-      const next = pendingMarkTime.entries().next().value as [string, PendingMarkTimeEntry] | undefined
+    while (drainGeneration === getAuthSessionGeneration()) {
+      const next = nextPendingMarkTimeForGeneration(drainGeneration)
       if (!next) break
       const [key, entry] = next
       pendingMarkTime.delete(key)
-      if (entry.generation !== getAuthSessionGeneration()) {
+
+      let settled = false
+      const resolveAll = () => {
+        if (settled) return
+        settled = true
         for (const waiter of entry.resolvers) waiter.resolve()
+      }
+      const rejectAll = (err: unknown) => {
+        if (settled) return
+        settled = true
+        for (const waiter of entry.resolvers) waiter.reject(err)
+      }
+
+      if (entry.generation !== getAuthSessionGeneration()) {
+        resolveAll()
         continue
       }
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+      const op: ActiveMarkTimeOp = {
+        generation: drainGeneration,
+        controller,
+        settleWaiters: resolveAll
+      }
+      activeMarkTimeOps.add(op)
       try {
-        await sendMarkTime(entry.params, entry.generation)
-        for (const waiter of entry.resolvers) waiter.resolve()
+        await sendMarkTime(entry.params, entry.generation, controller)
+        resolveAll()
       } catch (err) {
         if (entry.generation !== getAuthSessionGeneration()) {
-          for (const waiter of entry.resolvers) waiter.resolve()
+          resolveAll()
         } else {
-          for (const waiter of entry.resolvers) waiter.reject(err)
+          rejectAll(err)
         }
+      } finally {
+        activeMarkTimeOps.delete(op)
       }
     }
   } finally {
-    markTimeDraining = false
+    // Never let a superseded generation's late completion clear the new session's drain flag.
+    if (activeMarkTimeDrainGeneration === drainGeneration) {
+      activeMarkTimeDrainGeneration = null
+    }
   }
 }
 
@@ -1835,7 +1882,7 @@ export function markTime(params: MarkTimeParams): Promise<void> {
     } else {
       pendingMarkTime.set(key, { params, generation, resolvers: [{ resolve, reject }] })
     }
-    void drainMarkTimeQueue()
+    void drainMarkTimeQueue(generation)
   })
 }
 
@@ -2611,10 +2658,35 @@ export async function voteItem(itemId: number, like: boolean): Promise<VoteResul
   }
 }
 
+export type TrailerStreamType = 'hls' | 'hls4' | 'hls2' | 'http'
+
 export interface ItemTrailer {
   id?: number
   url: string
+  streamType?: TrailerStreamType
   files?: VideoFile[]
+}
+
+function pickUrlWithType(urls: VideoFile['url']): { url: string; streamType: TrailerStreamType } | null {
+  const hls = normalizeChannelUrl(urls.hls)
+  if (hls) return { url: hls, streamType: 'hls' }
+  const hls4 = normalizeChannelUrl(urls.hls4)
+  if (hls4) return { url: hls4, streamType: 'hls4' }
+  const hls2 = normalizeChannelUrl(urls.hls2)
+  if (hls2) return { url: hls2, streamType: 'hls2' }
+  const http = normalizeChannelUrl(urls.http)
+  if (http) return { url: http, streamType: 'http' }
+  return null
+}
+
+function matchUrlTypeInFiles(url: string, files: VideoFile[]): TrailerStreamType | undefined {
+  for (const file of files) {
+    if (normalizeChannelUrl(file.url.hls) === url) return 'hls'
+    if (normalizeChannelUrl(file.url.hls4) === url) return 'hls4'
+    if (normalizeChannelUrl(file.url.hls2) === url) return 'hls2'
+    if (normalizeChannelUrl(file.url.http) === url) return 'http'
+  }
+  return undefined
 }
 
 function extractTrailerFromRecord(raw: unknown): ItemTrailer | null {
@@ -2636,20 +2708,49 @@ function extractTrailerFromRecord(raw: unknown): ItemTrailer | null {
   const rawFiles = Array.isArray(nested.files)
     ? (nested.files as Record<string, unknown>[]).map(normalizeVideoFile)
     : []
-  let url = normalizeChannelUrl(nested.url) || normalizeChannelUrl(nested.file)
-  if (!url && rawFiles.length > 0) {
-    const first = rawFiles[0].url
-    url = normalizeChannelUrl(first.hls4)
-      || normalizeChannelUrl(first.hls)
-      || normalizeChannelUrl(first.hls2)
-      || normalizeChannelUrl(first.http)
+
+  let url: string | undefined
+  let streamType: TrailerStreamType | undefined
+  let files = rawFiles
+
+  if (nested.url && typeof nested.url === 'object' && !Array.isArray(nested.url)) {
+    const urlObj = normalizeVideoFile({ quality: 'trailer', url: nested.url })
+    const picked = pickUrlWithType(urlObj.url)
+    if (picked) {
+      url = picked.url
+      streamType = picked.streamType
+      if (files.length === 0) files = [urlObj]
+    }
+  } else {
+    url = normalizeChannelUrl(nested.url) || normalizeChannelUrl(nested.file)
+    if (url) {
+      streamType = matchUrlTypeInFiles(url, files)
+      if (!streamType && !/\.m3u8(?:\?|$|#)/i.test(url)) {
+        streamType = 'http'
+      }
+    }
+  }
+
+  if (!url && files.length > 0) {
+    for (const file of files) {
+      const picked = pickUrlWithType(file.url)
+      if (picked) {
+        url = picked.url
+        streamType = picked.streamType
+        break
+      }
+    }
   }
   if (!url) return null
+  if (files.length === 0 && streamType) {
+    files = [{ quality: 'trailer', url: { [streamType]: url } }]
+  }
   const rawId = Number(nested.id)
   return {
     ...(Number.isFinite(rawId) && rawId > 0 ? { id: rawId } : {}),
     url,
-    ...(rawFiles.length > 0 ? { files: rawFiles } : {})
+    ...(streamType ? { streamType } : {}),
+    ...(files.length > 0 ? { files } : {})
   }
 }
 

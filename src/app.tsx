@@ -518,7 +518,11 @@ export function App() {
     setState(prev => ({ ...prev, player: null, playerPreparing: false }))
   }, [])
 
-  const handlePlayTrailer = useCallback((url: string, title: string) => {
+  const handlePlayTrailer = useCallback((
+    url: string,
+    title: string,
+    options?: { files?: VideoFile[]; streamingType?: string }
+  ) => {
     const requestId = ++playRequestIdRef.current
     const playAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     // Show the same preparing spinner as VOD so pointer clicks feel acknowledged
@@ -535,7 +539,8 @@ export function App() {
           title,
           audios: [],
           subtitles: [],
-          files: [],
+          files: options?.files || [],
+          ...(options?.streamingType ? { streamingType: options.streamingType } : {}),
           itemId: 0,
           video: 1,
           startTime: 0,

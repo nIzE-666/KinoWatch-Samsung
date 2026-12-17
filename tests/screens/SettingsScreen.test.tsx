@@ -33,7 +33,9 @@ vi.mock('../../src/storage', () => ({
       return undefined
     }
   },
-  isTrustedDefaultApiBase: (raw?: string | null) => raw?.trim().replace(/\/+$/, '') === 'https://api.service-kp.com'
+  isTrustedDefaultApiBase: (raw?: string | null) => raw?.trim().replace(/\/+$/, '') === 'https://api.service-kp.com',
+  trustCustomApiOrigin: vi.fn(),
+  revokeTrustedCustomApiOrigin: vi.fn()
 }))
 
 vi.mock('../../src/preferredDefaults', () => ({

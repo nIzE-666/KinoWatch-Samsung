@@ -2,6 +2,7 @@ import { isTizen } from './platform/tizen'
 
 const STORAGE_KEY = 'kpuppy_tokens'
 const SETTINGS_KEY = 'kpuppy_settings'
+const TRUSTED_API_ORIGIN_KEY = 'kpuppy_trusted_api_origin'
 const RETURN_TO_KEY = 'kpuppy_return_to'
 const CONTENT_TYPES_KEY = 'kpuppy_content_types'
 
@@ -105,8 +106,54 @@ export function isTrustedDefaultApiBase(url?: string | null): boolean {
   return (DEFAULT_API_BASES as readonly string[]).includes(normalized)
 }
 
+export function getApiBaseOrigin(url?: string | null): string | null {
+  const normalized = normalizeApiBaseUrl(url)
+  if (!normalized) return null
+  try {
+    return new URL(normalized).origin
+  } catch {
+    return null
+  }
+}
+
+export function getTrustedCustomApiOrigin(): string | null {
+  const raw = readStorage(TRUSTED_API_ORIGIN_KEY)
+  if (!raw) return null
+  const normalized = normalizeApiBaseUrl(raw)
+  const origin = normalized ? getApiBaseOrigin(normalized) : null
+  if (!origin || origin !== normalized || isTrustedDefaultApiBase(origin)) {
+    removeStorage(TRUSTED_API_ORIGIN_KEY)
+    return null
+  }
+  return origin
+}
+
+export function trustCustomApiOrigin(url?: string | null): string | null {
+  const origin = getApiBaseOrigin(url)
+  if (!origin || isTrustedDefaultApiBase(origin)) {
+    removeStorage(TRUSTED_API_ORIGIN_KEY)
+    return null
+  }
+  writeStorage(TRUSTED_API_ORIGIN_KEY, origin)
+  return origin
+}
+
+export function revokeTrustedCustomApiOrigin(): void {
+  removeStorage(TRUSTED_API_ORIGIN_KEY)
+}
+
+export function isTrustedApiBaseUrl(url?: string | null): boolean {
+  const normalized = normalizeApiBaseUrl(url)
+  if (!normalized) return false
+  if (isTrustedDefaultApiBase(normalized)) return true
+  const origin = getApiBaseOrigin(normalized)
+  const trusted = getTrustedCustomApiOrigin()
+  return Boolean(origin && trusted && origin === trusted)
+}
+
 export function getApiBaseUrl(): string | undefined {
-  return getLocalSettings().apiBaseUrl
+  const configured = getLocalSettings().apiBaseUrl
+  return isTrustedApiBaseUrl(configured) ? configured : undefined
 }
 
 const DEFAULT_SETTINGS: LocalSettings = {
@@ -206,6 +253,11 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): void {
   const next: LocalSettings = { ...current, ...settings }
   if ('apiBaseUrl' in settings) {
     const normalized = normalizeApiBaseUrl(settings.apiBaseUrl)
+    const trustedOrigin = getTrustedCustomApiOrigin()
+    const nextOrigin = normalized ? getApiBaseOrigin(normalized) : null
+    if (!nextOrigin || isTrustedDefaultApiBase(nextOrigin) || (trustedOrigin && trustedOrigin !== nextOrigin)) {
+      revokeTrustedCustomApiOrigin()
+    }
     if (normalized) {
       next.apiBaseUrl = normalized
     } else {

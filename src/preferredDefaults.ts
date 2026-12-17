@@ -8,6 +8,7 @@ export { isHevcMain10UnsafeModel, isUnsafeHevcMain10File }
 const DEVICE_DEFAULTS_KEY = 'kpuppy_device_defaults_applied'
 const LEGACY_TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls4_defaults_applied'
 const TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls_defaults_applied_v2'
+const TIZEN_TU7000_HEVC_GUARD_KEY = 'kinowatch_tizen_tu7000_hevc_guard_v3'
 const TIZEN_HEVC_OVERRIDE_KEY = 'kinowatch_tizen_hevc_user_override'
 const defaultsKey = () => isTizen() ? TIZEN_DEFAULTS_KEY : DEVICE_DEFAULTS_KEY
 let defaultsPending: Promise<void> | null = null
@@ -70,7 +71,11 @@ export function buildPreferredDeviceSettings(settings: DeviceSettings): Record<s
 export function hasAppliedDeviceDefaults(): boolean {
   // If storage is broken, skip re-applying defaults every launch.
   try {
-    return localStorage.getItem(defaultsKey()) === '1'
+    if (localStorage.getItem(defaultsKey()) !== '1') return false
+    if (isTizen() && isHevcMain10UnsafeModel() && !hasHevcUserOverride()) {
+      return localStorage.getItem(TIZEN_TU7000_HEVC_GUARD_KEY) === '1'
+    }
+    return true
   } catch {
     return true
   }
@@ -78,12 +83,16 @@ export function hasAppliedDeviceDefaults(): boolean {
 
 export function markDeviceDefaultsApplied(): void {
   writeStorage(defaultsKey(), '1')
+  if (isTizen() && isHevcMain10UnsafeModel()) {
+    writeStorage(TIZEN_TU7000_HEVC_GUARD_KEY, '1')
+  }
 }
 
 export function clearDeviceDefaultsApplied(): void {
   removeStorage(defaultsKey())
   if (isTizen()) {
     removeStorage(LEGACY_TIZEN_DEFAULTS_KEY)
+    removeStorage(TIZEN_TU7000_HEVC_GUARD_KEY)
     removeStorage(TIZEN_HEVC_OVERRIDE_KEY)
   }
 }
@@ -93,6 +102,21 @@ export async function applyPreferredDeviceDefaults(force = false): Promise<void>
   if (!force && hasAppliedDeviceDefaults()) return
 
   const deviceInfo = await getDeviceInfo()
+  if (isTizen() && !force && readStorage(TIZEN_DEFAULTS_KEY) === '1') {
+    // One-time v3 TU7000 HEVC/HDR guard for installs already marked v2=1:
+    // disable only HEVC/HDR unless the user explicitly opted in, preserving 4K, server, and streamingType.
+    if (isHevcMain10UnsafeModel() && !hasHevcUserOverride() && readStorage(TIZEN_TU7000_HEVC_GUARD_KEY) !== '1') {
+      const patch: UpdateSettingsParams = {}
+      if (deviceInfo.settings.supportHevc === 1) patch.supportHevc = 0
+      if (deviceInfo.settings.supportHdr === 1) patch.supportHdr = 0
+      if (Object.keys(patch).length > 0) {
+        await updateDeviceSettings(deviceInfo.id, patch)
+      }
+      writeStorage(TIZEN_TU7000_HEVC_GUARD_KEY, '1')
+    }
+    return
+  }
+
   if (isTizen() && !force && readStorage(LEGACY_TIZEN_DEFAULTS_KEY) === '1') {
     // Non-destructive v1 -> v2 migration: move streamingType off legacy HLS4
     // to classic HLS, and on known TU7000 hardware enforce AVC profile unless

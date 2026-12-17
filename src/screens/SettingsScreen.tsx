@@ -18,8 +18,10 @@ import {
   getLocalSettings,
   isTrustedDefaultApiBase,
   normalizeApiBaseUrl,
+  revokeTrustedCustomApiOrigin,
   sanitizeHiddenMenuItems,
   saveLocalSettings,
+  trustCustomApiOrigin,
   VideoQuality,
   PlayerType
 } from '../storage'
@@ -289,6 +291,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       : undefined
     if (!normalized) {
       if (apiBaseUrl && typeof normalizeApiBaseUrl === 'function' && !normalizeApiBaseUrl(apiBaseUrl)) {
+        if (typeof revokeTrustedCustomApiOrigin === 'function') revokeTrustedCustomApiOrigin()
         saveLocalSettings({ apiBaseUrl: undefined })
         if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(null)
         setApiBaseUrl(undefined)
@@ -313,6 +316,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setMirrorFocusIndex(1)
       return
     }
+    if (isDefaultTrusted) {
+      if (typeof revokeTrustedCustomApiOrigin === 'function') revokeTrustedCustomApiOrigin()
+    } else if (typeof trustCustomApiOrigin === 'function') {
+      trustCustomApiOrigin(normalized)
+    }
     saveLocalSettings({ apiBaseUrl: normalized })
     if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(normalized)
     invalidateCache()
@@ -322,6 +330,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [apiBaseUrl, mirrorDraft, mirrorPendingConfirm, t.apiMirrorInvalid, t.apiMirrorSaved, closeMirrorModal])
 
   const handleResetMirror = useCallback(() => {
+    if (typeof revokeTrustedCustomApiOrigin === 'function') revokeTrustedCustomApiOrigin()
     saveLocalSettings({ apiBaseUrl: undefined })
     if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(null)
     invalidateCache()

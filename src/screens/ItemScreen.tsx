@@ -13,9 +13,11 @@ import {
   voteItem,
   getItemTrailer,
   ItemDetails as ItemDetailsType,
+  ItemTrailer,
   ItemComment,
   MovieItem,
-  BookmarkFolder
+  BookmarkFolder,
+  VideoFile
 } from '../api/kinopub'
 import { getLocalSettings } from '../storage'
 import { useDecodedImage, useEventListener, useKeyboardNavigation, useWheelScroll, useGridLayout, createGridNavigationHandlers } from '../hooks'
@@ -43,7 +45,7 @@ interface ItemScreenProps {
   preview?: MovieItem | null
   onBack: () => void
   onPlay: (itemId: number, season?: number, episode?: number, options?: PlayOptions) => void
-  onPlayTrailer: (url: string, title: string) => void
+  onPlayTrailer: (url: string, title: string, options?: { files?: VideoFile[]; streamingType?: string }) => void
   onSelectSeries: (seriesId: number) => void
   onSelectItem: (itemId: number, preview?: MovieItem) => void
   onSelectGenre?: (genreId: number, itemType: string) => void
@@ -228,7 +230,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
   const [showEpisodeSchedule, setShowEpisodeSchedule] = useState<boolean>(() => getLocalSettings().showEpisodeSchedule !== false)
   const [nextUpcomingEpisode, setNextUpcomingEpisode] = useState<UpcomingEpisodeInfo | null>(null)
-  const [fallbackTrailerUrl, setFallbackTrailerUrl] = useState<string | null>(null)
+  const [fallbackTrailer, setFallbackTrailer] = useState<ItemTrailer | null>(null)
   const [showCommentsModal, setShowCommentsModal] = useState(false)
   const [comments, setComments] = useState<ItemComment[]>([])
   const [commentsLoading, setCommentsLoading] = useState(false)
@@ -430,7 +432,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         if (!data.trailer?.url && typeof getItemTrailer === 'function') {
           getItemTrailer(itemId, data.sid).then(trailer => {
             if (!cancelled && trailer?.url) {
-              setFallbackTrailerUrl(trailer.url)
+              setFallbackTrailer(trailer)
             }
           }).catch(() => {
             // Optional fallback endpoint; keep card clean when unavailable.
@@ -663,7 +665,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     commentsRequestSeqRef.current += 1
     window.clearTimeout(feedbackTimerRef.current)
     feedbackTimerRef.current = 0
-    setFallbackTrailerUrl(null)
+    setFallbackTrailer(null)
     setShowCommentsModal(false)
     setComments([])
     setCommentsLoading(false)
@@ -696,7 +698,20 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     }
   }, [loadedItemId, itemHasSeasons, itemImdbId, showEpisodeSchedule])
 
-  const resolvedTrailerUrl = item?.trailer?.url || fallbackTrailerUrl
+  const resolvedTrailer = item?.trailer?.url ? item.trailer : fallbackTrailer
+  const resolvedTrailerUrl = resolvedTrailer?.url || null
+  const triggerTrailerPlayback = useCallback((trailerTitle: string) => {
+    if (!resolvedTrailer?.url) return
+    const hasMeta = Boolean(resolvedTrailer.streamType || (resolvedTrailer.files && resolvedTrailer.files.length > 0))
+    if (hasMeta) {
+      onPlayTrailer(resolvedTrailer.url, trailerTitle, {
+        ...(resolvedTrailer.files ? { files: resolvedTrailer.files } : {}),
+        ...(resolvedTrailer.streamType ? { streamingType: resolvedTrailer.streamType } : {})
+      })
+    } else {
+      onPlayTrailer(resolvedTrailer.url, trailerTitle)
+    }
+  }, [onPlayTrailer, resolvedTrailer])
   const canPickRandomEpisode = useMemo(
     () => Boolean(item?.seasons?.length && countPlayableEpisodes(item.seasons) >= 2),
     [item?.seasons]
@@ -1076,7 +1091,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         } else if (focusArea === 'watchlist') {
           handleOpenFolderDialog()
         } else if (focusArea === 'trailer' && resolvedTrailerUrl && item) {
-          onPlayTrailer(resolvedTrailerUrl, `${item.title} - ${t.trailer}`)
+          triggerTrailerPlayback(`${item.title} - ${t.trailer}`)
         } else if (focusArea === 'comments') {
           openCommentsModal()
         } else if (focusArea === 'voteUp') {
@@ -1089,7 +1104,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       },
       onYellow: handleOpenFolderDialog
     }
-  }, [item, preview, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, showFolderDialog, folders, folderFocusIndex, onPlayTrailer, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
+  }, [item, preview, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, showFolderDialog, folders, folderFocusIndex, triggerTrailerPlayback, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -1421,7 +1436,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                     onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'trailer' })}
                     onClick={() => {
                       if (resolvedTrailerUrl) {
-                        onPlayTrailer(resolvedTrailerUrl, `${shell.title} - ${t.trailer}`)
+                        triggerTrailerPlayback(`${shell.title} - ${t.trailer}`)
                       }
                     }}
                   >

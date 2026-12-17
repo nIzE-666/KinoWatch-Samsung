@@ -175,7 +175,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const lastMediaTimeRef = useRef(-1)
   const healthyMediaSecRef = useRef(0)
   const healthyConfirmedRef = useRef(false)
-  const mseReleasedAtRef = useRef(0)
+  const playbackClockStartedRef = useRef(false)
+  const needsClockBaselineRef = useRef(true)
+  const decoderReleasePendingRef = useRef(false)
+  const decoderReleaseUntilRef = useRef(0)
   const errorRef = useRef<string | null>(null)
   errorRef.current = error
   const wasHiddenRef = useRef(false)
@@ -226,7 +229,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       try { video.load() } catch { /* ignore */ }
     }
     if (hadActiveMse) {
-      mseReleasedAtRef.current = Date.now()
+      decoderReleasePendingRef.current = true
+      decoderReleaseUntilRef.current = Date.now() + ENGINE_SETTLE_MS
     }
   }, [])
 
@@ -248,6 +252,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     playingRef.current = false
     healthyMediaSecRef.current = 0
     healthyConfirmedRef.current = false
+    playbackClockStartedRef.current = false
+    needsClockBaselineRef.current = true
     streamPhaseRef.current = 'idle'
     phaseStartedAtRef.current = Date.now()
     setIsPlaying(false)
@@ -285,10 +291,23 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           finish(false)
           return
         }
+        const remainingMs = Math.max(0, decoderReleaseUntilRef.current - Date.now())
+        if (remainingMs <= 0) {
+          decoderReleasePendingRef.current = false
+          decoderReleaseUntilRef.current = 0
+          finish(true)
+          return
+        }
         transitionTimerRef.current = window.setTimeout(() => {
           transitionTimerRef.current = 0
-          finish(seq === sessionSeqRef.current && mountedRef.current && !document.hidden)
-        }, ENGINE_SETTLE_MS)
+          if (seq === sessionSeqRef.current && mountedRef.current && !document.hidden) {
+            decoderReleasePendingRef.current = false
+            decoderReleaseUntilRef.current = 0
+            finish(true)
+          } else {
+            finish(false)
+          }
+        }, remainingMs)
       }
 
       if (typeof window.requestAnimationFrame === 'function') {
@@ -309,16 +328,30 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   ) => {
     if (seq !== sessionSeqRef.current || !mountedRef.current) return
     if (!Number.isFinite(seconds) || seconds < 0) return
+    if (pausedRef.current) return
     const now = Date.now()
 
-    if (lastMediaTimeRef.current < 0) {
+    // First tick after startup, buffering, or pause establishes the fresh baseline
+    // without crediting time across the gap (prevents a single PTS jump from marking MSE healthy).
+    if (needsClockBaselineRef.current || lastMediaTimeRef.current < 0) {
+      const movedFromPrior = lastMediaTimeRef.current >= 0 && Math.abs(seconds - lastMediaTimeRef.current) > 0.05
       lastMediaTimeRef.current = seconds
-      lastClockAdvanceAtRef.current = now
+      if (movedFromPrior || !playbackClockStartedRef.current) {
+        lastClockAdvanceAtRef.current = now
+        playbackClockStartedRef.current = true
+      }
+      needsClockBaselineRef.current = false
+      healthyMediaSecRef.current = 0
+      if (bufferingRef.current && movedFromPrior) {
+        bufferingRef.current = false
+        setBuffering(false)
+      }
       return
     }
     if (seconds < lastMediaTimeRef.current - 0.5) {
       lastMediaTimeRef.current = seconds
       lastClockAdvanceAtRef.current = now
+      healthyMediaSecRef.current = 0
       return
     }
     if (seconds <= lastMediaTimeRef.current + 0.05) return
@@ -327,8 +360,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     const wallDeltaSec = Math.max(0, (now - lastClockAdvanceAtRef.current) / 1000)
     lastMediaTimeRef.current = seconds
     lastClockAdvanceAtRef.current = now
-
-    if (pausedRef.current) return
+    playbackClockStartedRef.current = true
 
     if (bufferingRef.current) {
       bufferingRef.current = false
@@ -347,7 +379,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
 
     // Require genuine continuous media advancement bounded by elapsed wall clock
-    // so live-edge PTS jumps or frozen frames never prematurely reset backoff.
+    // since the previous continuous playback tick.
     const creditedSec = Math.min(mediaDeltaSec, wallDeltaSec + 0.25)
     healthyMediaSecRef.current += creditedSec
     if (!healthyConfirmedRef.current && healthyMediaSecRef.current >= HEALTHY_RESET_MS / 1000) {
@@ -468,10 +500,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       forbiddenLevelsRef.current.clear()
     }
 
-    const switchingFromActiveMse = Boolean(hlsRef.current || hlsCleanupRef.current)
-      || (mseReleasedAtRef.current > 0 && Date.now() - mseReleasedAtRef.current < 100)
-
     // Strict HW-decoder serialization: always fully tear down any active engine first.
+    // teardownAll -> teardownMse arms decoderReleasePendingRef when active MSE is closed.
     teardownAll()
 
     if (!options?.preservePaused) {
@@ -485,6 +515,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     lastMediaTimeRef.current = -1
     healthyMediaSecRef.current = 0
     healthyConfirmedRef.current = false
+    playbackClockStartedRef.current = false
+    needsClockBaselineRef.current = true
     setError(null)
     setBuffering(!pausedRef.current)
     setBufferPercent(0)
@@ -553,7 +585,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         return
       }
 
-      mseReleasedAtRef.current = 0
+      decoderReleasePendingRef.current = false
+      decoderReleaseUntilRef.current = 0
       streamPhaseRef.current = 'prepare'
       phaseStartedAtRef.current = Date.now()
       bufferingRef.current = !pausedRef.current
@@ -610,13 +643,22 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           return
         }
         const now = Date.now()
+        const wasBuffering = bufferingRef.current
         playingRef.current = true
         bufferingRef.current = false
         streamPhaseRef.current = 'playback'
         phaseStartedAtRef.current = now
-        lastClockAdvanceAtRef.current = now
-        if (lastMediaTimeRef.current < 0 && Number.isFinite(video.currentTime) && video.currentTime >= 0) {
-          lastMediaTimeRef.current = video.currentTime
+        // Only initialize stall deadline on the very first playing transition of this stream;
+        // repeated waiting/playing pairs with frozen currentTime must NOT reset stall elapsed time.
+        if (!playbackClockStartedRef.current) {
+          playbackClockStartedRef.current = true
+          lastClockAdvanceAtRef.current = now
+          if (Number.isFinite(video.currentTime) && video.currentTime >= 0) {
+            lastMediaTimeRef.current = video.currentTime
+          }
+          needsClockBaselineRef.current = false
+        } else if (wasBuffering) {
+          needsClockBaselineRef.current = true
         }
         setIsPlaying(true)
         setBuffering(false)
@@ -633,6 +675,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           setBuffering(true)
         }
         healthyMediaSecRef.current = 0
+        needsClockBaselineRef.current = true
         if (recoverLiveEdge(video)) {
           hls.startLoad()
         }
@@ -784,9 +827,9 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       return
     }
 
-    // Single cancellable HW-decoder settle wait only when transitioning from active MSE -> AVPlay.
-    if (switchingFromActiveMse) {
-      mseReleasedAtRef.current = 0
+    // Single cancellable HW-decoder settle wait whenever MSE was torn down and has not
+    // yet finished its rAF + 50ms release window (survives cancelled intermediate retries).
+    if (decoderReleasePendingRef.current) {
       const settled = await waitForDecoderRelease(seq)
       if (!settled || seq !== sessionSeqRef.current || !mountedRef.current) return
     }
@@ -813,6 +856,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
             bufferingSinceRef.current = Date.now()
           }
           healthyMediaSecRef.current = 0
+          needsClockBaselineRef.current = true
         }
         bufferingRef.current = busy
         setBuffering(busy)
@@ -829,13 +873,19 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           setScreensaver(true)
           return
         }
+        const wasBuffering = bufferingRef.current
         playingRef.current = value
         setIsPlaying(value)
         if (value) {
           const now = Date.now()
           streamPhaseRef.current = 'playback'
           phaseStartedAtRef.current = now
-          lastClockAdvanceAtRef.current = now
+          if (!playbackClockStartedRef.current) {
+            playbackClockStartedRef.current = true
+            lastClockAdvanceAtRef.current = now
+          } else if (wasBuffering) {
+            needsClockBaselineRef.current = true
+          }
           setNotice(null)
           setError(null)
           setScreensaver(false)
@@ -961,7 +1011,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         return
       }
       const stalledBuffering = bufferingRef.current && (now - bufferingSinceRef.current >= STALL_WATCHDOG_MS)
-      const stalledClock = playingRef.current && !bufferingRef.current && (now - lastClockAdvanceAtRef.current >= STALL_WATCHDOG_MS)
+      const stalledClock = (playingRef.current || bufferingRef.current)
+        && (now - lastClockAdvanceAtRef.current >= STALL_WATCHDOG_MS)
       if (stalledBuffering || stalledClock) {
         handleEngineFailure(sessionSeqRef.current, 'LiveStallTimeout', {
           forceRefresh: reconnectAttemptsRef.current >= 1,
@@ -980,7 +1031,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         sessionSeqRef.current += 1
         window.clearTimeout(zapTimerRef.current)
         zapTimerRef.current = 0
-        if (pendingZapRef.current) {
+        if (pendingZapRef.current || displayIndexRef.current !== committedIndexRef.current) {
           pendingZapRef.current = null
           displayIndexRef.current = committedIndexRef.current
           setDisplayIndex(committedIndexRef.current)
@@ -1052,11 +1103,6 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       pendingZapRef.current = null
       bannedLevelsRef.current.clear()
       forbiddenLevelsRef.current.clear()
-      committedChannelRef.current = next
-      committedIndexRef.current = index
-      displayIndexRef.current = index
-      setDisplayChannel(next)
-      setDisplayIndex(index)
       setError(null)
       setNotice(null)
 
@@ -1065,12 +1111,22 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       teardownAll()
 
       if (!channel.url) {
+        // Keep committedChannelRef/committedIndexRef synced with the last valid parent channel
+        // so hidden/visible never diverges from parent's channel selection.
+        displayIndexRef.current = index
+        setDisplayChannel(next)
+        setDisplayIndex(index)
         bufferingRef.current = false
         setBuffering(false)
         setError(tRef.current.liveChannelUnavailable)
         setVisible(true)
         return
       }
+      committedChannelRef.current = next
+      committedIndexRef.current = index
+      displayIndexRef.current = index
+      setDisplayChannel(next)
+      setDisplayIndex(index)
       if (latestProps.current.onSelectChannel) {
         const sameExternalTarget = latestProps.current.url === channel.url
           && latestProps.current.channelId === channel.id
@@ -1158,6 +1214,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     playingRef.current = false
     bufferingRef.current = false
     healthyMediaSecRef.current = 0
+    needsClockBaselineRef.current = true
     setIsPlaying(false)
     setBuffering(false)
     setVisible(true)
@@ -1190,7 +1247,9 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
     const now = Date.now()
     lastClockAdvanceAtRef.current = now
+    bufferingSinceRef.current = now
     phaseStartedAtRef.current = now
+    needsClockBaselineRef.current = true
     setScreensaver(false)
     if (engineRef.current === 'mse') {
       videoRef.current?.play().catch(() => {})
