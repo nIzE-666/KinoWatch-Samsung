@@ -1,12 +1,28 @@
-import { getDeviceInfo, updateDeviceSettings, DeviceSettings, SelectOption } from './api/kinopub'
+import { getDeviceInfo, updateDeviceSettings, DeviceSettings, SelectOption, type UpdateSettingsParams } from './api/kinopub'
 import { readStorage, writeStorage, removeStorage } from './storage'
-import { isTizen } from './platform/tizen'
+import { isTizen, isHevcMain10UnsafeModel } from './platform/tizen'
+import { isUnsafeHevcMain10File } from './platform/media'
+
+export { isHevcMain10UnsafeModel, isUnsafeHevcMain10File }
 
 const DEVICE_DEFAULTS_KEY = 'kpuppy_device_defaults_applied'
 const LEGACY_TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls4_defaults_applied'
 const TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls_defaults_applied_v2'
+const TIZEN_HEVC_OVERRIDE_KEY = 'kinowatch_tizen_hevc_user_override'
 const defaultsKey = () => isTizen() ? TIZEN_DEFAULTS_KEY : DEVICE_DEFAULTS_KEY
 let defaultsPending: Promise<void> | null = null
+
+export function hasHevcUserOverride(): boolean {
+  return readStorage(TIZEN_HEVC_OVERRIDE_KEY) === '1'
+}
+
+export function setHevcUserOverride(enabled: boolean): void {
+  if (enabled) {
+    writeStorage(TIZEN_HEVC_OVERRIDE_KEY, '1')
+  } else {
+    removeStorage(TIZEN_HEVC_OVERRIDE_KEY)
+  }
+}
 
 function findOptionId(options: SelectOption[], matchers: RegExp[]): number | undefined {
   for (const matcher of matchers) {
@@ -68,6 +84,7 @@ export function clearDeviceDefaultsApplied(): void {
   removeStorage(defaultsKey())
   if (isTizen()) {
     removeStorage(LEGACY_TIZEN_DEFAULTS_KEY)
+    removeStorage(TIZEN_HEVC_OVERRIDE_KEY)
   }
 }
 
@@ -77,13 +94,22 @@ export async function applyPreferredDeviceDefaults(force = false): Promise<void>
 
   const deviceInfo = await getDeviceInfo()
   if (isTizen() && !force && readStorage(LEGACY_TIZEN_DEFAULTS_KEY) === '1') {
-    // Non-destructive v1 -> v2 migration: only move streamingType off legacy HLS4
-    // to classic HLS without touching user serverLocation, 4K, HEVC, or HDR choices.
+    // Non-destructive v1 -> v2 migration: move streamingType off legacy HLS4
+    // to classic HLS, and on known TU7000 hardware enforce AVC profile unless
+    // the user explicitly confirmed an override.
+    const patch: UpdateSettingsParams = {}
     const streamingOptions = deviceInfo.settings.streamingType || []
     const selected = streamingOptions.find(opt => opt.selected === 1)
     const hlsOption = streamingOptions.find(opt => /^hls$/i.test(opt.label.trim()))
     if (hlsOption && selected && /^hls4$/i.test(selected.label.trim()) && hlsOption.id !== selected.id) {
-      await updateDeviceSettings(deviceInfo.id, { streamingType: hlsOption.id })
+      patch.streamingType = hlsOption.id
+    }
+    if (isHevcMain10UnsafeModel() && !hasHevcUserOverride()) {
+      if (deviceInfo.settings.supportHevc === 1) patch.supportHevc = 0
+      if (deviceInfo.settings.supportHdr === 1) patch.supportHdr = 0
+    }
+    if (Object.keys(patch).length > 0) {
+      await updateDeviceSettings(deviceInfo.id, patch)
     }
     markDeviceDefaultsApplied()
     return
@@ -91,6 +117,7 @@ export async function applyPreferredDeviceDefaults(force = false): Promise<void>
 
   const preferred = buildPreferredDeviceSettings(deviceInfo.settings)
   await updateDeviceSettings(deviceInfo.id, preferred)
+  if (isTizen()) setHevcUserOverride(false)
   markDeviceDefaultsApplied()
 }
 

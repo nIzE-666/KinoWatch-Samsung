@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
-import { requestDeviceCode, pollForToken, DeviceCodeResponse } from '../api/kinopub'
-import { saveTokens, clearTokens, isAuthenticated as checkAuth, readStorage } from '../storage'
+import { requestDeviceCode, pollForToken, cancelPendingMarkTime, DeviceCodeResponse } from '../api/kinopub'
+import { saveTokens, clearTokens, getAuthSessionGeneration, isAuthenticated as checkAuth, readStorage } from '../storage'
 import { getTranslations, isLanguage } from '../i18n/translations'
 import { detectSystemLanguage } from '../i18n/systemLanguage'
 
@@ -60,6 +60,7 @@ export function useAuth(): UseAuthResult {
   }, [])
 
   const logout = useCallback(() => {
+    if (typeof cancelPendingMarkTime === 'function') cancelPendingMarkTime()
     clearTokens()
     setDeviceCode(null)
     setPollInterval(null)
@@ -88,15 +89,16 @@ export function useAuth(): UseAuthResult {
         return
       }
       busy = true
+      const pollGeneration = getAuthSessionGeneration()
       try {
         const result = await pollForToken(deviceCode.code)
-        if (cancelled) return
+        if (cancelled || pollGeneration !== getAuthSessionGeneration()) return
         if (result) {
           saveTokens({
             access: result.accessToken,
             refresh: result.refreshToken,
             expiresAt: Date.now() + result.expiresIn * 1000
-          })
+          }, { newSession: true })
           setDeviceCode(null)
           setPollInterval(null)
           setState(prev => ({

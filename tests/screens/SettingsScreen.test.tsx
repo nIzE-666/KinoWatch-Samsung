@@ -19,18 +19,27 @@ vi.mock('../../src/storage', () => ({
     if (typeof raw !== 'string') return undefined
     const trimmed = raw.trim()
     if (!trimmed) return undefined
+    const schemeIdx = trimmed.indexOf('://')
+    if (schemeIdx === -1) return undefined
+    const afterScheme = trimmed.slice(schemeIdx + 3)
+    const authorityEnd = afterScheme.search(/[/?#]/)
+    const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd)
+    if (!authority || authority.includes('@')) return undefined
     try {
       const parsed = new URL(trimmed)
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+      if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) return undefined
       return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`
     } catch {
       return undefined
     }
-  }
+  },
+  isTrustedDefaultApiBase: (raw?: string | null) => raw?.trim().replace(/\/+$/, '') === 'https://api.service-kp.com'
 }))
 
 vi.mock('../../src/preferredDefaults', () => ({
   applyPreferredDeviceDefaults: vi.fn(() => Promise.resolve()),
+  isHevcMain10UnsafeModel: vi.fn(() => false),
+  setHevcUserOverride: vi.fn(),
 }))
 
 vi.mock('../../src/api/speedtest', async () => {
@@ -255,9 +264,13 @@ describe('SettingsScreen', () => {
       expect(screen.getByRole('alert')).toBeDefined()
       expect(storage.saveLocalSettings).not.toHaveBeenCalled()
 
-      // Valid mirror saves normalized URL and updates last good base.
+      // Valid custom HTTPS mirror requires explicit origin trust confirmation before saving.
       fireEvent.input(input, { target: { value: 'https://mirror.example.com/' } })
       fireEvent.click(screen.getByText('Save mirror'))
+      expect(storage.saveLocalSettings).not.toHaveBeenCalled()
+      expect(screen.getByRole('status').textContent).toContain('https://mirror.example.com')
+
+      fireEvent.click(screen.getByText('Trust & save'))
       expect(storage.saveLocalSettings).toHaveBeenCalledWith({ apiBaseUrl: 'https://mirror.example.com' })
       expect(kinopub.setLastGoodApiBase).toHaveBeenCalledWith('https://mirror.example.com')
 

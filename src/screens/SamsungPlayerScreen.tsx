@@ -24,15 +24,24 @@ import {
   type PlayerEvents
 } from '../tizen/avplay'
 import { probeStreamCdn } from '../tizen/cdnProbe'
-import { streamCandidates } from '../tizen/streamCandidates'
+import { findHttpMp4FallbackUrl, isHttpMp4Url, streamCandidates } from '../tizen/streamCandidates'
 import { SamsungVodMsePlayer, type SamsungPlayerSession } from '../tizen/vodMse'
 import { playerDiagnostic } from '../tizen/diagnostics'
 import { loadSubtitleCues, subtitleAt, type SubtitleCue } from '../tizen/subtitleCues'
 import { canUseVodMseHls } from '../player/mseHls'
-import { getAvailableQualities, getStreamUrl, hasHlsAudioSegment, withHlsAudioIndex } from '../platform/media'
+import {
+  filterSafeVideoFiles,
+  getAvailableQualities,
+  getStreamUrl,
+  hasHlsAudioSegment,
+  isUnsafeHevcMain10File,
+  withHlsAudioIndex
+} from '../platform/media'
+import { isHevcMain10UnsafeModel, setHevcUserOverride } from '../preferredDefaults'
 import {
   findSubtitleIndex,
   getAudioTrackName,
+  getAuthSessionGeneration,
   getLocalSettings,
   getSavedDisplayModePreference,
   getSavedSubtitlePreference,
@@ -55,6 +64,18 @@ import '../styles/samsung-player.css'
 
 type Panel = 'quality' | 'audio' | 'subtitles' | 'episodes' | 'settings'
 export type VodEngine = 'avplay' | 'mse'
+
+export interface HtmlMp4FallbackRequest {
+  url: string
+  startTime: number
+  quality: string
+  paused: boolean
+  files?: VideoFile[]
+}
+
+export interface SamsungPlayerProps extends PlayerProps {
+  onFallbackToHtmlMp4?: (request: HtmlMp4FallbackRequest) => void
+}
 
 interface Choice {
   id?: string
@@ -172,9 +193,82 @@ function trackLabel(track: AVPlayTrack): string {
   } catch { return `Track ${track.index + 1}` }
 }
 
-function buildProgressTarget(itemId?: number, episode?: number, season?: number): PlaybackProgressTarget | undefined {
+function buildProgressTarget(
+  itemId?: number,
+  episode?: number,
+  season?: number
+): PlaybackProgressTarget | undefined {
   if (!itemId) return undefined
   return { itemId, video: episode ?? 1, season }
+}
+
+interface SafeAvplaySelection {
+  files: VideoFile[]
+  quality: string
+  url: string
+  blocked: boolean
+  fallbackQualityNotice: string | null
+}
+
+function resolveSafeAvplaySelection(
+  files: VideoFile[],
+  targetQuality: string,
+  rawUrl: string,
+  streamingType: string | undefined,
+  audioIndex: number
+): SafeAvplaySelection {
+  const unsafeModel = typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()
+  if (!unsafeModel) {
+    return { files, quality: targetQuality, url: rawUrl, blocked: false, fallbackQualityNotice: null }
+  }
+
+  const normalizedType = streamingType?.trim().toLowerCase()
+  const safeFiles = filterSafeVideoFiles(files, true)
+  const matchingFiles = files.filter(f => f.quality === targetQuality)
+  const safeAtQuality = safeFiles.filter(f => f.quality === targetQuality)
+
+  if (safeAtQuality.length > 0) {
+    const rawMatchesUnsafe = matchingFiles.some(f =>
+      isUnsafeHevcMain10File(f) && (
+        f.url.hls === rawUrl || f.url.hls4 === rawUrl || f.url.hls2 === rawUrl || f.url.http === rawUrl
+      )
+    )
+    const resolvedUrl = rawMatchesUnsafe
+      ? (getStreamUrl(safeAtQuality, targetQuality, normalizedType, {
+          preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' && normalizedType !== 'http'
+        }) || rawUrl)
+      : rawUrl
+    return {
+      files: safeFiles,
+      quality: targetQuality,
+      url: withHlsAudioIndex(resolvedUrl, audioIndex),
+      blocked: false,
+      fallbackQualityNotice: rawMatchesUnsafe ? targetQuality : null
+    }
+  }
+
+  const rawUrlUnsafe = isUnsafeHevcMain10File({ quality: targetQuality, url: { hls: rawUrl } })
+  const needsFilter = matchingFiles.length > 0 || (files.length > 0 && safeFiles.length < files.length) || rawUrlUnsafe
+  if (!needsFilter) {
+    return { files, quality: targetQuality, url: rawUrl, blocked: false, fallbackQualityNotice: null }
+  }
+
+  if (safeFiles.length === 0) {
+    return { files: [], quality: targetQuality, url: '', blocked: true, fallbackQualityNotice: null }
+  }
+
+  const safeQualities = getAvailableQualities(safeFiles)
+  const nextQuality = safeQualities[0] || safeFiles[0].quality
+  const nextUrl = getStreamUrl(safeFiles, nextQuality, normalizedType, {
+    preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' && normalizedType !== 'http'
+  }) || ''
+  return {
+    files: safeFiles,
+    quality: nextQuality,
+    url: nextUrl ? withHlsAudioIndex(nextUrl, audioIndex) : '',
+    blocked: !nextUrl,
+    fallbackQualityNotice: nextQuality
+  }
 }
 
 /**
@@ -242,7 +336,7 @@ function syncAvplayDocumentClass(engine: VodEngine): void {
   }
 }
 
-export function SamsungPlayerScreen(props: PlayerProps) {
+export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const { t } = useI18n()
   const tRef = useRef(t)
   tRef.current = t
@@ -268,7 +362,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const activeEngineRef = useRef<VodEngine>(activeEngine)
   activeEngineRef.current = activeEngine
 
-  const activeTarget = useRef<PlaybackProgressTarget | undefined>(buildProgressTarget(props.itemId, props.episode, props.season))
+  const sessionAuthGenRef = useRef(typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0)
+  const activeTarget = useRef<PlaybackProgressTarget | undefined>(
+    buildProgressTarget(props.itemId, props.episode, props.season)
+  )
   const skipCleanupFlush = useRef(false)
   const time = useRef(props.startTime || 0)
   const durationRef = useRef(0)
@@ -348,6 +445,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const [deviceInfoError, setDeviceInfoError] = useState(false)
   const [deviceSaving, setDeviceSaving] = useState(false)
   const [settingsReloadTick, setSettingsReloadTick] = useState(0)
+  const [hevcConfirmPending, setHevcConfirmPending] = useState<'supportHevc' | 'supportHdr' | null>(null)
   const [visible, setVisible] = useState(true)
   const [toolbar, setToolbar] = useState(false)
   const [buttonIndex, setButtonIndex] = useState(0)
@@ -415,6 +513,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const flushWithTarget = useCallback((target?: PlaybackProgressTarget) => {
     const callback = latest.current.onTimeUpdate
     if (!callback) return
+    if (typeof getAuthSessionGeneration === 'function' && sessionAuthGenRef.current !== getAuthSessionGeneration()) {
+      return
+    }
     if (!Number.isFinite(time.current) || Math.floor(time.current) <= 0) return
     if (target) callback(time.current, target)
     else callback(time.current)
@@ -610,6 +711,38 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     }, CDN_PROBE_DEFER_MS)
   }, [stopCdnProbe])
 
+  const handoffToHtmlMp4 = useCallback((
+    mp4Url: string,
+    targetQuality: string,
+    resumeAt: number,
+    keepPaused: boolean
+  ): boolean => {
+    const callback = latest.current.onFallbackToHtmlMp4
+    if (!callback || !mp4Url) return false
+    loadSequence.current++
+    cancelEngineSwitchTimers()
+    stopCdnProbe()
+    clearPendingSeek()
+    clearNoticeTimer()
+    window.clearTimeout(recoveryTimer.current)
+    refreshAbort.current?.abort()
+    loading.current = false
+    playing.current = false
+    skipCleanupFlush.current = true
+    session.current?.close()
+    session.current = null
+    document.body.classList.remove('avplay-active')
+    document.documentElement.classList.remove('avplay-active')
+    callback({
+      url: mp4Url,
+      startTime: resumeAt,
+      quality: targetQuality,
+      paused: keepPaused,
+      files: resolvedFiles.current
+    })
+    return true
+  }, [cancelEngineSwitchTimers, clearNoticeTimer, clearPendingSeek, stopCdnProbe])
+
   const leave = useCallback(() => {
     loadSequence.current++
     cancelEngineSwitchTimers()
@@ -688,6 +821,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
     const engine = activeEngineRef.current
     let options: string[]
+    let effectiveQuality = selectedQuality.current
+    let safeFilesForMp4 = resolvedFiles.current
+    let hevcFallbackNotice: string | null = null
     if (engine === 'mse') {
       const muxedUrl = findMuxedClassicHlsUrl(
         resolvedFiles.current,
@@ -711,11 +847,38 @@ export function SamsungPlayerScreen(props: PlayerProps) {
       }
       options = [muxedUrl]
     } else {
-      const preferAc3 = Boolean(getLocalSettings().preferAc3)
-      options = streamCandidates(
-        url,
+      const safeSelection = resolveSafeAvplaySelection(
         resolvedFiles.current,
         selectedQuality.current,
+        url,
+        latest.current.streamingType,
+        audioSelection.current
+      )
+      if (safeSelection.blocked) {
+        loading.current = false
+        playing.current = false
+        setIsPlaying(false)
+        lastBufferBusy.current = false
+        setBuffering(false)
+        setStartupStage(null)
+        setError(tRef.current.playerHevcBlockedError)
+        setVisible(true)
+        return
+      }
+      safeFilesForMp4 = safeSelection.files
+      if (safeSelection.quality && safeSelection.quality !== selectedQuality.current) {
+        effectiveQuality = safeSelection.quality
+        selectedQuality.current = safeSelection.quality
+        setQuality(safeSelection.quality)
+      }
+      if (safeSelection.fallbackQualityNotice) {
+        hevcFallbackNotice = tRef.current.playerHevcFallbackNotice.replace('{quality}', safeSelection.fallbackQualityNotice)
+      }
+      const preferAc3 = Boolean(getLocalSettings().preferAc3)
+      options = streamCandidates(
+        safeSelection.url,
+        safeSelection.files,
+        effectiveQuality,
         audioSelection.current,
         preferAc3,
         latest.current.streamingType
@@ -723,6 +886,10 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     }
 
     if (!options.length) {
+      const mp4Fallback = findHttpMp4FallbackUrl(safeFilesForMp4, effectiveQuality, url)
+      if (mp4Fallback && handoffToHtmlMp4(mp4Fallback, effectiveQuality, position, paused)) {
+        return
+      }
       loading.current = false
       lastBufferBusy.current = false
       setBuffering(false)
@@ -747,8 +914,9 @@ export function SamsungPlayerScreen(props: PlayerProps) {
         setLive(media.live)
         loading.current = false
         setStartupStage(null)
-        setNotice(media.warning ?? null)
-        if (media.warning) setVisible(true)
+        const resolvedNotice = media.warning ?? hevcFallbackNotice ?? null
+        setNotice(resolvedNotice)
+        if (resolvedNotice) setVisible(true)
         // A track unavailable in a different container must not discard a
         // working video or trigger another lengthy stream preparation.
         try {
@@ -815,11 +983,15 @@ export function SamsungPlayerScreen(props: PlayerProps) {
           recoverRef.current(message, paused)
           return
         }
+        const mp4Fallback = findHttpMp4FallbackUrl(safeFilesForMp4, effectiveQuality, url)
+        if (mp4Fallback && handoffToHtmlMp4(mp4Fallback, effectiveQuality, position, paused)) {
+          return
+        }
         setError(message)
         setVisible(true)
       }
     }
-  }, [clearPendingSeek, clearNoticeTimer, reportError, startCdnProbe, stopCdnProbe])
+  }, [clearPendingSeek, clearNoticeTimer, handoffToHtmlMp4, reportError, startCdnProbe, stopCdnProbe])
 
   const recoverConnection = useCallback((message: string, pausedOverride?: boolean) => {
     if (loading.current) return // Preparation failures are handled by format fallback.
@@ -961,6 +1133,8 @@ export function SamsungPlayerScreen(props: PlayerProps) {
 
   useEffect(() => {
     mountedRef.current = true
+    const sessionAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+    sessionAuthGenRef.current = sessionAuthGen
     const sessionTarget = buildProgressTarget(props.itemId, props.episode, props.season)
     activeTarget.current = sessionTarget
     skipCleanupFlush.current = false
@@ -1473,19 +1647,56 @@ export function SamsungPlayerScreen(props: PlayerProps) {
   const chooseQuality = (selected: string) => {
     if (selected === selectedQuality.current) return
     const normalizedType = latest.current.streamingType?.trim().toLowerCase()
-    let url = getStreamUrl(
+    const keepPaused = !playing.current && !loading.current && !errorRef.current
+    const safeSelection = resolveSafeAvplaySelection(
       resolvedFiles.current,
       selected,
+      '',
       normalizedType,
-      { preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' }
+      audioSelection.current
     )
-    if (!url) { setNotice(t.playerNoQualityUrl); return }
+    if (safeSelection.blocked) {
+      setNotice(t.playerHevcBlockedError)
+      setVisible(true)
+      return
+    }
+    const targetQuality = safeSelection.quality || selected
+    const hlsOptions = streamCandidates(
+      safeSelection.url,
+      safeSelection.files,
+      targetQuality,
+      audioSelection.current,
+      false,
+      normalizedType
+    )
+    if (hlsOptions.length === 0) {
+      const mp4Url = findHttpMp4FallbackUrl(safeSelection.files, targetQuality)
+      if (mp4Url) {
+        flush()
+        latest.current.onQualityChange?.(targetQuality)
+        if (handoffToHtmlMp4(mp4Url, targetQuality, time.current, keepPaused)) {
+          return
+        }
+      }
+      setNotice(t.playerNoQualityUrl)
+      setVisible(true)
+      return
+    }
+    let url = getStreamUrl(
+      safeSelection.files,
+      targetQuality,
+      normalizedType,
+      { preferClassicHls: normalizedType !== 'hls4' && normalizedType !== 'hls2' && normalizedType !== 'http' }
+    )
+    if (!url || isHttpMp4Url(url)) {
+      url = hlsOptions[0]
+    }
     url = withHlsAudioIndex(url, audioSelection.current)
-    setQuality(selected)
-    selectedQuality.current = selected
-    latest.current.onQualityChange?.(selected)
+    setQuality(targetQuality)
+    selectedQuality.current = targetQuality
+    latest.current.onQualityChange?.(targetQuality)
     flush()
-    void reload(url, time.current, !playing.current && !loading.current && !errorRef.current)
+    void reload(url, time.current, keepPaused)
   }
 
   const chooseAudio = (index: number) => {
@@ -1703,12 +1914,26 @@ export function SamsungPlayerScreen(props: PlayerProps) {
               {
                 id: 'flag-hevc',
                 label: `${t.supportHevc}: ${deviceInfo.settings.supportHevc ? t.on : t.off}`,
-                hint: t.playerHevcHint,
+                hint: hevcConfirmPending === 'supportHevc' ? t.playerHevcConfirmAgain : t.playerHevcHint,
                 active: Boolean(deviceInfo.settings.supportHevc),
                 keepOpen: true,
                 disabled: deviceSaving,
                 apply: () => {
                   const next = deviceInfo.settings.supportHevc ? 0 : 1
+                  if (next === 1 && typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()) {
+                    if (hevcConfirmPending !== 'supportHevc') {
+                      setHevcConfirmPending('supportHevc')
+                      showTransientNotice(t.playerHevcConfirmAgain, 5000)
+                      return
+                    }
+                    setHevcConfirmPending(null)
+                    if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
+                  } else {
+                    setHevcConfirmPending(null)
+                    if (next === 0 && !deviceInfo.settings.supportHdr && typeof setHevcUserOverride === 'function') {
+                      setHevcUserOverride(false)
+                    }
+                  }
                   applyDeviceSettingChange(
                     { supportHevc: next },
                     prev => ({ ...prev, settings: { ...prev.settings, supportHevc: next } })
@@ -1718,11 +1943,28 @@ export function SamsungPlayerScreen(props: PlayerProps) {
               {
                 id: 'flag-hdr',
                 label: `${t.supportHdr}: ${deviceInfo.settings.supportHdr ? t.on : t.off}`,
+                hint: hevcConfirmPending === 'supportHdr'
+                  ? t.playerHevcConfirmAgain
+                  : (typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel() ? t.playerHevcHint : undefined),
                 active: Boolean(deviceInfo.settings.supportHdr),
                 keepOpen: true,
                 disabled: deviceSaving,
                 apply: () => {
                   const next = deviceInfo.settings.supportHdr ? 0 : 1
+                  if (next === 1 && typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()) {
+                    if (hevcConfirmPending !== 'supportHdr') {
+                      setHevcConfirmPending('supportHdr')
+                      showTransientNotice(t.playerHevcConfirmAgain, 5000)
+                      return
+                    }
+                    setHevcConfirmPending(null)
+                    if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
+                  } else {
+                    setHevcConfirmPending(null)
+                    if (next === 0 && !deviceInfo.settings.supportHevc && typeof setHevcUserOverride === 'function') {
+                      setHevcUserOverride(false)
+                    }
+                  }
                   applyDeviceSettingChange(
                     { supportHdr: next },
                     prev => ({ ...prev, settings: { ...prev.settings, supportHdr: next } })
@@ -1903,7 +2145,7 @@ export function SamsungPlayerScreen(props: PlayerProps) {
     const skipPromptVisible = Boolean(activeSkipRef.current && !toolbar && !panel && !error)
     const deadBannerVisible = Boolean(deadCdnPromptRef.current && buffering && !toolbar && !panel && !error)
     if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
-      if (panel) setPanel(null)
+      if (panel) { setPanel(null); setHevcConfirmPending(null) }
       else if (skipPromptVisible) dismissSkipSegment()
       else leave()
     } else if (key === KEY_CODES.RED || key === 49) openPanel('quality')

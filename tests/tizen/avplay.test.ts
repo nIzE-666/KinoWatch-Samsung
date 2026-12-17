@@ -54,7 +54,7 @@ describe('Samsung AVPlay', () => {
     let sought: () => void = () => {}
     vi.mocked(api.seekTo).mockImplementation((_time, success) => { sought = success })
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4', 10)
+    const result = player.load('https://example.test/a.m3u8', 10)
     prepare()
     listener.oncurrentplaytime(1000)
     player.play()
@@ -67,7 +67,7 @@ describe('Samsung AVPlay', () => {
   })
   it('keeps a paused stream paused when reloading quality', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4', 20, true)
+    const result = player.load('https://example.test/a.m3u8', 20, true)
     prepare()
     listener.oncurrentplaytime(1000)
     await result
@@ -76,7 +76,7 @@ describe('Samsung AVPlay', () => {
   })
   it('ignores a cancelled prepare callback', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4').catch(error => error.message)
+    const result = player.load('https://example.test/a.m3u8').catch(error => error.message)
     const old = prepare
     player.close()
     old()
@@ -86,9 +86,9 @@ describe('Samsung AVPlay', () => {
   })
   it('cancels the previous load and keeps its listener from changing new playback', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const first = player.load('https://example.test/a.mp4').catch(error => error.message)
+    const first = player.load('https://example.test/a.m3u8').catch(error => error.message)
     const oldListener = listener
-    const second = player.load('https://example.test/b.mp4')
+    const second = player.load('https://example.test/b.m3u8')
     oldListener.oncurrentplaytime(99000)
     oldListener.onerror('UnknownError')
     prepare()
@@ -99,29 +99,29 @@ describe('Samsung AVPlay', () => {
   })
   it('reports firmware errors without leaking signed URLs and avoids double-delivering load errors', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4?token=private').catch(error => error.message)
-    listener.onerror('Cannot play https://example.test/a.mp4?token=private')
+    const result = player.load('https://example.test/a.m3u8?token=private').catch(error => error.message)
+    listener.onerror('Cannot play https://example.test/a.m3u8?token=private')
     expect(await result).toBe('AVPlay: UnknownError')
     expect(events.onError).not.toHaveBeenCalled()
     expect(api.close).toHaveBeenCalledOnce()
 
     // Post-preparation runtime errors ARE forwarded via events.onError.
-    const runtimeLoad = player.load('https://example.test/b.mp4')
+    const runtimeLoad = player.load('https://example.test/b.m3u8')
     prepare()
     await runtimeLoad
-    listener.onerror('Cannot play https://example.test/b.mp4?token=secret')
+    listener.onerror('Cannot play https://example.test/b.m3u8?token=secret')
     expect(events.onError).toHaveBeenCalledWith('AVPlay: UnknownError')
   })
   it('closes a hung preparation after 30 seconds', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4').catch(error => error.message)
+    const result = player.load('https://example.test/a.m3u8').catch(error => error.message)
     await vi.advanceTimersByTimeAsync(30000)
     expect(await result).toBe('AVPlay: PrepareTimeout')
     expect(api.close).toHaveBeenCalledOnce()
   })
   it('allows late buffering progress to extend preparation', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4', 0, false, 45000)
+    const result = player.load('https://example.test/a.m3u8', 0, false, 45000)
     await vi.advanceTimersByTimeAsync(22000)
     listener.onbufferingprogress(99)
     await vi.advanceTimersByTimeAsync(40000)
@@ -131,7 +131,7 @@ describe('Samsung AVPlay', () => {
   })
   it('caps preparation even if buffering keeps reporting progress', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4', 0, false, 45000).catch(error => error.message)
+    const result = player.load('https://example.test/a.m3u8', 0, false, 45000).catch(error => error.message)
     for (let index = 0; index < 5; index++) {
       await vi.advanceTimersByTimeAsync(22000)
       listener.onbufferingprogress(99)
@@ -142,14 +142,14 @@ describe('Samsung AVPlay', () => {
   })
   it('converts playback callbacks into seconds', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4')
+    const result = player.load('https://example.test/a.m3u8')
     prepare(); await result
     listener.oncurrentplaytime(12345)
     expect(events.onTime).toHaveBeenCalledWith(12.345)
   })
   it('clamps seeks and ignores concurrent seek requests', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4')
+    const result = player.load('https://example.test/a.m3u8')
     prepare(); await result
     let sought: () => void = () => {}
     vi.mocked(api.seekTo).mockImplementation((_time, success) => { sought = success })
@@ -170,7 +170,7 @@ describe('Samsung AVPlay', () => {
   })
   it('switches audio in PLAYING and restores a prior pause', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4', 0, true)
+    const result = player.load('https://example.test/a.m3u8', 0, true)
     prepare(); await result
     vi.mocked(api.setSelectTrack).mockImplementation(() => { expect(state).toBe('PLAYING') })
     player.selectAudio(3)
@@ -179,7 +179,7 @@ describe('Samsung AVPlay', () => {
   })
   it('uses actual AVPlay text track indices and can disable subtitles', async () => {
     const player = new SamsungAVPlayer(api, events)
-    const result = player.load('https://example.test/a.mp4')
+    const result = player.load('https://example.test/a.m3u8')
     prepare(); await result
     player.selectSubtitle(5)
     expect(api.setSelectTrack).toHaveBeenCalledWith('TEXT', 5)

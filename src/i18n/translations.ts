@@ -304,7 +304,15 @@ export interface Translations {
   apiMirrorReset: string
   apiMirrorInvalid: string
   apiMirrorSaved: string
+  apiMirrorConfirmWarning: string
+  apiMirrorConfirmAction: string
   apiBlocked403: string
+  tu7000HevcConfirmTitle: string
+  tu7000HevcConfirmWarning: string
+  tu7000HevcConfirmAction: string
+  playerHevcFallbackNotice: string
+  playerHevcBlockedError: string
+  playerHevcConfirmAgain: string
 
   // Live TV broken level fallback
   liveBrokenLevelFallback: string
@@ -628,9 +636,17 @@ const en: Translations = {
   apiMirrorPlaceholder: 'https://api.example.com',
   apiMirrorSave: 'Save mirror',
   apiMirrorReset: 'Reset to default (api.service-kp.com)',
-  apiMirrorInvalid: 'Enter a valid http:// or https:// URL',
+  apiMirrorInvalid: 'Enter a valid https:// URL without credentials',
   apiMirrorSaved: 'API mirror updated',
+  apiMirrorConfirmWarning: 'Account access and refresh tokens will be sent to {origin}. Trust this custom HTTPS mirror?',
+  apiMirrorConfirmAction: 'Trust & save',
   apiBlocked403: 'API host returned a non-JSON HTTP 403 block page. Check your network or configure an API mirror in Settings.',
+  tu7000HevcConfirmTitle: 'Samsung TU7000 HEVC/HDR Warning',
+  tu7000HevcConfirmWarning: 'Samsung TU7000 may freeze on HEVC Main10 / HDR streams (4K H.264/AVC works without enabling this). Enable anyway?',
+  tu7000HevcConfirmAction: 'Enable anyway',
+  playerHevcFallbackNotice: 'Skipped HEVC Main10 on this TV — switched to safe AVC stream ({quality})',
+  playerHevcBlockedError: 'Only HEVC Main10 streams are available, which can freeze this TV. Disable HEVC/HDR in settings.',
+  playerHevcConfirmAgain: 'Samsung TU7000 may freeze on HEVC/HDR — press OK again to confirm',
 
   liveBrokenLevelFallback: 'Some stream quality is unavailable — switched to fallback stream',
 
@@ -950,9 +966,17 @@ const ru: Translations = {
   apiMirrorPlaceholder: 'https://api.example.com',
   apiMirrorSave: 'Сохранить зеркало',
   apiMirrorReset: 'Сбросить по умолчанию (api.service-kp.com)',
-  apiMirrorInvalid: 'Введите корректный URL (http:// или https://)',
+  apiMirrorInvalid: 'Введите корректный https:// URL без логина и пароля',
   apiMirrorSaved: 'Зеркало API сохранено',
+  apiMirrorConfirmWarning: 'Токены аккаунта (access и refresh) будут отправляться на {origin}. Доверять этому HTTPS-зеркалу?',
+  apiMirrorConfirmAction: 'Доверять и сохранить',
   apiBlocked403: 'Сервер API вернул страницу блокировки HTTP 403 (не JSON). Проверьте сеть или настройте зеркало API в настройках.',
+  tu7000HevcConfirmTitle: 'Предупреждение для Samsung TU7000',
+  tu7000HevcConfirmWarning: 'Samsung TU7000 может зависать на потоках HEVC Main10 / HDR (4K H.264/AVC работает и без этой опции). Всё равно включить?',
+  tu7000HevcConfirmAction: 'Всё равно включить',
+  playerHevcFallbackNotice: 'Поток HEVC Main10 пропущен на этом ТВ — выбран безопасный AVC ({quality})',
+  playerHevcBlockedError: 'Доступен только поток HEVC Main10, способный повесить этот ТВ. Отключите HEVC/HDR в настройках.',
+  playerHevcConfirmAgain: 'Samsung TU7000 может зависать на HEVC/HDR — нажмите OK ещё раз для подтверждения',
 
   liveBrokenLevelFallback: 'Часть качества недоступна — переключено на запасной поток',
 
@@ -1272,9 +1296,17 @@ const de: Translations = {
   apiMirrorPlaceholder: 'https://api.example.com',
   apiMirrorSave: 'Mirror speichern',
   apiMirrorReset: 'Auf Standard zurücksetzen (api.service-kp.com)',
-  apiMirrorInvalid: 'Gültige http:// oder https:// URL eingeben',
+  apiMirrorInvalid: 'Gültige https:// URL ohne Zugangsdaten eingeben',
   apiMirrorSaved: 'API-Mirror gespeichert',
+  apiMirrorConfirmWarning: 'Konto-Tokens (Access und Refresh) werden an {origin} gesendet. Diesem HTTPS-Mirror vertrauen?',
+  apiMirrorConfirmAction: 'Vertrauen & speichern',
   apiBlocked403: 'API-Host hat eine HTTP-403-Sperrseite (kein JSON) zurückgegeben. Prüfen Sie das Netzwerk oder konfigurieren Sie einen API-Mirror.',
+  tu7000HevcConfirmTitle: 'Samsung TU7000 HEVC/HDR-Warnung',
+  tu7000HevcConfirmWarning: 'Samsung TU7000 kann bei HEVC Main10 / HDR einfrieren (4K H.264/AVC funktioniert auch ohne). Trotzdem aktivieren?',
+  tu7000HevcConfirmAction: 'Trotzdem aktivieren',
+  playerHevcFallbackNotice: 'HEVC Main10 auf diesem TV übersprungen — sicherer AVC-Stream gewählt ({quality})',
+  playerHevcBlockedError: 'Nur HEVC Main10 verfügbar, was diesen TV einfrieren kann. Deaktivieren Sie HEVC/HDR in den Einstellungen.',
+  playerHevcConfirmAgain: 'Samsung TU7000 kann bei HEVC/HDR einfrieren — OK erneut drücken zum Bestätigen',
 
   liveBrokenLevelFallback: 'Einige Qualitätsstufen sind nicht verfügbar — Fallback-Stream aktiv',
 
@@ -1594,9 +1626,17 @@ const uk: Translations = {
   apiMirrorPlaceholder: 'https://api.example.com',
   apiMirrorSave: 'Зберегти дзеркало',
   apiMirrorReset: 'Скинути за замовчуванням (api.service-kp.com)',
-  apiMirrorInvalid: 'Введіть коректний URL (http:// або https://)',
+  apiMirrorInvalid: 'Введіть коректний https:// URL без логіна й пароля',
   apiMirrorSaved: 'Дзеркало API збережено',
+  apiMirrorConfirmWarning: 'Токени акаунта (access і refresh) надсилатимуться на {origin}. Довіряти цьому HTTPS-дзеркалу?',
+  apiMirrorConfirmAction: 'Довіряти й зберегти',
   apiBlocked403: 'Сервер API повернув сторінку блокування HTTP 403 (не JSON). Перевірте мережу або налаштуйте дзеркало API в налаштуваннях.',
+  tu7000HevcConfirmTitle: 'Попередження для Samsung TU7000',
+  tu7000HevcConfirmWarning: 'Samsung TU7000 може зависати на потоках HEVC Main10 / HDR (4K H.264/AVC працює і без цієї опції). Усе одно увімкнути?',
+  tu7000HevcConfirmAction: 'Усе одно увімкнути',
+  playerHevcFallbackNotice: 'Потік HEVC Main10 пропущено на цьому ТБ — обрано безпечний AVC ({quality})',
+  playerHevcBlockedError: 'Доступний лише потік HEVC Main10, що може підвісити цей ТБ. Вимкніть HEVC/HDR у налаштуваннях.',
+  playerHevcConfirmAgain: 'Samsung TU7000 може зависати на HEVC/HDR — натисніть OK ще раз для підтвердження',
 
   liveBrokenLevelFallback: 'Частина якості недоступна — перемкнено на запасний потік',
 

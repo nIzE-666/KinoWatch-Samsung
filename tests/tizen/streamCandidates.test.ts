@@ -3,26 +3,27 @@ import { streamCandidates, buildStreamCandidates, liveStreamCandidates, withAc3D
 import { getStreamUrl, hasHlsAudioSegment, withHlsAudioIndex } from '../../src/platform/media'
 
 describe('Samsung format fallback', () => {
-  it('prefers HLS streams before HTTP MP4 and keeps selected HLS audio', () => {
+  it('returns only HLS streams for AVPlay by default and keeps selected HLS audio', () => {
     const files = [
       { quality: '720p', url: { hls: 'https://example.test/master-v1a1.m3u8', hls2: 'https://example.test/modern.m3u8', http: 'https://example.test/720.mp4' } },
       { quality: '2160p', url: { http: 'https://example.test/4k.mp4' } }
     ]
     expect(streamCandidates(files[0].url.hls!, files, '720p', 2)).toEqual([
-      'https://example.test/master-v1a3.m3u8', 'https://example.test/modern.m3u8', 'https://example.test/720.mp4'
+      'https://example.test/master-v1a3.m3u8', 'https://example.test/modern.m3u8'
     ])
+    expect(streamCandidates(files[1].url.http!, files, '2160p', 0)).toEqual([])
   })
 
   it('deduplicates URLs and rejects unsupported protocols', () => {
     expect(streamCandidates('https://example.test/a.m3u8', [{ quality: '720p', url: { hls2: 'https://example.test/a.m3u8', http: 'file:///tmp/a.mp4' } }], '720p', 0)).toEqual(['https://example.test/a.m3u8'])
   })
 
-  it('keeps explicitly selected HLS4 before MP4 to avoid the TV range-seek failure', () => {
+  it('keeps explicitly selected HLS4 and excludes HTTP MP4 from AVPlay candidates', () => {
     const urls = { hls4: 'https://example.test/avc.m3u8', hls2: 'https://example.test/avc2.m3u8', http: 'https://example.test/avc.mp4' }
-    expect(streamCandidates(urls.hls4, [{ quality: '720p', url: urls }], '720p', 0)).toEqual([urls.hls4, urls.hls2, urls.http])
+    expect(streamCandidates(urls.hls4, [{ quality: '720p', url: urls }], '720p', 0)).toEqual([urls.hls4, urls.hls2])
   })
 
-  it('keeps HLS4 first when audio switching changes master-v1a1 to master-v1aN', () => {
+  it('keeps HLS4 first when audio switching changes master-v1a1 to master-v1aN without including MP4', () => {
     const urls = {
       hls4: 'https://example.test/hls4/master-v1a1.m3u8',
       hls2: 'https://example.test/hls2/master-v1a1.m3u8',
@@ -32,12 +33,11 @@ describe('Samsung format fallback', () => {
     expect(streamCandidates('https://example.test/hls4/master-v1a2.m3u8', [{ quality: '1080p', url: urls }], '1080p', 1)).toEqual([
       'https://example.test/hls4/master-v1a2.m3u8',
       'https://example.test/hls/master-v1a2.m3u8',
-      'https://example.test/hls2/master-v1a2.m3u8',
-      'https://example.test/movie.mp4'
+      'https://example.test/hls2/master-v1a2.m3u8'
     ])
   })
 
-  it('preserves primary HLS first (classic hls audio switch not hijacked by hls4) and keeps MP4 last', () => {
+  it('preserves primary HLS first (classic hls audio switch not hijacked by hls4) and excludes MP4 by default', () => {
     const urls = {
       hls4: 'https://example.test/avc4.m3u8',
       hls2: 'https://example.test/avc2.m3u8',
@@ -47,8 +47,7 @@ describe('Samsung format fallback', () => {
     expect(streamCandidates(urls.hls, [{ quality: '1080p', url: urls }], '1080p', 2)).toEqual([
       'https://example.test/master-v1a3.m3u8',
       'https://example.test/avc4.m3u8',
-      'https://example.test/avc2.m3u8',
-      'https://example.test/avc.mp4'
+      'https://example.test/avc2.m3u8'
     ])
   })
 
@@ -68,7 +67,7 @@ describe('Samsung format fallback', () => {
     expect(withAc3Default('https://example.test/master.m3u8#frag', true)).toBe('https://example.test/master.m3u8?ac3default=1#frag')
   })
 
-  it('keeps streamCandidates unchanged by default and applies ac3default=1 only to HLS candidates when opted in', () => {
+  it('keeps streamCandidates HLS-only by default and applies ac3default=1 only when opted in', () => {
     const urls = {
       hls4: 'https://example.test/hls4/master.m3u8?token=1',
       hls: 'https://example.test/hls/master-v1a1.m3u8',
@@ -76,13 +75,11 @@ describe('Samsung format fallback', () => {
     }
     expect(streamCandidates(urls.hls4, [{ quality: '1080p', url: urls }], '1080p', 1)).toEqual([
       'https://example.test/hls4/master.m3u8?token=1',
-      'https://example.test/hls/master-v1a2.m3u8',
-      'https://example.test/movie.mp4'
+      'https://example.test/hls/master-v1a2.m3u8'
     ])
     expect(streamCandidates(urls.hls4, [{ quality: '1080p', url: urls }], '1080p', 1, true)).toEqual([
       'https://example.test/hls4/master.m3u8?token=1&ac3default=1',
-      'https://example.test/hls/master-v1a2.m3u8?ac3default=1',
-      'https://example.test/movie.mp4'
+      'https://example.test/hls/master-v1a2.m3u8?ac3default=1'
     ])
     // Already suffixed primary does not duplicate HLS4 or ac3default=1
     expect(streamCandidates(
@@ -93,12 +90,11 @@ describe('Samsung format fallback', () => {
       true
     )).toEqual([
       'https://example.test/hls4/master.m3u8?token=1&ac3default=1',
-      'https://example.test/hls/master-v1a1.m3u8?ac3default=1',
-      'https://example.test/movie.mp4'
+      'https://example.test/hls/master-v1a1.m3u8?ac3default=1'
     ])
   })
 
-  it('orders HLS candidates by streamingType (classic hls default vs explicit hls4 / hls2)', () => {
+  it('orders HLS candidates by streamingType (classic hls default vs explicit hls4 / hls2) and excludes HTTP MP4 unless allowMp4 is true', () => {
     const urls = {
       hls: 'https://example.test/hls/master-v1a1.m3u8',
       hls4: 'https://example.test/hls4/master.m3u8',
@@ -108,19 +104,22 @@ describe('Samsung format fallback', () => {
     expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false)).toEqual([
       urls.hls,
       urls.hls4,
-      urls.hls2,
-      urls.http
+      urls.hls2
     ])
     expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false, 'hls4')).toEqual([
       urls.hls4,
       urls.hls,
-      urls.hls2,
-      urls.http
+      urls.hls2
     ])
     expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false, 'hls2')).toEqual([
       urls.hls2,
       urls.hls,
+      urls.hls4
+    ])
+    expect(buildStreamCandidates(urls.http, [{ quality: '1080p', url: urls }], '1080p', 0, false, undefined, { allowMp4: true })).toEqual([
+      urls.hls,
       urls.hls4,
+      urls.hls2,
       urls.http
     ])
   })

@@ -74,19 +74,39 @@ export function isDisplayMode(value: unknown): value is DisplayMode {
   return value === 'letterbox' || value === 'fullscreen' || value === 'auto'
 }
 
+export const DEFAULT_API_BASES = ['https://api.service-kp.com'] as const
+
 export function normalizeApiBaseUrl(raw?: string | null): string | undefined {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   if (!trimmed) return undefined
+  const schemeIdx = trimmed.indexOf('://')
+  if (schemeIdx === -1) return undefined
+  const afterScheme = trimmed.slice(schemeIdx + 3)
+  const authorityEnd = afterScheme.search(/[/?#]/)
+  const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd)
+  if (!authority || authority.includes('@')) return undefined
   try {
     const parsed = new URL(trimmed)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    if (parsed.protocol !== 'https:') return undefined
     if (!parsed.hostname) return undefined
+    if (parsed.username || parsed.password) return undefined
+    if (parsed.search || parsed.hash) return undefined
     const pathname = parsed.pathname.replace(/\/+$/, '')
     return `${parsed.origin}${pathname}`
   } catch {
     return undefined
   }
+}
+
+export function isTrustedDefaultApiBase(url?: string | null): boolean {
+  const normalized = normalizeApiBaseUrl(url)
+  if (!normalized) return false
+  return (DEFAULT_API_BASES as readonly string[]).includes(normalized)
+}
+
+export function getApiBaseUrl(): string | undefined {
+  return getLocalSettings().apiBaseUrl
 }
 
 const DEFAULT_SETTINGS: LocalSettings = {
@@ -128,6 +148,16 @@ let cachedSettingsValue: LocalSettings | null = null
 
 let cachedTokensRaw: string | null | undefined = undefined
 let cachedTokensValue: Tokens | null = null
+let authSessionGeneration = 0
+
+export function getAuthSessionGeneration(): number {
+  return authSessionGeneration
+}
+
+export function bumpAuthSessionGeneration(): number {
+  authSessionGeneration += 1
+  return authSessionGeneration
+}
 
 export function getLocalSettings(): LocalSettings {
   const data = readStorage(SETTINGS_KEY)
@@ -141,7 +171,26 @@ export function getLocalSettings(): LocalSettings {
     resolved = defaults
   } else {
     try {
-      resolved = { ...defaults, ...JSON.parse(data) }
+      const parsed = JSON.parse(data) as Partial<LocalSettings>
+      resolved = { ...defaults, ...parsed }
+      if ('apiBaseUrl' in resolved) {
+        const sanitized = normalizeApiBaseUrl(resolved.apiBaseUrl)
+        if (sanitized) {
+          resolved.apiBaseUrl = sanitized
+        } else {
+          delete resolved.apiBaseUrl
+          if (parsed.apiBaseUrl !== undefined) {
+            const cleaned: Record<string, unknown> = { ...parsed }
+            delete cleaned.apiBaseUrl
+            const cleanedRaw = JSON.stringify(cleaned)
+            writeStorage(SETTINGS_KEY, cleanedRaw)
+            cachedSettingsRaw = cleanedRaw
+            cachedSettingsTizen = tizen
+            cachedSettingsValue = resolved
+            return { ...resolved }
+          }
+        }
+      }
     } catch {
       resolved = defaults
     }
@@ -181,7 +230,10 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): void {
   }
 }
 
-export function saveTokens(tokens: Tokens): void {
+export function saveTokens(tokens: Tokens, options?: { newSession?: boolean }): void {
+  if (options?.newSession) {
+    bumpAuthSessionGeneration()
+  }
   const raw = JSON.stringify(tokens)
   writeStorage(STORAGE_KEY, raw)
   cachedTokensRaw = raw
@@ -212,6 +264,7 @@ export function getTokens(): Tokens | null {
 }
 
 export function clearTokens(): void {
+  bumpAuthSessionGeneration()
   removeStorage(STORAGE_KEY)
   cachedTokensRaw = null
   cachedTokensValue = null

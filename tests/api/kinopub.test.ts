@@ -2940,9 +2940,11 @@ describe('kinopub API', () => {
       }))
     })
 
-    it('validates custom API mirror origins and strips trailing slashes', () => {
+    it('validates custom HTTPS API mirror origins and strips trailing slashes', () => {
       expect(normalizeApiBaseUrl('https://kp-mirror.example.com/')).toBe('https://kp-mirror.example.com')
-      expect(normalizeApiBaseUrl('http://192.168.0.10:8080/api///')).toBe('http://192.168.0.10:8080/api')
+      expect(normalizeApiBaseUrl('https://kp-mirror.example.com:8443/api///')).toBe('https://kp-mirror.example.com:8443/api')
+      expect(normalizeApiBaseUrl('http://192.168.0.10:8080/api///')).toBeUndefined()
+      expect(normalizeApiBaseUrl('https://user:pass@kp-mirror.example.com')).toBeUndefined()
       expect(normalizeApiBaseUrl('ftp://mirror.example.com')).toBeUndefined()
       expect(normalizeApiBaseUrl('javascript:alert(1)')).toBeUndefined()
       expect(getActiveApiBaseUrl()).toBe(DEFAULT_API_BASE_URL)

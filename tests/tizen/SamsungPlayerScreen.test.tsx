@@ -26,8 +26,8 @@ describe('Samsung player recovery and remote controls', () => {
   let listener: AVPlayListener
   let api: AVPlayApi
   const files = [
-    { quality: '1080p', url: { http: 'https://example.test/1080.mp4' } },
-    { quality: '720p', url: { http: 'https://example.test/720.mp4', hls: 'https://example.test/master-v1a1.m3u8' } }
+    { quality: '1080p', url: { hls: 'https://example.test/1080.m3u8', http: 'https://example.test/1080.mp4' } },
+    { quality: '720p', url: { http: 'https://example.test/720.mp4', hls: 'https://example.test/master-v1a1.m3u8', hls4: 'https://example.test/720-hls4.m3u8' } }
   ]
   const onBack = vi.fn()
   const onTimeUpdate = vi.fn()
@@ -55,7 +55,7 @@ describe('Samsung player recovery and remote controls', () => {
     }
     vi.stubGlobal('webapis', { avplay: api })
     vi.mocked(getMediaLinks).mockResolvedValue({
-      files: [{ quality: '720p', url: { http: 'https://example.test/fresh.mp4' } }], subtitles: []
+      files: [{ quality: '720p', url: { hls: 'https://example.test/fresh.m3u8', http: 'https://example.test/fresh.mp4' } }], subtitles: []
     })
     vi.mocked(getDeviceInfo).mockResolvedValue({
       id: 99,
@@ -78,7 +78,7 @@ describe('Samsung player recovery and remote controls', () => {
   })
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
-  it('prefers HLS first and falls back to MP4 if HLS preparation fails', async () => {
+  it('prefers classic HLS first and falls back to HLS4 without ever passing MP4 to AVPlay.open', async () => {
     let attempt = 0
     vi.mocked(api.prepareAsync).mockImplementation((success, failure) => {
       if (++attempt === 1) failure('PLAYER_ERROR_CONNECTION_FAILED')
@@ -87,7 +87,7 @@ describe('Samsung player recovery and remote controls', () => {
     mount()
     await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
     expect(vi.mocked(api.open).mock.calls.map(call => call[0])).toEqual([
-      'https://example.test/master-v1a1.m3u8', 'https://example.test/720.mp4'
+      'https://example.test/master-v1a1.m3u8', 'https://example.test/720-hls4.m3u8'
     ])
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -97,7 +97,7 @@ describe('Samsung player recovery and remote controls', () => {
     await waitFor(() => expect(api.play).toHaveBeenCalledOnce())
     act(() => { listener.oncurrentplaytime(31250); listener.onerror('PLAYER_ERROR_CONNECTION_FAILED') })
     await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
-    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/fresh.mp4'))
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/fresh.m3u8'))
     expect(getMediaLinks).toHaveBeenCalledWith(77, { refresh: true, signal: expect.any(AbortSignal) })
     expect(api.seekTo).toHaveBeenLastCalledWith(31250, expect.any(Function), expect.any(Function))
     expect(onTimeUpdate).toHaveBeenCalledWith(31.25)
@@ -139,7 +139,7 @@ describe('Samsung player recovery and remote controls', () => {
     key(38) // Highlight 1080p
     expect(api.open).toHaveBeenCalledOnce()
     key(13)
-    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/1080.mp4'))
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/1080.m3u8'))
     expect(api.seekTo).toHaveBeenLastCalledWith(42000, expect.any(Function), expect.any(Function))
     expect(state).toBe('PAUSED')
   })
@@ -488,7 +488,7 @@ describe('Samsung player recovery and remote controls', () => {
 
     await waitFor(() => expect(updateDeviceSettings).toHaveBeenCalledWith(99, { supportHevc: 1 }))
     await waitFor(() => expect(getMediaLinks).toHaveBeenCalledWith(77, { refresh: true, signal: expect.any(AbortSignal) }))
-    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/fresh.mp4'))
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith('https://example.test/fresh.m3u8'))
     expect(api.seekTo).toHaveBeenLastCalledWith(54000, expect.any(Function), expect.any(Function))
 
     // Open panel 5 again and switch CDN server to Germany (index 8: 6=hdr, 7=Netherlands, 8=Germany).

@@ -16,13 +16,14 @@ import {
 } from '../api/speedtest'
 import {
   getLocalSettings,
+  isTrustedDefaultApiBase,
   normalizeApiBaseUrl,
   sanitizeHiddenMenuItems,
   saveLocalSettings,
   VideoQuality,
   PlayerType
 } from '../storage'
-import { applyPreferredDeviceDefaults } from '../preferredDefaults'
+import { applyPreferredDeviceDefaults, isHevcMain10UnsafeModel, setHevcUserOverride } from '../preferredDefaults'
 import { LoadingState } from '../components/LoadingSpinner'
 import { OPTIONAL_MENU_CONFIGS } from '../components/SideMenu'
 import { useKeyboardNavigation } from '../hooks'
@@ -143,8 +144,13 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [mirrorOpen, setMirrorOpen] = useState(false)
   const [mirrorDraft, setMirrorDraft] = useState('')
   const [mirrorError, setMirrorError] = useState<string | null>(null)
+  const [mirrorPendingConfirm, setMirrorPendingConfirm] = useState<{ url: string; origin: string } | null>(null)
   const [mirrorFocusIndex, setMirrorFocusIndex] = useState(0)
   const mirrorInputRef = useRef<HTMLInputElement | null>(null)
+
+  // Samsung TU7000 HEVC/HDR warning confirmation modal state
+  const [hevcConfirmKey, setHevcConfirmKey] = useState<'supportHevc' | 'supportHdr' | null>(null)
+  const [hevcConfirmFocusIndex, setHevcConfirmFocusIndex] = useState(0)
 
   const abortSpeedtest = useCallback(() => {
     speedtestAbortRef.current?.abort()
@@ -265,6 +271,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const openMirrorModal = useCallback(() => {
     setMirrorDraft(apiBaseUrl || '')
     setMirrorError(null)
+    setMirrorPendingConfirm(null)
     setMirrorFocusIndex(0)
     setMirrorOpen(true)
   }, [apiBaseUrl])
@@ -273,14 +280,37 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     mirrorInputRef.current?.blur()
     setMirrorOpen(false)
     setMirrorError(null)
+    setMirrorPendingConfirm(null)
   }, [])
 
   const handleSaveMirror = useCallback(() => {
     const normalized = typeof normalizeApiBaseUrl === 'function'
       ? normalizeApiBaseUrl(mirrorDraft)
-      : (/^https?:\/\/[^/\s]+/i.test(mirrorDraft.trim()) ? mirrorDraft.trim().replace(/\/+$/, '') : undefined)
+      : undefined
     if (!normalized) {
+      if (apiBaseUrl && typeof normalizeApiBaseUrl === 'function' && !normalizeApiBaseUrl(apiBaseUrl)) {
+        saveLocalSettings({ apiBaseUrl: undefined })
+        if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(null)
+        setApiBaseUrl(undefined)
+      }
+      setMirrorPendingConfirm(null)
       setMirrorError(t.apiMirrorInvalid)
+      return
+    }
+    const isDefaultTrusted = typeof isTrustedDefaultApiBase === 'function'
+      ? isTrustedDefaultApiBase(normalized)
+      : normalized === DEFAULT_API_BASE_URL
+    if (!isDefaultTrusted && mirrorPendingConfirm?.url !== normalized) {
+      let origin = normalized
+      try {
+        origin = new URL(normalized).origin
+      } catch {
+        setMirrorError(t.apiMirrorInvalid)
+        return
+      }
+      setMirrorError(null)
+      setMirrorPendingConfirm({ url: normalized, origin })
+      setMirrorFocusIndex(1)
       return
     }
     saveLocalSettings({ apiBaseUrl: normalized })
@@ -289,7 +319,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     setApiBaseUrl(normalized)
     setStatusMessage(t.apiMirrorSaved)
     closeMirrorModal()
-  }, [mirrorDraft, t.apiMirrorInvalid, t.apiMirrorSaved, closeMirrorModal])
+  }, [apiBaseUrl, mirrorDraft, mirrorPendingConfirm, t.apiMirrorInvalid, t.apiMirrorSaved, closeMirrorModal])
 
   const handleResetMirror = useCallback(() => {
     saveLocalSettings({ apiBaseUrl: undefined })
@@ -299,6 +329,18 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     setStatusMessage(t.apiMirrorSaved)
     closeMirrorModal()
   }, [t.apiMirrorSaved, closeMirrorModal])
+
+  const confirmHevcEnable = useCallback(() => {
+    if (!hevcConfirmKey || !settings) {
+      setHevcConfirmKey(null)
+      return
+    }
+    const key = hevcConfirmKey
+    setHevcConfirmKey(null)
+    if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
+    setSettings({ ...settings, [key]: 1 })
+    void saveSettingChange(key, 1)
+  }, [hevcConfirmKey, settings, saveSettingChange])
 
   const openMenuSectionsModal = useCallback(() => {
     setMenuSectionsFocusIndex(0)
@@ -516,6 +558,22 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     } else if (item.type === 'toggle' && settings && item.key) {
       const currentValue = settings[item.key] as number
       const newValue = currentValue ? 0 : 1
+      if (
+        newValue === 1 &&
+        (item.key === 'supportHevc' || item.key === 'supportHdr') &&
+        typeof isHevcMain10UnsafeModel === 'function' &&
+        isHevcMain10UnsafeModel()
+      ) {
+        setHevcConfirmKey(item.key)
+        setHevcConfirmFocusIndex(0)
+        return
+      }
+      if (newValue === 0 && (item.key === 'supportHevc' || item.key === 'supportHdr')) {
+        const otherKey = item.key === 'supportHevc' ? 'supportHdr' : 'supportHevc'
+        if (!settings[otherKey] && typeof setHevcUserOverride === 'function') {
+          setHevcUserOverride(false)
+        }
+      }
       setSettings({ ...settings, [item.key]: newValue })
       saveSettingChange(item.key, newValue)
     } else if (item.type === 'select') {
@@ -539,6 +597,22 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [columns, focusedCol, focusedRow, activateItem])
 
   const handlers = useMemo(() => {
+    if (hevcConfirmKey) {
+      return {
+        onUp: () => setHevcConfirmFocusIndex(prev => Math.max(0, prev - 1)),
+        onDown: () => setHevcConfirmFocusIndex(prev => Math.min(1, prev + 1)),
+        onLeft: () => setHevcConfirmFocusIndex(0),
+        onRight: () => setHevcConfirmFocusIndex(1),
+        onEnter: () => {
+          if (hevcConfirmFocusIndex === 1) {
+            confirmHevcEnable()
+          } else {
+            setHevcConfirmKey(null)
+          }
+        },
+        onBack: () => setHevcConfirmKey(null)
+      }
+    }
     if (speedtestOpen) {
       const maxIndex = servers.length // 0..servers.length-1 are servers, servers.length is Retest
       return {
@@ -623,6 +697,9 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       onBack: onNavigateToMenu
     }
   }, [
+    hevcConfirmKey,
+    hevcConfirmFocusIndex,
+    confirmHevcEnable,
     speedtestOpen,
     speedtestRunning,
     speedtestFocusIndex,
@@ -949,6 +1026,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                 onInput={(e) => {
                   setMirrorDraft((e.target as HTMLInputElement).value)
                   setMirrorError(null)
+                  setMirrorPendingConfirm(null)
                 }}
                 onKeyDown={(e) => {
                   if (e.keyCode === 13) {
@@ -960,6 +1038,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
               />
             </div>
             {mirrorError && <p class="settings-mirror-error" role="alert">{mirrorError}</p>}
+            {mirrorPendingConfirm && (
+              <p class="settings-mirror-warning" role="status">
+                {t.apiMirrorConfirmWarning.replace('{origin}', mirrorPendingConfirm.origin)}
+              </p>
+            )}
             <div class="settings-mirror-buttons">
               <button
                 type="button"
@@ -967,7 +1050,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                 onMouseEnter={() => setMirrorFocusIndex(1)}
                 onClick={handleSaveMirror}
               >
-                {t.apiMirrorSave}
+                {mirrorPendingConfirm ? t.apiMirrorConfirmAction : t.apiMirrorSave}
               </button>
               <button
                 type="button"
@@ -984,6 +1067,38 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                 onClick={closeMirrorModal}
               >
                 {t.cancel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {hevcConfirmKey && (
+        <div class="settings-modal-overlay" onClick={() => setHevcConfirmKey(null)}>
+          <div
+            class="settings-modal settings-hevc-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.tu7000HevcConfirmTitle}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 class="settings-modal-title">{t.tu7000HevcConfirmTitle}</h3>
+            <p class="settings-mirror-warning" role="alert">{t.tu7000HevcConfirmWarning}</p>
+            <div class="settings-mirror-buttons">
+              <button
+                type="button"
+                class={`settings-modal-button ${hevcConfirmFocusIndex === 0 ? 'focused' : ''}`}
+                onMouseEnter={() => setHevcConfirmFocusIndex(0)}
+                onClick={() => setHevcConfirmKey(null)}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                class={`settings-modal-button ${hevcConfirmFocusIndex === 1 ? 'focused' : ''}`}
+                onMouseEnter={() => setHevcConfirmFocusIndex(1)}
+                onClick={confirmHevcEnable}
+              >
+                {t.tu7000HevcConfirmAction}
               </button>
             </div>
           </div>

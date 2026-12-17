@@ -22,8 +22,8 @@ import { LoadingState } from './components/LoadingSpinner'
 import { getVisibleMenuCount, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
-import { isAuthenticated, clearTokens, getTokens, getLocalSettings, saveLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
-import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
+import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getLocalSettings, saveLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
 import { launchNativePlayer, getStreamUrl, withHlsAudioIndex, getAvailableQualities } from './webos/player'
@@ -66,6 +66,7 @@ interface PlayerState {
   seasonsSummary?: SeasonSummary[]
   startTime: number
   initialAudioIndex: number
+  authGeneration?: number
   isLive?: boolean
   liveChannelId?: number
   liveCurrentTitle?: string
@@ -200,23 +201,30 @@ export function App() {
   const checkAndRefreshToken = useCallback(async () => {
     setInitializing(true)
     setStartupNetworkError(false)
+    const generation = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     const tokens = getTokens()
     if (!tokens) {
-      setState(prev => ({ ...prev, authenticated: false }))
+      if (typeof getAuthSessionGeneration !== 'function' || generation === getAuthSessionGeneration()) {
+        setState(prev => ({ ...prev, authenticated: false }))
+      }
       setInitializing(false)
       return
     }
 
     if (Date.now() + TOKEN_CLOCK_SKEW_MS >= tokens.expiresAt) {
       try {
-        await forceRefreshTokens(tokens.refresh)
-        setState(prev => ({ ...prev, authenticated: true }))
+        await forceRefreshTokens(tokens.refresh, generation)
+        if (typeof getAuthSessionGeneration !== 'function' || generation === getAuthSessionGeneration()) {
+          setState(prev => ({ ...prev, authenticated: true }))
+        }
       } catch (err) {
-        if (isAuthFailure(err)) {
-          clearTokens()
-          setState(prev => ({ ...prev, authenticated: false }))
-        } else {
-          setStartupNetworkError(true)
+        if (typeof getAuthSessionGeneration !== 'function' || generation === getAuthSessionGeneration()) {
+          if (isAuthFailure(err)) {
+            clearTokens()
+            setState(prev => ({ ...prev, authenticated: false }))
+          } else {
+            setStartupNetworkError(true)
+          }
         }
       }
     } else {
@@ -280,6 +288,7 @@ export function App() {
     playRequestIdRef.current += 1
     playInFlightRef.current = false
     screenFocusRef.current = {}
+    if (typeof cancelPendingMarkTime === 'function') cancelPendingMarkTime()
     clearTokens()
     clearReturnTo()
     clearAllPlaybackProgress()
@@ -475,14 +484,18 @@ export function App() {
   const handleTimeUpdate = useCallback((time: number, target?: PlaybackProgressTarget) => {
     const floored = Math.floor(time)
     if (!Number.isFinite(floored) || floored <= 0) return
+    if (!stateRef.current.authenticated) return
+    const currentGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     const player = stateRef.current.player
+    if (player?.authGeneration !== undefined && player.authGeneration !== currentGen) return
     const itemId = target ? target.itemId : player?.itemId
     if (!itemId) return
     markTime({
       id: itemId,
       time: floored,
       video: target ? target.video : (player?.video ?? 1),
-      season: target ? target.season : player?.season
+      season: target ? target.season : player?.season,
+      authGeneration: player?.authGeneration ?? currentGen
     }).catch(err => {
       if (import.meta.env.DEV) console.error('markTime failed:', err)
     })
@@ -504,11 +517,13 @@ export function App() {
 
   const handlePlayTrailer = useCallback((url: string, title: string) => {
     const requestId = ++playRequestIdRef.current
+    const playAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     // Show the same preparing spinner as VOD so pointer clicks feel acknowledged
     // before the player mounts (trailers have no async prefetch).
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null, player: null }))
     window.setTimeout(() => {
       if (playRequestIdRef.current !== requestId) return
+      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
       setState(prev => ({
         ...prev,
         playerPreparing: false,
@@ -530,10 +545,12 @@ export function App() {
   const handlePlayChannel = useCallback((channel: TVChannel, channels: TVChannel[], index: number) => {
     if (!channel.url) return
     const requestId = ++playRequestIdRef.current
+    const playAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     screenFocusRef.current['livetv'] = { row: index, col: 0 }
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null, player: null }))
     window.setTimeout(() => {
       if (playRequestIdRef.current !== requestId) return
+      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
       setState(prev => ({
         ...prev,
         playerPreparing: false,
@@ -580,6 +597,7 @@ export function App() {
     playInFlightRef.current = true
     const requestId = ++playRequestIdRef.current
 
+    const playAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     const localSettings = getLocalSettings()
     setState(prev => ({ ...prev, playerPreparing: true, playbackError: null }))
 
@@ -603,8 +621,10 @@ export function App() {
         })
       }
       if (playRequestIdRef.current !== requestId) return
+      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
       const item = await getItem(itemId)
       if (playRequestIdRef.current !== requestId) return
+      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
       const isSeries = Boolean(item.seasons && item.seasons.length > 0)
       const episodeNeighbors = isSeries
         ? getEpisodeNeighbors(item.seasons, season, episode)
@@ -666,6 +686,7 @@ export function App() {
         getDeviceInfo().catch(() => null)
       ])
       if (playRequestIdRef.current !== requestId) return
+      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
 
       if (linksResult) {
         if (linksResult.files.length > 0) files = linksResult.files
@@ -739,7 +760,8 @@ export function App() {
             nextEpisode: episodeNeighbors.nextEpisode,
             seasonsSummary: isSeries ? buildSeasonsSummary(item.seasons) : buildVideosSummary(item.videos),
             startTime,
-            initialAudioIndex
+            initialAudioIndex,
+            authGeneration: playAuthGen
           }
         }))
       } else {
@@ -752,6 +774,7 @@ export function App() {
       }
     } catch (err) {
       if (playRequestIdRef.current !== requestId) return
+      if (typeof getAuthSessionGeneration === 'function' && playAuthGen !== getAuthSessionGeneration()) return
       const rawMessage = err instanceof Error ? err.message.trim() : ''
       const safeDetail = rawMessage && !/https?:\/\//i.test(rawMessage) ? rawMessage : ''
       const message = safeDetail

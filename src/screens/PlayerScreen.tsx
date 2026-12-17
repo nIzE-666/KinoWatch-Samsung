@@ -3,7 +3,7 @@ import type { JSX } from 'preact'
 import { Audio, Subtitle, TVChannel, VideoFile } from '../api/kinopub'
 import { isTizen, setScreensaver } from '../platform/tizen'
 import { withHlsAudioIndex, getStreamUrl, getAvailableQualities } from '../platform/media'
-import { saveAudioPreference, getAudioTrackName, type PlayerType } from '../storage'
+import { saveAudioPreference, getAudioTrackName, getAuthSessionGeneration, type PlayerType } from '../storage'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
 import { convertSrtUrlToVtt, isSrtUrl, sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
@@ -86,6 +86,7 @@ export interface PlayerProps {
   files?: VideoFile[]
   streamingType?: string
   initialQuality?: string
+  initialPaused?: boolean
   vodEngine?: PlayerType
   onVodEngineChange?: (engine: PlayerType) => void
   onQualityChange?: (quality: string) => void
@@ -158,6 +159,7 @@ export function PlayerScreen({
   streamingType,
   preferHttp = false,
   initialQuality,
+  initialPaused = false,
   onQualityChange,
   startTime = 0,
   initialAudioIndex = 0,
@@ -188,7 +190,8 @@ export function PlayerScreen({
   const mseFallbackTriedRef = useRef(false)
   const liveStreamRef = useRef(false)
   const lastHlsErrorRef = useRef<string | null>(null)
-  const userPausedRef = useRef(false)
+  const userPausedRef = useRef(Boolean(initialPaused))
+  const sessionAuthGenRef = useRef(typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0)
   const reloadListenerCleanupRef = useRef<(() => void) | null>(null)
 
   const availableQualities = useMemo(() => getAvailableQualities(files), [files])
@@ -254,11 +257,15 @@ export function PlayerScreen({
 
   const reportTime = useCallback((value: number) => {
     if (!onTimeUpdate) return
+    if (typeof getAuthSessionGeneration === 'function' && sessionAuthGenRef.current !== getAuthSessionGeneration()) {
+      return
+    }
     if (progressTarget) onTimeUpdate(value, progressTarget)
     else onTimeUpdate(value)
   }, [onTimeUpdate, progressTarget])
 
   useEffect(() => {
+    sessionAuthGenRef.current = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     endedNavigationRef.current = false
     skipCleanupFlushRef.current = false
     startTimeAppliedRef.current = false
@@ -268,7 +275,7 @@ export function PlayerScreen({
     mseFallbackTriedRef.current = false
     liveStreamRef.current = false
     lastHlsErrorRef.current = null
-    userPausedRef.current = false
+    userPausedRef.current = Boolean(initialPaused)
     reloadListenerCleanupRef.current?.()
     reloadListenerCleanupRef.current = null
     // Drop previous episode <track> nodes and Blob URLs — same <video> is reused across auto-next.
@@ -302,7 +309,7 @@ export function PlayerScreen({
     setPrimaryControlsActive(false)
     setPrimaryControlFocus('play')
     setEpisodesFocus(resolveEpisodesFocus(seasonsSummary, season, episode))
-  }, [url, initialAudioIndex, audios.length, initialQuality, availableQualities[0], seasonsSummary, season, episode, clearVideoTracks])
+  }, [url, initialAudioIndex, audios.length, initialQuality, initialPaused, availableQualities[0], seasonsSummary, season, episode, clearVideoTracks])
 
   const flushTime = useCallback((time?: number) => {
     const video = videoRef.current
@@ -445,7 +452,9 @@ export function PlayerScreen({
       if (recoverLiveEdge(video)) {
         hls.startLoad()
       }
-      playVideo(video)
+      if (!userPausedRef.current) {
+        playVideo(video)
+      }
     }
     const onHlsError = (_event: string, data: { fatal?: boolean; type?: string; details?: string }) => {
       lastHlsErrorRef.current = `${data.fatal ? 'fatal' : 'warn'} ${data.type || '?'}: ${data.details || '?'}`
@@ -555,7 +564,9 @@ export function PlayerScreen({
     if (!video) return
     if (video.paused) {
       userPausedRef.current = false
-      playVideo(video)
+      if (!userPausedRef.current) {
+        playVideo(video)
+      }
     } else {
       userPausedRef.current = true
       video.pause()
@@ -1017,7 +1028,9 @@ export function PlayerScreen({
         setCurrentTime(startTime)
         lastTimeRef.current = startTime
       }
-      playVideo(video)
+      if (!userPausedRef.current) {
+        playVideo(video)
+      }
     }
 
     const handleError = () => {

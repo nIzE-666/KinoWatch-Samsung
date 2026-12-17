@@ -1,5 +1,50 @@
 export const QUALITY_ORDER = ['2160p', '1080p', '720p', '480p'] as const
 
+export interface MediaVideoFile {
+  quality: string
+  codec?: string
+  h265?: boolean
+  hevc?: boolean
+  hdr?: boolean
+  profile?: string
+  bitDepth?: number
+  url: { http?: string; hls?: string; hls2?: string; hls4?: string }
+}
+
+const HEVC_CODEC_RE = /\b(?:hevc|h\.?265|hev1|hvc1|x265)\b/i
+const MAIN10_RE = /\b(?:main\s*10|10\s*-?bit|hdr10\+?|dolby\s*vision|dv|hlg|p010)\b|hvc1\.2\.|hev1\.2\./i
+const EIGHT_BIT_RE = /\b(?:main\s*8|8\s*-?bit)\b/i
+const URL_HEVC_MAIN10_RE = /(?:hevc|h265|x265).*?(?:main10|10bit|hdr)|(?:main10|10bit|hdr).*?(?:hevc|h265|x265)/i
+const URL_HEVC_TOKEN_RE = /(?:^|[/_.-])(?:hevc|h265|x265|main10|10bit)(?:$|[/_.-])/i
+
+/** Detect HEVC Main10 / 10-bit H.265 file variants unsafe on TU7000 AVPlay. Allows 4K AVC/H.264. */
+export function isUnsafeHevcMain10File(file?: MediaVideoFile | null): boolean {
+  if (!file) return false
+  const codecStr = file.codec || ''
+  const profileStr = file.profile || ''
+  const isHevcMeta = Boolean(file.hevc || file.h265 || HEVC_CODEC_RE.test(codecStr))
+  const isTenBitOrHdr = Boolean(
+    file.hdr ||
+    (typeof file.bitDepth === 'number' && file.bitDepth >= 10) ||
+    MAIN10_RE.test(profileStr) ||
+    MAIN10_RE.test(codecStr)
+  )
+  if (isHevcMeta && isTenBitOrHdr) return true
+  if (isHevcMeta && (!profileStr || !EIGHT_BIT_RE.test(profileStr)) && !(typeof file.bitDepth === 'number' && file.bitDepth <= 8)) {
+    return true
+  }
+  const urls = [file.url?.hls, file.url?.hls4, file.url?.hls2, file.url?.http].filter(Boolean) as string[]
+  if (urls.some(u => URL_HEVC_MAIN10_RE.test(u) || (file.hdr && URL_HEVC_TOKEN_RE.test(u)))) {
+    return true
+  }
+  return false
+}
+
+export function filterSafeVideoFiles<T extends MediaVideoFile>(files: T[], unsafeModel: boolean): T[] {
+  if (!unsafeModel) return files
+  return files.filter(file => !isUnsafeHevcMain10File(file))
+}
+
 export function getAvailableQualities(
   files?: Array<{ quality: string }> | null
 ): string[] {
@@ -8,7 +53,7 @@ export function getAvailableQualities(
 }
 
 export function getStreamUrl(
-  files: Array<{ quality: string; url: { http?: string; hls?: string; hls2?: string; hls4?: string } }>,
+  files: MediaVideoFile[],
   preferredQuality?: string,
   streamingType?: string,
   options?: { preferClassicHls?: boolean; preferHttp?: boolean }

@@ -178,9 +178,11 @@ describe('storage', () => {
       expect(getSavedDisplayModePreference(DISPLAY_MODE_PREF_LIMIT + 5)).toBe('auto')
     })
 
-    it('normalizes valid http(s) apiBaseUrl and drops invalid values', () => {
+    it('normalizes valid https apiBaseUrl and rejects http/userinfo/invalid values', () => {
       expect(normalizeApiBaseUrl('https://mirror.example.com///')).toBe('https://mirror.example.com')
-      expect(normalizeApiBaseUrl('http://10.0.0.5:8080/kp/')).toBe('http://10.0.0.5:8080/kp')
+      expect(normalizeApiBaseUrl('https://mirror.example.com:8443/kp/')).toBe('https://mirror.example.com:8443/kp')
+      expect(normalizeApiBaseUrl('http://10.0.0.5:8080/kp/')).toBeUndefined()
+      expect(normalizeApiBaseUrl('https://user:pass@mirror.example.com')).toBeUndefined()
       expect(normalizeApiBaseUrl('ftp://invalid.example')).toBeUndefined()
       expect(normalizeApiBaseUrl('not-a-url')).toBeUndefined()
 

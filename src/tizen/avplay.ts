@@ -173,6 +173,16 @@ export class SamsungAVPlayer {
     }
   }
 
+  openAndPlay(
+    url: string,
+    startSeconds = 0,
+    paused = false,
+    timeoutMs = 30000,
+    options?: AVPlayLoadOptions
+  ): Promise<PreparedMedia> {
+    return this.load(url, startSeconds, paused, timeoutMs, options)
+  }
+
   load(url: string, startSeconds = 0, paused = false, timeoutMs = 30000, options?: AVPlayLoadOptions): Promise<PreparedMedia> {
     playerDiagnostic('load', { host: safeHostname(url), kind: /\.m3u8/i.test(url) ? 'hls' : /\.mp4/i.test(url) ? 'mp4' : 'other', resume: startSeconds, paused, live: Boolean(options?.isLive) })
     this.close()
@@ -218,6 +228,12 @@ export class SamsungAVPlayer {
       let setupMethod: string | undefined
       try {
         if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('InvalidURL')
+        if (/\.mp4(?:\?|$|#)/i.test(url)) {
+          setupMethod = 'open'
+          const mp4Err = new Error('HTTP MP4 is unsupported in AVPlay')
+          mp4Err.name = 'UnsupportedMp4Url'
+          throw mp4Err
+        }
         void probeManifest(url)
         this.events.onStage?.('connecting')
         setupMethod = 'open'
