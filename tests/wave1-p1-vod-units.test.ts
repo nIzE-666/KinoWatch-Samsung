@@ -206,11 +206,13 @@ describe('Wave 1 P1 #07, #08, #14, #18, #19, #20 unit regressions', () => {
       video.seekable = createMockTimeRanges([[0, 600]])
       video.dispatch('loadedmetadata')
       video.dispatch('canplay')
-      await loadPromise
 
       expect(video.currentTime).toBeCloseTo(3.2, 1)
       video.dispatch('seeked')
+      video.dispatch('playing')
+      video.currentTime = 3.5
       video.dispatch('timeupdate')
+      await loadPromise
       expect(events.onTime).toHaveBeenCalledWith(3.2)
 
       // Calling seek() when the underlying video stays stuck at 0 must NOT lie by returning true!
@@ -225,7 +227,7 @@ describe('Wave 1 P1 #07, #08, #14, #18, #19, #20 unit regressions', () => {
         onWarning: vi.fn()
       }
       const stuckPlayer = new SamsungVodMsePlayer(stuckVideo as unknown as HTMLVideoElement, stuckEvents)
-      const p = stuckPlayer.load('https://cdn.test/master-v1a1.m3u8', 0, false)
+      const p = stuckPlayer.load('https://cdn.test/master-v1a1.m3u8', 0, true)
       stuckVideo.dispatch('canplay')
       await p
 
@@ -274,6 +276,9 @@ describe('Wave 1 P1 #07, #08, #14, #18, #19, #20 unit regressions', () => {
       const player = new SamsungVodMsePlayer(video as unknown as HTMLVideoElement, events)
       const loadPromise = player.load('https://cdn.test/master-v1a1.m3u8', 0, false)
       video.dispatch('canplay')
+      video.dispatch('playing')
+      video.currentTime = 0.5
+      video.dispatch('timeupdate')
       await loadPromise
 
       const hls = mockHlsInstances[0]
@@ -302,6 +307,9 @@ describe('Wave 1 P1 #07, #08, #14, #18, #19, #20 unit regressions', () => {
       const player = new SamsungVodMsePlayer(video as unknown as HTMLVideoElement, events)
       const loadPromise = player.load('https://cdn.test/master-v1a1.m3u8', 0, false)
       video.dispatch('canplay')
+      video.dispatch('playing')
+      video.currentTime = 0.5
+      video.dispatch('timeupdate')
       await loadPromise
       video.dispatch('playing')
 

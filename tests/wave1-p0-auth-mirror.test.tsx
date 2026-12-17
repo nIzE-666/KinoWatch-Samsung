@@ -12,7 +12,8 @@ import {
   normalizeApiBaseUrl,
   saveLocalPlaybackProgress,
   saveLocalSettings,
-  saveTokens
+  saveTokens,
+  trustCustomApiOrigin
 } from '../src/storage'
 import {
   cancelPendingMarkTime,
@@ -83,11 +84,13 @@ describe('Wave 1 P0 #01-#04 regressions: auth isolation, markTime ownership, mir
       )
 
       const deferredRefreshA = createDeferred<Response>()
-      vi.stubGlobal('fetch', vi.fn(() => deferredRefreshA.promise))
+      const fetchMock = vi.fn(() => deferredRefreshA.promise)
+      vi.stubGlobal('fetch', fetchMock)
 
-      const refreshPromiseA = forceRefreshTokens()
+      const refreshPromiseA = forceRefreshTokens('refresh-A')
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
-      // Account A logs out and Account B signs in while A's refresh HTTP call is still in flight.
+      // Account A logs out and Account B signs in while A's refresh HTTP call is genuinely in flight.
       clearTokens()
       saveTokens(
         { access: 'access-B', refresh: 'refresh-B', expiresAt: Date.now() + 3_600_000 },
@@ -109,9 +112,11 @@ describe('Wave 1 P0 #01-#04 regressions: auth isolation, markTime ownership, mir
       )
 
       const deferredRefresh = createDeferred<Response>()
-      vi.stubGlobal('fetch', vi.fn(() => deferredRefresh.promise))
+      const fetchMock = vi.fn(() => deferredRefresh.promise)
+      vi.stubGlobal('fetch', fetchMock)
 
-      const refreshPromise = forceRefreshTokens()
+      const refreshPromise = forceRefreshTokens('refresh-A')
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
       clearTokens()
       expect(getTokens()).toBeNull()
 
@@ -327,7 +332,8 @@ describe('Wave 1 P0 #01-#04 regressions: auth isolation, markTime ownership, mir
         { access: 'access-A', refresh: 'refresh-A', expiresAt: Date.now() + 3_600_000 },
         { newSession: true }
       )
-      // Configure custom primary mirror so failover candidates = [custom, default].
+      // Configure a trusted custom primary mirror so failover candidates = [custom, default].
+      trustCustomApiOrigin('https://primary-mirror.example')
       saveLocalSettings({ apiBaseUrl: 'https://primary-mirror.example' })
 
       const requestedUrls: string[] = []
