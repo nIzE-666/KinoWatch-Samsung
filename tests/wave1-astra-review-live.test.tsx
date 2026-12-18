@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact'
+import { act, cleanup, fireEvent, render } from '@testing-library/preact'
 import { I18nProvider } from '../src/i18n'
 import { KEY_CODES } from '../src/hooks'
 import type { AVPlayApi, AVPlayListener, AVPlayState } from '../src/tizen/avplay'
@@ -82,13 +82,20 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
   ]
 
   const key = (keyCode: number) => fireEvent.keyDown(document, { keyCode })
+  const flushMicrotasks = async () => {
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve()
+      }
+    })
+  }
 
   beforeEach(() => {
     vi.clearAllMocks()
     clearLiveEngineCache()
     hlsInstances.length = 0
     hlsSupported = true
-    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.useFakeTimers()
 
     avState = 'NONE'
     avApi = {
@@ -146,7 +153,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
       </I18nProvider>
     )
 
-    await waitFor(() => expect(hlsInstances.length).toBe(1))
+    await flushMicrotasks()
+    expect(hlsInstances.length).toBe(1)
     const video = document.querySelector('video.live-video') as HTMLVideoElement
     video.currentTime = 5
     fireEvent.playing(video)
@@ -160,7 +168,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
 
     // Watchdog MUST trigger reconnect (not stuck for 30s)!
     await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
-    await waitFor(() => expect(hlsInstances.length).toBe(2))
+    await flushMicrotasks()
+    expect(hlsInstances.length).toBe(2)
     expect(getCachedLiveEngine(1)).toBeUndefined()
   })
 
@@ -178,7 +187,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
       </I18nProvider>
     )
 
-    await waitFor(() => expect(hlsInstances.length).toBe(1))
+    await flushMicrotasks()
+    expect(hlsInstances.length).toBe(1)
     const video = document.querySelector('video.live-video') as HTMLVideoElement
     video.currentTime = 1
     fireEvent.playing(video)
@@ -211,7 +221,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
       </I18nProvider>
     )
 
-    await waitFor(() => expect(hlsInstances.length).toBe(1))
+    await flushMicrotasks()
+    expect(hlsInstances.length).toBe(1)
 
     // Open channel list (OK), move down x2 to Channel 3 (no URL), press OK.
     key(KEY_CODES.ENTER)
@@ -228,7 +239,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
     Object.defineProperty(document, 'hidden', { value: false, configurable: true })
     act(() => document.dispatchEvent(new Event('visibilitychange')))
 
-    await waitFor(() => expect(refreshTVChannelUrl).toHaveBeenCalledWith(1, expect.any(AbortSignal)))
+    await flushMicrotasks()
+    expect(refreshTVChannelUrl).toHaveBeenCalledWith(1, expect.any(AbortSignal))
     expect(refreshTVChannelUrl).not.toHaveBeenCalledWith(3, expect.anything())
   })
 
@@ -249,7 +261,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
       </I18nProvider>
     )
 
-    await waitFor(() => expect(hlsInstances.length).toBe(1))
+    await flushMicrotasks()
+    expect(hlsInstances.length).toBe(1)
 
     // Fatal MSE codec error tears down MSE and enters rAF + 50ms decoder release wait.
     act(() => {
@@ -267,16 +280,14 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
     key(KEY_CODES.ENTER)
 
     // Flush microtasks so fast refreshTVChannelUrl resolves -> AVPlay.open MUST STILL wait for rAF + 50ms!
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+    await flushMicrotasks()
     expect(refreshTVChannelUrl).toHaveBeenCalledTimes(1)
     expect(avApi.open).not.toHaveBeenCalled()
 
     // Once rAF + 50ms elapses, AVPlay.open fires cleanly with the fresh URL!
     await act(async () => { await vi.advanceTimersByTimeAsync(100) })
-    await waitFor(() => expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-fast.m3u8'))
+    await flushMicrotasks()
+    expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-fast.m3u8')
   })
 
   it('R2 #10 (P1 #25): starts 50ms decoder-release timer strictly AFTER 20ms rAF completes (not open at 69ms, opens at 70ms) even after cancelled+retried manual refresh', async () => {
@@ -316,7 +327,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
         </I18nProvider>
       )
 
-      await waitFor(() => expect(hlsInstances.length).toBe(1))
+      await flushMicrotasks()
+      expect(hlsInstances.length).toBe(1)
 
       // Fatal MSE format error at t=0ms tears down MSE and starts rAF(20ms) + 50ms wait.
       act(() => {
@@ -331,10 +343,7 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
       // Immediately press Up + OK (manual refresh) at t=0ms -> cancels auto-switch and retries with instant URL refresh.
       key(KEY_CODES.UP)
       key(KEY_CODES.ENTER)
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-      })
+      await flushMicrotasks()
       expect(refreshTVChannelUrl).toHaveBeenCalledTimes(1)
 
       // t=49ms: NOT opened yet.
@@ -351,7 +360,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
 
       // t=70ms (exact 20ms rAF + 50ms settle boundary): AVPlay.open fires!
       await act(async () => { await vi.advanceTimersByTimeAsync(1) })
-      await waitFor(() => expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-exact-70ms.m3u8'))
+      await flushMicrotasks()
+      expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-exact-70ms.m3u8')
     } finally {
       rafSpy.mockRestore()
       cancelRafSpy.mockRestore()
@@ -394,7 +404,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
         </I18nProvider>
       )
 
-      await waitFor(() => expect(hlsInstances.length).toBe(1))
+      await flushMicrotasks()
+      expect(hlsInstances.length).toBe(1)
 
       // MSE error at t=0ms -> rAF finishes at t=20ms (deadline = 70ms).
       act(() => {
@@ -412,10 +423,7 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
       // Press Up + OK at t=30ms -> cancels timer and retries immediately.
       key(KEY_CODES.UP)
       key(KEY_CODES.ENTER)
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-      })
+      await flushMicrotasks()
 
       // t=69ms: STILL NOT open!
       await act(async () => { await vi.advanceTimersByTimeAsync(39) })
@@ -423,7 +431,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
 
       // t=70ms: opens with refreshed URL!
       await act(async () => { await vi.advanceTimersByTimeAsync(1) })
-      await waitFor(() => expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-after-raf.m3u8'))
+      await flushMicrotasks()
+      expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-after-raf.m3u8')
       unmount()
 
       // Direct AVPlay first startup (when MSE is unsupported) opens immediately with 0ms delay.
@@ -441,7 +450,8 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
           />
         </I18nProvider>
       )
-      await waitFor(() => expect(avApi.open).toHaveBeenCalledWith(channels[0].url))
+      await flushMicrotasks()
+      expect(avApi.open).toHaveBeenCalledWith(channels[0].url)
     } finally {
       hlsSupported = true
       rafSpy.mockRestore()

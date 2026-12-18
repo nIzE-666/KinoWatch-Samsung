@@ -500,8 +500,11 @@ CI AST Gate & Script Hardening (**#71–#83**, **2026-12-18**, PC-verified):
   (`904.62 KiB`) raw / **273 237 B** (`266.83 KiB` zlib-9; `273.82 kB` Vite
   gzip) (`+12.13 kB` raw / `+3.77 kB` gzip vs Wave 3 `914 203 B`), `verify:bundle`
   PASS (`762` CSS rules, `2 991` declarations, 0 Acorn ES2019 errors, 0 banned
-  CSS features, 0 `.remote-debug`, 0 webOS/diagnostics leakage). Real-TV
-  re-verification on UE43TU7090UXRU pending next device session.
+  CSS features, 0 `.remote-debug`, 0 webOS/diagnostics leakage). Automated PC
+  baseline: **1153 passing tests** across **91 test files** (`tsc --noEmit` 0
+  errors, `eslint` + Preact hooks 0 errors, `stylelint` 0 errors and 0
+  `flexbox-gap` warnings). Real-TV re-verification on UE43TU7090UXRU pending
+  next device session.
 
 ## 1. Product and platform constraints
 
