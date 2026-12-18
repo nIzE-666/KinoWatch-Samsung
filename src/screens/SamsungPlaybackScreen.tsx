@@ -27,8 +27,13 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     || (routingFiles.length === 1 ? routingFiles[0] : undefined)
   const requestedType = props.streamingType?.trim().toLowerCase()
   const isConfirmedHlsUrl = (u?: string) => Boolean(u && /\.m3u8(?:\?|$|#)/i.test(u))
-  const mp4 = selectedFile?.url.http
-    || ((requestedType === 'http' || !isConfirmedHlsUrl(props.url)) ? props.url : '')
+  const isExplicitHlsType = requestedType === 'hls' || requestedType === 'hls4' || requestedType === 'hls2'
+  // If file metadata exists, ONLY trust its explicit url.http field as an MP4 source.
+  // Without file metadata (e.g. trailers), reject explicit HLS types and confirmed .m3u8 URLs
+  // so an HLS4 fallback or opaque HLS4 URL is never routed into HTML MP4 playback.
+  const mp4 = selectedFile
+    ? (selectedFile.url.http || '')
+    : (isExplicitHlsType || isConfirmedHlsUrl(props.url) ? '' : (props.url || ''))
   let nativeHlsUrl = ''
   let nativeStreamingType = props.streamingType
   let selectedFromClassicHlsField = false
@@ -53,11 +58,11 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       nativeHlsUrl = selectedFile.url.hls2
       nativeStreamingType = 'hls2'
     }
-  } else if (
-    requestedType !== 'http' &&
-    (requestedType === 'hls' || requestedType === 'hls4' || requestedType === 'hls2' || isConfirmedHlsUrl(props.url))
-  ) {
+  } else if (isExplicitHlsType || isConfirmedHlsUrl(props.url)) {
     nativeHlsUrl = props.url
+    if (requestedType === 'http') {
+      nativeStreamingType = undefined
+    }
   }
   const [htmlMp4Fallback, setHtmlMp4Fallback] = useState<HtmlMp4FallbackRequest | null>(null)
   const [restart, setRestart] = useState<Partial<PlayerProps> & { count: number }>({ count: 0 })
@@ -186,7 +191,12 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     const localSettings = getLocalSettings()
     const preferAc3 = Boolean(localSettings.preferAc3)
     const effectiveVodEngine = props.vodEngine ?? localSettings.playerType
-    const withAudio = withHlsAudioIndex(nativeHlsUrl, props.initialAudioIndex || 0)
+    // Only rewrite classic HLS master-v1aN audio segment when confirmed classic 'hls' —
+    // never mutate explicit 'hls4' or 'hls2' URLs (even if their filename contains master-v1a1.m3u8).
+    const isClassicHlsCandidate = selectedFromClassicHlsField || nativeStreamingType === 'hls'
+    const withAudio = isClassicHlsCandidate
+      ? withHlsAudioIndex(nativeHlsUrl, props.initialAudioIndex || 0)
+      : nativeHlsUrl
     // Never append ?ac3default=1 when starting on MSE (Chromium 69 MediaSource rejects AC-3 in SourceBuffer).
     // Only route to MSE when confirmed muxed classic HLS (selectedFile.url.hls or explicit streamingType === 'hls').
     // Never guess muxed classic HLS from filename alone (e.g. /hls4/master-v1a1.m3u8).
@@ -203,6 +213,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       <SamsungPlayerScreen
         {...props}
         url={resolvedNativeUrl}
+        initialQuality={quality}
         streamingType={nativeStreamingType}
         vodEngine={effectiveVodEngine}
         onFallbackToHtmlMp4={(request) => {

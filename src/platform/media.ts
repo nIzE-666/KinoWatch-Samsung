@@ -52,12 +52,19 @@ export function getAvailableQualities(
   return QUALITY_ORDER.filter(q => files.some(f => f.quality === q))
 }
 
-export function getStreamUrl(
+export type ResolvedStreamType = 'hls' | 'hls4' | 'hls2' | 'http'
+
+export interface ResolvedStreamSelection {
+  url: string
+  type: ResolvedStreamType
+}
+
+export function getStreamUrlWithType(
   files: MediaVideoFile[],
   preferredQuality?: string,
   streamingType?: string,
   options?: { preferClassicHls?: boolean; preferHttp?: boolean }
-): string | null {
+): ResolvedStreamSelection | null {
   if (!files || files.length === 0) return null
 
   const qualityOrder = [...QUALITY_ORDER]
@@ -78,27 +85,40 @@ export function getStreamUrl(
   }
 
   const url = selectedFile.url
-  const type = streamingType?.trim().toLowerCase() as keyof typeof url | undefined
+  const rawType = streamingType?.trim().toLowerCase()
+  const type: ResolvedStreamType | undefined =
+    rawType === 'hls' || rawType === 'hls4' || rawType === 'hls2' || rawType === 'http'
+      ? rawType
+      : undefined
 
-  if (options?.preferHttp && url.http) return url.http
+  if (options?.preferHttp && url.http) return { url: url.http, type: 'http' }
 
   // Respect an explicit user/device streamingType (http, hls4, hls2, hls) before preferClassicHls.
-  if (type && url[type]) return url[type]
+  if (type && url[type]) return { url: url[type]!, type }
 
   // Classic HLS embeds озвучка as master-v1a1/a2… — faster startup and needed for builtin/MSE track switch.
   if (options?.preferClassicHls && url.hls) {
-    return url.hls
+    return { url: url.hls, type: 'hls' }
   }
 
-  const fallbackOrder: (keyof typeof url)[] = options?.preferClassicHls
+  const fallbackOrder: ResolvedStreamType[] = options?.preferClassicHls
     ? ['hls', 'hls4', 'hls2', 'http']
     : ['hls4', 'hls2', 'hls', 'http']
 
   for (const key of fallbackOrder) {
-    if (url[key]) return url[key]
+    if (url[key]) return { url: url[key]!, type: key }
   }
 
   return null
+}
+
+export function getStreamUrl(
+  files: MediaVideoFile[],
+  preferredQuality?: string,
+  streamingType?: string,
+  options?: { preferClassicHls?: boolean; preferHttp?: boolean }
+): string | null {
+  return getStreamUrlWithType(files, preferredQuality, streamingType, options)?.url ?? null
 }
 
 const HLS_AUDIO_SEGMENT_RE = /((?:master|index)-v\d+-?a)\d+/i

@@ -138,6 +138,7 @@ vi.mock('../src/api/kinopub', () => {
 vi.mock('../src/webos/player', () => ({
   launchNativePlayer: vi.fn(),
   getStreamUrl: vi.fn(),
+  getStreamUrlWithType: vi.fn(),
   withHlsAudioIndex: vi.fn((url: string) => url),
   getAvailableQualities: vi.fn((files?: Array<{ quality: string }> | null) => {
     const order = ['2160p', '1080p', '720p', '480p']

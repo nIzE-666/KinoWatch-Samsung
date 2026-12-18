@@ -26,7 +26,7 @@ import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getL
 import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
-import { launchNativePlayer, getStreamUrl, withHlsAudioIndex, getAvailableQualities } from './webos/player'
+import { launchNativePlayer, getStreamUrl, getStreamUrlWithType, withHlsAudioIndex, getAvailableQualities } from './webos/player'
 import { platformBack } from './platform/service'
 import { mergeResumeTime } from './utils/watching'
 import { buildSeasonsSummary, getEpisodeNeighbors, type EpisodeNavigationTarget, type SeasonSummary } from './utils/episodes'
@@ -737,19 +737,22 @@ export function App() {
           ?.toLowerCase()
 
         const normalizedStreamingType = streamingType?.trim().toLowerCase()
-        let streamUrl = getStreamUrl(
-          files || [],
-          preferredQuality,
-          normalizedStreamingType,
-          localSettings.playerType === 'builtin' || isTizen()
-            ? {
-                preferClassicHls:
-                  normalizedStreamingType !== 'hls4' &&
-                  normalizedStreamingType !== 'hls2' &&
-                  normalizedStreamingType !== 'http'
-              }
-            : undefined
-        )
+        const streamSelectionOpts = localSettings.playerType === 'builtin' || isTizen()
+          ? {
+              preferClassicHls:
+                normalizedStreamingType !== 'hls4' &&
+                normalizedStreamingType !== 'hls2' &&
+                normalizedStreamingType !== 'http'
+            }
+          : undefined
+        const resolvedStream = typeof getStreamUrlWithType === 'function'
+          ? getStreamUrlWithType(files || [], preferredQuality, normalizedStreamingType, streamSelectionOpts)
+          : (() => {
+              const legacyUrl = getStreamUrl(files || [], preferredQuality, normalizedStreamingType, streamSelectionOpts)
+              return legacyUrl ? { url: legacyUrl, type: (normalizedStreamingType || 'hls') as 'hls' | 'hls4' | 'hls2' | 'http' } : null
+            })()
+        let streamUrl = resolvedStream?.url || null
+        const resolvedStreamingType = resolvedStream?.type || streamingType
         if (!streamUrl) {
           setState(prev => ({
             ...prev,
@@ -762,7 +765,7 @@ export function App() {
 
         const savedAudio = getSavedAudioPreference(itemId)
         const initialAudioIndex = findAudioIndex(audios, savedAudio)
-        if ((localSettings.playerType === 'builtin' || isTizen()) && initialAudioIndex > 0) {
+        if ((localSettings.playerType === 'builtin' || isTizen()) && initialAudioIndex > 0 && resolvedStreamingType === 'hls') {
           streamUrl = withHlsAudioIndex(streamUrl, initialAudioIndex)
         }
 
@@ -784,7 +787,7 @@ export function App() {
               audios,
               subtitles,
               files: files || [],
-              streamingType,
+              streamingType: resolvedStreamingType,
               initialQuality,
               itemId,
               imdbId: formatImdbId(item.imdb),

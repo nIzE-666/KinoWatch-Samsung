@@ -106,6 +106,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
   private suspended = false
   private isLive = false
   private userPaused = false
+  private ended = false
   private displayMode: DisplayMode = 'letterbox'
   private durationSec = 0
   private currentTimeSec = 0
@@ -115,6 +116,8 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
   private resumeCorrectionTimer = 0
   private resumeSeekListenerCleanup: (() => void) | null = null
   private resetWatchdogClock: (() => void) | null = null
+  private handleUserPlay: (() => void) | null = null
+  private handleUserPause: (() => void) | null = null
 
   constructor(private video: HTMLVideoElement, private events: PlayerEvents) {}
 
@@ -186,6 +189,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
     const current = () => generation === this.generation
     const hardTimeoutMs = options?.hardTimeoutMs ?? 90000
     this.userPaused = Boolean(paused)
+    this.ended = false
     this.isLive = Boolean(options?.isLive)
     this.suspended = false
     this.pendingResumeSec = !this.isLive && startSeconds > 0 ? startSeconds : 0
@@ -196,10 +200,15 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
     return new Promise<PreparedMedia>((resolve, reject) => {
       let settled = false
+      let mediaReady = false
       let prepareStarting = false
       let sawPlayingEvent = false
       let sawClockAdvance = false
       let startupBaselineTime = -1
+      let awaitingResumeConfirm = false
+      let sawResumePlaying = false
+      let sawResumeAdvance = false
+      let resumeBaselineTime = -1
       let timer = 0
       let mediaRecoveries = 0
       let networkRecoveries = 0
@@ -215,6 +224,11 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         return dur > 1 ? Math.max(0, Math.min(sec, dur - 1)) : Math.max(0, sec)
       }
 
+      const stopStallWatchdog = () => {
+        window.clearInterval(this.stallTimer)
+        this.stallTimer = 0
+      }
+
       const clearMediaRecovery = () => {
         window.clearTimeout(this.mediaRecoveryTimer)
         this.mediaRecoveryTimer = 0
@@ -224,7 +238,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         clearMediaRecovery()
         this.mediaRecoveryTimer = window.setTimeout(() => {
           this.mediaRecoveryTimer = 0
-          if (current() && !this.userPaused && !this.suspended && !document.hidden) {
+          if (current() && !this.userPaused && !this.suspended && !this.ended && !document.hidden) {
             fail(new Error('MSE_CODEC_UNSUPPORTED'))
           }
         }, ms)
@@ -271,15 +285,33 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         if (Number.isFinite(this.video.currentTime)) {
           lastObservedTime = this.video.currentTime
         }
+        if (settled && !this.userPaused && !this.ended) {
+          startStallWatchdog()
+        }
+      }
+
+      const completeResumeConfirm = () => {
+        if (!current() || !awaitingResumeConfirm || this.userPaused || this.ended) return
+        awaitingResumeConfirm = false
+        sawResumePlaying = false
+        sawResumeAdvance = false
+        resumeBaselineTime = -1
+        lastClockAdvanceAt = Date.now()
+        if (Number.isFinite(this.video.currentTime)) {
+          lastObservedTime = this.video.currentTime
+        }
+        setScreensaver(false)
+        this.events.onBuffering(false, 100)
+        this.events.onPlaying(true)
+        startStallWatchdog()
       }
 
       const startStallWatchdog = () => {
-        if (this.stallTimer) return
+        if (this.stallTimer || this.ended) return
         lastClockAdvanceAt = Date.now()
         this.stallTimer = window.setInterval(() => {
-          if (!current() || !this.loaded) {
-            window.clearInterval(this.stallTimer)
-            this.stallTimer = 0
+          if (!current() || !this.loaded || this.ended) {
+            stopStallWatchdog()
             return
           }
           // Only suspend watchdog on explicit user pause, seek, suspend, or backgrounding —
@@ -298,6 +330,17 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
             lastClockAdvanceAt = Date.now()
             stallRecoveries = 0
             clearMediaRecovery()
+            if (
+              awaitingResumeConfirm &&
+              !this.video.seeking &&
+              resumeBaselineTime >= 0 &&
+              Math.abs(ct - resumeBaselineTime) > 0.05
+            ) {
+              sawResumeAdvance = true
+              if (sawResumePlaying) {
+                completeResumeConfirm()
+              }
+            }
             return
           }
           if (Date.now() - lastClockAdvanceAt >= POST_START_STALL_MS) {
@@ -392,16 +435,24 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
       this.hls = hls
       this.loaded = true
 
+      const finalizePausedStart = () => {
+        if (!current() || settled) return
+        const rawDur = this.video.duration
+        this.durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.durationSec
+        prepareStarting = false
+        try { this.video.pause() } catch { /* ignore */ }
+        setScreensaver(true)
+        this.events.onPlaying(false)
+        this.events.onBuffering(false, 100)
+        finish(undefined, { duration: this.durationSec, tracks: [], live: this.isLive })
+      }
+
       const finalizePlayingStart = () => {
         if (!current() || settled) return
         const rawDur = this.video.duration
         this.durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.durationSec
         if (this.userPaused) {
-          try { this.video.pause() } catch { /* ignore */ }
-          setScreensaver(true)
-          this.events.onPlaying(false)
-          this.events.onBuffering(false, 100)
-          finish(undefined, { duration: this.durationSec, tracks: [], live: this.isLive })
+          finalizePausedStart()
           return
         }
         prepareStarting = false
@@ -424,15 +475,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         this.durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.durationSec
         verifyOrCorrectResume()
         if (this.userPaused) {
-          try { this.video.pause() } catch { /* ignore */ }
-          setScreensaver(true)
-          this.events.onPlaying(false)
-          this.events.onBuffering(false, 100)
-          finish(undefined, {
-            duration: this.durationSec,
-            tracks: [],
-            live: this.isLive
-          })
+          finalizePausedStart()
           return
         }
         if (alreadyPlayingEvent && sawClockAdvance && !resumeCorrectionInFlight) {
@@ -484,6 +527,106 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         }
       }
 
+      this.handleUserPlay = () => {
+        if (!current() || !this.loaded || this.seeking) return
+        if (settled && !this.userPaused && !this.ended && !this.video.paused && !awaitingResumeConfirm) {
+          startStallWatchdog()
+          return
+        }
+        this.userPaused = false
+        this.ended = false
+        const ct = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+        if (!settled) {
+          // Still awaiting initial startup confirmation: never emit onPlaying(true)
+          // from play() Promise alone; require genuine 'playing' + advancing clock.
+          if (startupBaselineTime < 0 && !this.video.seeking) {
+            startupBaselineTime = ct
+          }
+          if (mediaReady) {
+            completePrepare(sawPlayingEvent)
+          } else {
+            let playResult: Promise<void> | undefined
+            try {
+              playResult = this.video.play()
+            } catch (err) {
+              if (!isAbortError(err)) {
+                setScreensaver(true)
+                this.events.onPlaying(false)
+                fail(new Error('MSE_CODEC_UNSUPPORTED'))
+              }
+              return
+            }
+            if (playResult && typeof playResult.catch === 'function') {
+              playResult.catch((err: unknown) => {
+                if (!current() || this.userPaused || isAbortError(err)) return
+                setScreensaver(true)
+                this.events.onPlaying(false)
+                fail(new Error('MSE_CODEC_UNSUPPORTED'))
+              })
+            }
+          }
+          return
+        }
+        // Post-settle resume (e.g. after load(..., paused=true) or user pause):
+        // unify with startup verification — require 'playing' + advancing clock and
+        // keep stall watchdog armed so a frozen resume recovers/falls back instead of hanging.
+        awaitingResumeConfirm = true
+        sawResumePlaying = false
+        sawResumeAdvance = false
+        resumeBaselineTime = ct
+        lastObservedTime = ct
+        lastClockAdvanceAt = Date.now()
+        stallRecoveries = 0
+        startStallWatchdog()
+        let playResult: Promise<void> | undefined
+        try {
+          playResult = this.video.play()
+        } catch (err) {
+          awaitingResumeConfirm = false
+          if (!isAbortError(err)) {
+            setScreensaver(true)
+            this.events.onPlaying(false)
+            fail(new Error('MSE_CODEC_UNSUPPORTED'))
+          }
+          return
+        }
+        if (playResult && typeof playResult.then === 'function') {
+          playResult.then(
+            () => {
+              if (!current() || this.userPaused) return
+              if (awaitingResumeConfirm && sawResumePlaying && sawResumeAdvance) {
+                completeResumeConfirm()
+              }
+            },
+            (err: unknown) => {
+              awaitingResumeConfirm = false
+              if (!current() || this.userPaused || isAbortError(err)) return
+              setScreensaver(true)
+              this.events.onPlaying(false)
+              fail(new Error('MSE_CODEC_UNSUPPORTED'))
+            }
+          )
+        }
+      }
+
+      this.handleUserPause = () => {
+        if (!current() || !this.loaded) return
+        this.userPaused = true
+        clearMediaRecovery()
+        awaitingResumeConfirm = false
+        sawResumePlaying = false
+        sawResumeAdvance = false
+        resumeBaselineTime = -1
+        try { this.video.pause() } catch { /* ignore */ }
+        setScreensaver(true)
+        this.events.onPlaying(false)
+        // Explicit user Pause once media is ready settles initial preparation in paused state
+        // and cancels the startup timeout so MSE_TIMEOUT cannot fire 30s later.
+        if (!settled && mediaReady) {
+          finalizePausedStart()
+        }
+      }
+
       const onManifestParsed = () => {
         if (!current()) return
         if (!settled) {
@@ -520,6 +663,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const onFragBuffered = () => {
         if (!current()) return
+        mediaReady = true
         if (!settled) {
           armTimeout()
           this.events.onStage?.('buffering')
@@ -576,6 +720,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const onCanPlay = () => {
         if (!current()) return
+        mediaReady = true
         verifyOrCorrectResume()
         completePrepare()
       }
@@ -597,10 +742,12 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const onPlaying = () => {
         if (!current()) return
+        mediaReady = true
         if (this.userPaused) {
           try { this.video.pause() } catch { /* ignore */ }
           return
         }
+        this.ended = false
         sawPlayingEvent = true
         if (!settled && startupBaselineTime < 0 && !this.video.seeking && Number.isFinite(this.video.currentTime)) {
           startupBaselineTime = this.video.currentTime
@@ -610,6 +757,11 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           if (sawClockAdvance && !resumeCorrectionInFlight) {
             prepareStarting = false
             finalizePlayingStart()
+          }
+        } else if (awaitingResumeConfirm) {
+          sawResumePlaying = true
+          if (sawResumeAdvance) {
+            completeResumeConfirm()
           }
         } else {
           // Do NOT reset lastClockAdvanceAt or clearMediaRecovery here: only real
@@ -623,7 +775,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const onPause = () => {
         if (!current() || !settled) return
-        if (!this.userPaused && !this.suspended && !document.hidden) {
+        if (!this.userPaused && !this.suspended && !this.ended && !document.hidden) {
           // Technical pause (e.g. during hls.recoverMediaError detach/reattach); keep watchdog armed.
           return
         }
@@ -649,6 +801,16 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           clearMediaRecovery()
           lastClockAdvanceAt = Date.now()
           stallRecoveries = 0
+        }
+        if (awaitingResumeConfirm && !this.video.seeking && !this.userPaused) {
+          if (resumeBaselineTime < 0) {
+            resumeBaselineTime = sec
+          } else if (Math.abs(sec - resumeBaselineTime) > 0.05) {
+            sawResumeAdvance = true
+            if (sawResumePlaying) {
+              completeResumeConfirm()
+            }
+          }
         }
         if (!settled && !this.video.seeking) {
           if (startupBaselineTime < 0) {
@@ -698,6 +860,13 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       const onEnded = () => {
         if (!current()) return
+        this.ended = true
+        stopStallWatchdog()
+        clearMediaRecovery()
+        awaitingResumeConfirm = false
+        sawResumePlaying = false
+        sawResumeAdvance = false
+        resumeBaselineTime = -1
         this.events.onPlaying(false)
         setScreensaver(true)
         this.events.onEnded()
@@ -774,47 +943,21 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
   play(): void {
     if (!this.loaded || this.seeking) return
-    const wasPaused = this.userPaused
-    this.userPaused = false
-    if (wasPaused) this.resetWatchdogClock?.()
-    const gen = this.generation
-    let playResult: Promise<void> | undefined
-    try {
-      playResult = this.video.play()
-    } catch (err) {
-      if (!isAbortError(err)) {
-        setScreensaver(true)
-        this.events.onPlaying(false)
-        this.events.onError('MSE_CODEC_UNSUPPORTED')
-      }
-      return
-    }
-    if (playResult && typeof playResult.then === 'function') {
-      playResult.then(
-        () => {
-          if (gen !== this.generation || this.userPaused) return
-          setScreensaver(false)
-          this.events.onPlaying(true)
-        },
-        (err: unknown) => {
-          if (gen !== this.generation || this.userPaused || isAbortError(err)) return
-          setScreensaver(true)
-          this.events.onPlaying(false)
-          this.events.onError('MSE_CODEC_UNSUPPORTED')
-        }
-      )
-    } else {
-      setScreensaver(false)
-      this.events.onPlaying(true)
+    if (this.handleUserPlay) {
+      this.handleUserPlay()
     }
   }
 
   pause(): void {
     if (!this.loaded) return
-    this.userPaused = true
-    try { this.video.pause() } catch { /* ignore */ }
-    setScreensaver(true)
-    this.events.onPlaying(false)
+    if (this.handleUserPause) {
+      this.handleUserPause()
+    } else {
+      this.userPaused = true
+      try { this.video.pause() } catch { /* ignore */ }
+      setScreensaver(true)
+      this.events.onPlaying(false)
+    }
   }
 
   suspend(): void {
@@ -848,6 +991,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
     }
     const clamped = Math.max(0, Math.min(seconds, Math.max(0, duration - 1)))
     const generation = this.generation
+    this.ended = false
     this.pendingResumeSec = 0
     this.seeking = true
 
@@ -941,6 +1085,9 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
     window.clearTimeout(this.resumeCorrectionTimer)
     this.resumeCorrectionTimer = 0
     this.resetWatchdogClock = null
+    this.handleUserPlay = null
+    this.handleUserPause = null
+    this.ended = false
     if (this.resumeSeekListenerCleanup) {
       this.resumeSeekListenerCleanup()
       this.resumeSeekListenerCleanup = null

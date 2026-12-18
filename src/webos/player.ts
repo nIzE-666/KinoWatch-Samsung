@@ -47,4 +47,12 @@ export async function launchNativePlayer(payload: VideoPayload): Promise<void> {
   )
 }
 
-export { QUALITY_ORDER, getAvailableQualities, getStreamUrl, hasHlsAudioSegment, withHlsAudioIndex } from '../platform/media'
+export {
+  QUALITY_ORDER,
+  getAvailableQualities,
+  getStreamUrl,
+  getStreamUrlWithType,
+  hasHlsAudioSegment,
+  withHlsAudioIndex
+} from '../platform/media'
+export type { ResolvedStreamSelection, ResolvedStreamType } from '../platform/media'

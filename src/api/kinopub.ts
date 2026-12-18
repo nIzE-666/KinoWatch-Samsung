@@ -615,15 +615,30 @@ async function fetchApiPath(
   delete restOptions.idempotent
   delete restOptions.isOAuth
   const fetchOptions: RequestInit = isOAuth ? { ...restOptions, redirect: 'error' } : restOptions
-  const allCandidates = getApiBaseCandidates()
-  const candidates = allowFailover ? allCandidates : [allCandidates[0]]
-  const multiHost = allCandidates.length > 1
+  const initialCandidates = getApiBaseCandidates()
+  const candidates = allowFailover ? initialCandidates : [initialCandidates[0]]
+
+  const resolveCurrentlyAllowedCandidate = (candidate: string | undefined): string | null => {
+    const normalized = normalizeApiBaseUrl(candidate)
+    if (!normalized) return null
+    if (!isTrustedApiBaseUrl(normalized)) return null
+    if (!getApiBaseCandidates().includes(normalized)) return null
+    return normalized
+  }
+
+  const hasAllowedFallbackAfter = (index: number): boolean => {
+    for (let next = index + 1; next < candidates.length; next++) {
+      if (resolveCurrentlyAllowedCandidate(candidates[next])) return true
+    }
+    return false
+  }
 
   for (let i = 0; i < candidates.length; i++) {
-    const base = normalizeApiBaseUrl(candidates[i])
+    const base = resolveCurrentlyAllowedCandidate(candidates[i])
     if (!base) continue
-    const hasFallback = i < candidates.length - 1
-    const attemptTimeout = hasFallback ? Math.min(timeoutMs, FAILOVER_PROBE_TIMEOUT_MS) : timeoutMs
+    const attemptTimeout = hasAllowedFallbackAfter(i)
+      ? Math.min(timeoutMs, FAILOVER_PROBE_TIMEOUT_MS)
+      : timeoutMs
     const url = buildApiUrl(base, path)
 
     let response: Response
@@ -632,7 +647,7 @@ async function fetchApiPath(
     } catch (err) {
       if (fetchOptions.signal?.aborted) throw err
       const isFailoverError = !(err instanceof ApiError) || err.status === 408
-      if (hasFallback && isFailoverError) {
+      if (hasAllowedFallbackAfter(i) && isFailoverError) {
         continue
       }
       throw err
@@ -644,18 +659,24 @@ async function fetchApiPath(
 
     if (isNonJsonForbiddenResponse(response)) {
       cancelResponseBody(response)
-      if (hasFallback) {
+      if (hasAllowedFallbackAfter(i)) {
         continue
       }
       throw new ApiError(getNonJson403Message(), 403, true)
     }
 
-    if (response.status >= 500 && hasFallback) {
+    if (response.status >= 500 && hasAllowedFallbackAfter(i)) {
       cancelResponseBody(response)
       continue
     }
 
-    if (multiHost && response.ok) {
+    const activeCandidates = getApiBaseCandidates()
+    if (
+      activeCandidates.length > 1 &&
+      response.ok &&
+      isTrustedApiBaseUrl(base) &&
+      activeCandidates.includes(base)
+    ) {
       setLastGoodApiBase(base)
     }
     return response

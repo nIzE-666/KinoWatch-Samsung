@@ -23,17 +23,17 @@ describe('Samsung format fallback', () => {
     expect(streamCandidates(urls.hls4, [{ quality: '720p', url: urls }], '720p', 0)).toEqual([urls.hls4, urls.hls2])
   })
 
-  it('keeps HLS4 first when audio switching changes master-v1a1 to master-v1aN without including MP4', () => {
+  it('keeps HLS4 first and only rewrites master-v1aN on confirmed classic hls (never hls4/hls2) without including MP4', () => {
     const urls = {
       hls4: 'https://example.test/hls4/master-v1a1.m3u8',
       hls2: 'https://example.test/hls2/master-v1a1.m3u8',
       hls: 'https://example.test/hls/master-v1a1.m3u8',
       http: 'https://example.test/movie.mp4'
     }
-    expect(streamCandidates('https://example.test/hls4/master-v1a2.m3u8', [{ quality: '1080p', url: urls }], '1080p', 1)).toEqual([
-      'https://example.test/hls4/master-v1a2.m3u8',
+    expect(streamCandidates(urls.hls4, [{ quality: '1080p', url: urls }], '1080p', 1, false, 'hls4')).toEqual([
+      'https://example.test/hls4/master-v1a1.m3u8',
       'https://example.test/hls/master-v1a2.m3u8',
-      'https://example.test/hls2/master-v1a2.m3u8'
+      'https://example.test/hls2/master-v1a1.m3u8'
     ])
   })
 

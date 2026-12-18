@@ -278,4 +278,174 @@ describe('Astra Wave 1 review regressions: Live TV Findings #15, #16, #17', () =
     await act(async () => { await vi.advanceTimersByTimeAsync(100) })
     await waitFor(() => expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-fast.m3u8'))
   })
+
+  it('R2 #10 (P1 #25): starts 50ms decoder-release timer strictly AFTER 20ms rAF completes (not open at 69ms, opens at 70ms) even after cancelled+retried manual refresh', async () => {
+    vi.mocked(refreshTVChannelUrl).mockResolvedValue('https://edge.test/ch1-exact-70ms.m3u8')
+
+    // Controlled 20ms rAF clock so we can assert the exact 69ms vs 70ms boundary (20ms rAF + 50ms settle).
+    const rafTimers = new Map<number, number>()
+    let nextRafId = 1
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      const handle = window.setTimeout(() => {
+        rafTimers.delete(id)
+        cb(Date.now())
+      }, 20)
+      rafTimers.set(id, handle)
+      return id
+    })
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id: number) => {
+      const handle = rafTimers.get(id)
+      if (handle !== undefined) {
+        window.clearTimeout(handle)
+        rafTimers.delete(id)
+      }
+    })
+
+    try {
+      render(
+        <I18nProvider>
+          <SamsungLivePlayerScreen
+            url={channels[0].url}
+            title={channels[0].title}
+            channelId={channels[0].id}
+            channels={channels}
+            channelIndex={0}
+            onBack={onBack}
+          />
+        </I18nProvider>
+      )
+
+      await waitFor(() => expect(hlsInstances.length).toBe(1))
+
+      // Fatal MSE format error at t=0ms tears down MSE and starts rAF(20ms) + 50ms wait.
+      act(() => {
+        hlsInstances[0].emit('hlsError', {
+          fatal: true,
+          type: 'mediaError',
+          details: 'manifestIncompatibleCodecsError'
+        })
+      })
+      expect(hlsInstances[0].destroy).toHaveBeenCalledOnce()
+
+      // Immediately press Up + OK (manual refresh) at t=0ms -> cancels auto-switch and retries with instant URL refresh.
+      key(KEY_CODES.UP)
+      key(KEY_CODES.ENTER)
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(refreshTVChannelUrl).toHaveBeenCalledTimes(1)
+
+      // t=49ms: NOT opened yet.
+      await act(async () => { await vi.advanceTimersByTimeAsync(49) })
+      expect(avApi.open).not.toHaveBeenCalled()
+
+      // t=50ms (would falsely open if rAF latency were counted inside the 50ms window!): STILL NOT opened!
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(avApi.open).not.toHaveBeenCalled()
+
+      // t=69ms (1ms before 20ms rAF + 50ms settle boundary): STILL NOT opened!
+      await act(async () => { await vi.advanceTimersByTimeAsync(19) })
+      expect(avApi.open).not.toHaveBeenCalled()
+
+      // t=70ms (exact 20ms rAF + 50ms settle boundary): AVPlay.open fires!
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      await waitFor(() => expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-exact-70ms.m3u8'))
+    } finally {
+      rafSpy.mockRestore()
+      cancelRafSpy.mockRestore()
+    }
+  })
+
+  it('R2 #10b (P1 #25): cancelling AFTER rAF finished (t=30ms) preserves exact remaining 40ms until t=70ms, while direct AVPlay startup has 0ms delay', async () => {
+    vi.mocked(refreshTVChannelUrl).mockResolvedValue('https://edge.test/ch1-after-raf.m3u8')
+
+    const rafTimers = new Map<number, number>()
+    let nextRafId = 1
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      const handle = window.setTimeout(() => {
+        rafTimers.delete(id)
+        cb(Date.now())
+      }, 20)
+      rafTimers.set(id, handle)
+      return id
+    })
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id: number) => {
+      const handle = rafTimers.get(id)
+      if (handle !== undefined) {
+        window.clearTimeout(handle)
+        rafTimers.delete(id)
+      }
+    })
+
+    try {
+      const { unmount } = render(
+        <I18nProvider>
+          <SamsungLivePlayerScreen
+            url={channels[0].url}
+            title={channels[0].title}
+            channelId={channels[0].id}
+            channels={channels}
+            channelIndex={0}
+            onBack={onBack}
+          />
+        </I18nProvider>
+      )
+
+      await waitFor(() => expect(hlsInstances.length).toBe(1))
+
+      // MSE error at t=0ms -> rAF finishes at t=20ms (deadline = 70ms).
+      act(() => {
+        hlsInstances[0].emit('hlsError', {
+          fatal: true,
+          type: 'mediaError',
+          details: 'manifestIncompatibleCodecsError'
+        })
+      })
+
+      // Advance to t=30ms (rAF already done at 20ms, 40ms remaining in 50ms settle window).
+      await act(async () => { await vi.advanceTimersByTimeAsync(30) })
+      expect(avApi.open).not.toHaveBeenCalled()
+
+      // Press Up + OK at t=30ms -> cancels timer and retries immediately.
+      key(KEY_CODES.UP)
+      key(KEY_CODES.ENTER)
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // t=69ms: STILL NOT open!
+      await act(async () => { await vi.advanceTimersByTimeAsync(39) })
+      expect(avApi.open).not.toHaveBeenCalled()
+
+      // t=70ms: opens with refreshed URL!
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      await waitFor(() => expect(avApi.open).toHaveBeenCalledWith('https://edge.test/ch1-after-raf.m3u8'))
+      unmount()
+
+      // Direct AVPlay first startup (when MSE is unsupported) opens immediately with 0ms delay.
+      hlsSupported = false
+      avApi.open.mockClear()
+      render(
+        <I18nProvider>
+          <SamsungLivePlayerScreen
+            url={channels[0].url}
+            title={channels[0].title}
+            channelId={channels[0].id}
+            channels={channels}
+            channelIndex={0}
+            onBack={onBack}
+          />
+        </I18nProvider>
+      )
+      await waitFor(() => expect(avApi.open).toHaveBeenCalledWith(channels[0].url))
+    } finally {
+      hlsSupported = true
+      rafSpy.mockRestore()
+      cancelRafSpy.mockRestore()
+    }
+  })
 })

@@ -178,6 +178,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const playbackClockStartedRef = useRef(false)
   const needsClockBaselineRef = useRef(true)
   const decoderReleasePendingRef = useRef(false)
+  const decoderReleaseRafDoneRef = useRef(false)
   const decoderReleaseUntilRef = useRef(0)
   const errorRef = useRef<string | null>(null)
   errorRef.current = error
@@ -230,7 +231,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
     if (hadActiveMse) {
       decoderReleasePendingRef.current = true
-      decoderReleaseUntilRef.current = Date.now() + ENGINE_SETTLE_MS
+      decoderReleaseRafDoneRef.current = false
+      decoderReleaseUntilRef.current = 0
     }
   }, [])
 
@@ -275,6 +277,37 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       const cancel = () => finish(false)
       transitionCancelRef.current = cancel
 
+      const awaitPostRafWindow = () => {
+        if (seq !== sessionSeqRef.current || !mountedRef.current || document.hidden) {
+          finish(false)
+          return
+        }
+        const remainingMs = Math.max(0, decoderReleaseUntilRef.current - Date.now())
+        if (remainingMs <= 0) {
+          decoderReleasePendingRef.current = false
+          decoderReleaseRafDoneRef.current = false
+          decoderReleaseUntilRef.current = 0
+          finish(true)
+          return
+        }
+        transitionTimerRef.current = window.setTimeout(() => {
+          transitionTimerRef.current = 0
+          if (seq === sessionSeqRef.current && mountedRef.current && !document.hidden) {
+            decoderReleasePendingRef.current = false
+            decoderReleaseRafDoneRef.current = false
+            decoderReleaseUntilRef.current = 0
+            finish(true)
+          } else {
+            finish(false)
+          }
+        }, remainingMs)
+      }
+
+      if (decoderReleaseRafDoneRef.current && decoderReleaseUntilRef.current > 0) {
+        awaitPostRafWindow()
+        return
+      }
+
       let frameSettled = false
       const scheduleSettle = () => {
         if (frameSettled) return
@@ -287,27 +320,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           window.clearTimeout(transitionRafFallbackRef.current)
           transitionRafFallbackRef.current = 0
         }
-        if (seq !== sessionSeqRef.current || !mountedRef.current || document.hidden) {
-          finish(false)
-          return
+        // Start the 50ms decoder-release window strictly AFTER the first frame (or fallback)
+        // completes, persisting both rafDone and release deadline across cancellations/retries.
+        decoderReleaseRafDoneRef.current = true
+        if (decoderReleaseUntilRef.current === 0) {
+          decoderReleaseUntilRef.current = Date.now() + ENGINE_SETTLE_MS
         }
-        const remainingMs = Math.max(0, decoderReleaseUntilRef.current - Date.now())
-        if (remainingMs <= 0) {
-          decoderReleasePendingRef.current = false
-          decoderReleaseUntilRef.current = 0
-          finish(true)
-          return
-        }
-        transitionTimerRef.current = window.setTimeout(() => {
-          transitionTimerRef.current = 0
-          if (seq === sessionSeqRef.current && mountedRef.current && !document.hidden) {
-            decoderReleasePendingRef.current = false
-            decoderReleaseUntilRef.current = 0
-            finish(true)
-          } else {
-            finish(false)
-          }
-        }, remainingMs)
+        awaitPostRafWindow()
       }
 
       if (typeof window.requestAnimationFrame === 'function') {
