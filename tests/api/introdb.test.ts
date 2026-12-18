@@ -8,6 +8,13 @@ import {
   flushIntroDbCache
 } from '../../src/api/introdb'
 
+function makeJsonResponse(data: unknown): Response {
+  return new Response(JSON.stringify(data), {
+    status: 200,
+    headers: { 'content-type': 'application/json' }
+  })
+}
+
 describe('IntroDB direct client', () => {
   const originalFetch = global.fetch
 
@@ -23,24 +30,20 @@ describe('IntroDB direct client', () => {
   })
 
   it('fetches and normalizes TV episode segments (sec + ms fallback) and caches hits', async () => {
-    global.fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        imdb_id: 'tt0903747',
-        media_type: 'tv',
-        is_movie: false,
-        season: 1,
-        episode: 2,
-        intro: { start_sec: 12, end_sec: 42, confidence: 0.96 },
-        recap: { start_ms: 0, end_ms: 10000 },
-        outro: { start_sec: 2700, end_sec: 2760 },
-        post_credits: { start_sec: 2765, end_sec: 2780 },
-        no_intro: false,
-        no_recap: false,
-        no_outro: false
-      })
-    }) as unknown as Response)
+    global.fetch = vi.fn(async () => makeJsonResponse({
+      imdb_id: 'tt0903747',
+      media_type: 'tv',
+      is_movie: false,
+      season: 1,
+      episode: 2,
+      intro: { start_sec: 12, end_sec: 42, confidence: 0.96 },
+      recap: { start_ms: 0, end_ms: 10000 },
+      outro: { start_sec: 2700, end_sec: 2760 },
+      post_credits: { start_sec: 2765, end_sec: 2780 },
+      no_intro: false,
+      no_recap: false,
+      no_outro: false
+    }))
 
     const first = await fetchIntroDbSegments({ imdbId: 903747, season: 1, episode: 2 })
     expect(global.fetch).toHaveBeenCalledTimes(1)
@@ -66,16 +69,12 @@ describe('IntroDB direct client', () => {
   })
 
   it('supports movie queries and discards < 1s or flagged no_* segments', async () => {
-    global.fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        intro: { start_sec: 10, end_sec: 10.5 }, // < 1s -> discarded
-        recap: { start_sec: 0, end_sec: 30 },
-        no_recap: true, // explicitly suppressed
-        outro: { start_sec: 6000, end_sec: 6180 }
-      })
-    }) as unknown as Response)
+    global.fetch = vi.fn(async () => makeJsonResponse({
+      intro: { start_sec: 10, end_sec: 10.5 }, // < 1s -> discarded
+      recap: { start_sec: 0, end_sec: 30 },
+      no_recap: true, // explicitly suppressed
+      outro: { start_sec: 6000, end_sec: 6180 }
+    }))
 
     const result = await fetchIntroDbSegments({ imdbId: 'tt0133093', isMovie: true })
     expect(global.fetch).toHaveBeenCalledWith(
@@ -97,11 +96,7 @@ describe('IntroDB direct client', () => {
     expect(global.fetch).toHaveBeenCalledTimes(1)
 
     // Empty segments response is also negative-cached.
-    global.fetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ intro: null, recap: null, outro: null, post_credits: null })
-    }) as unknown as Response)
+    global.fetch = vi.fn(async () => makeJsonResponse({ intro: null, recap: null, outro: null, post_credits: null }))
 
     expect(await fetchIntroDbSegments({ imdbId: 'tt2222222', isMovie: true })).toBeNull()
     expect(await fetchIntroDbSegments({ imdbId: 'tt2222222', isMovie: true })).toBeNull()

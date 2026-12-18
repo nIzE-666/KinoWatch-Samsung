@@ -540,6 +540,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   ))
   const activeEngineRef = useRef<VodEngine>(activeEngine)
   activeEngineRef.current = activeEngine
+  const initialEngineResolvedRef = useRef(true)
 
   const sessionAuthGenRef = useRef(typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0)
   const activeTarget = useRef<PlaybackProgressTarget | undefined>(
@@ -1783,12 +1784,15 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     mseFallbackTriedRef.current = false
     const flushSession = () => flushWithTarget(sessionTarget)
 
-    const resolvedStartEngine = resolveInitialEngine(
-      latest.current,
-      latest.current.files || [],
-      props.initialQuality || '',
-      props.initialAudioIndex || 0
-    )
+    const resolvedStartEngine = initialEngineResolvedRef.current
+      ? activeEngineRef.current
+      : resolveInitialEngine(
+          latest.current,
+          latest.current.files || [],
+          props.initialQuality || '',
+          props.initialAudioIndex || 0
+        )
+    initialEngineResolvedRef.current = false
     activeEngineRef.current = resolvedStartEngine
     setActiveEngine(resolvedStartEngine)
     syncAvplayDocumentClass(resolvedStartEngine)

@@ -27,19 +27,28 @@ function cancelResponseBody(response: Response): void {
   }
 }
 
-function checkContentLength(response: Response, maxBytes: number): void {
+function parseDeclaredContentLength(response: Response): number | null {
   const raw = response.headers?.get?.('content-length')
-  if (!raw) return
+  if (raw == null || raw.trim() === '') return null
   const contentLength = Number(raw)
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+  if (!Number.isFinite(contentLength) || contentLength < 0) return null
+  return contentLength
+}
+
+function checkContentLength(response: Response, maxBytes: number): number | null {
+  const contentLength = parseDeclaredContentLength(response)
+  if (contentLength !== null && contentLength > maxBytes) {
     cancelResponseBody(response)
     throw new ResponseTooLargeError(maxBytes)
   }
+  return contentLength
 }
 
 /**
  * Stream-read an HTTP response body into bytes while strictly bounding memory
- * to `maxBytes`, even when `Content-Length` is omitted or chunked.
+ * to `maxBytes`. When `response.body.getReader` is unavailable, refuses to
+ * allocate unbounded `arrayBuffer()`/`text()` reads unless a valid
+ * `Content-Length <= maxBytes` header is declared (#62, #65).
  */
 export async function readBoundedResponseBytes(
   response: Response,
@@ -51,7 +60,7 @@ export async function readBoundedResponseBytes(
     throw createAbortError()
   }
 
-  checkContentLength(response, maxBytes)
+  const declaredLength = checkContentLength(response, maxBytes)
 
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader()
@@ -84,6 +93,13 @@ export async function readBoundedResponseBytes(
       offset += chunk.byteLength
     }
     return result
+  }
+
+  // Without ReadableStream incremental reading, never allocate an unbounded
+  // unknown-size payload via arrayBuffer()/text() (#62, #65).
+  if (declaredLength === null) {
+    cancelResponseBody(response)
+    throw new ResponseTooLargeError(maxBytes, 'Response size cannot be bounded without ReadableStream or Content-Length')
   }
 
   if (typeof response.arrayBuffer === 'function') {
@@ -119,31 +135,10 @@ export async function readBoundedJson<T = unknown>(
   maxBytes: number,
   signal?: AbortSignal
 ): Promise<T> {
-  if (signal?.aborted) {
-    cancelResponseBody(response)
-    throw createAbortError()
-  }
-
-  checkContentLength(response, maxBytes)
-
-  const hasStreamOrBuffer = Boolean(
-    (response.body && typeof response.body.getReader === 'function') ||
-    typeof response.arrayBuffer === 'function' ||
-    typeof response.text === 'function'
-  )
-
-  if (hasStreamOrBuffer) {
-    const bytes = await readBoundedResponseBytes(response, maxBytes, signal)
-    if (signal?.aborted) throw createAbortError()
-    const text = typeof TextDecoder !== 'undefined'
-      ? new TextDecoder('utf-8').decode(bytes)
-      : String.fromCharCode(...Array.from(bytes))
-    return JSON.parse(text) as T
-  }
-
-  if (typeof response.json === 'function') {
-    return (await response.json()) as T
-  }
-
-  throw new Error('Response body is unreadable')
+  const bytes = await readBoundedResponseBytes(response, maxBytes, signal)
+  if (signal?.aborted) throw createAbortError()
+  const text = typeof TextDecoder !== 'undefined'
+    ? new TextDecoder('utf-8').decode(bytes)
+    : String.fromCharCode(...Array.from(bytes))
+  return JSON.parse(text) as T
 }

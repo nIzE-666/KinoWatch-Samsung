@@ -22,16 +22,28 @@ describe('PosterImage', () => {
     expect(img.getAttribute('src')).toBe('https://example.com/p.jpg')
   })
 
-  it('retries after onError with a cache-busting query', () => {
+  it('retries after onError preserving original URL by default, and appends retry query only when opted in', () => {
     const { container } = render(<PosterImage src="https://example.com/p.jpg" alt="Poster" />)
     const img = container.querySelector('img') as HTMLImageElement
+    const removeSpy = vi.spyOn(img, 'removeAttribute')
 
     fireEvent.error(img)
     act(() => {
       vi.advanceTimersByTime(700)
     })
 
-    expect(img.getAttribute('src')).toContain('https://example.com/p.jpg?_kpuppy_retry=')
+    expect(removeSpy).toHaveBeenCalledWith('src')
+    expect(img.getAttribute('src')).toBe('https://example.com/p.jpg')
+
+    const { container: optInContainer } = render(
+      <PosterImage src="https://example.com/p2.jpg" alt="Poster2" allowRetryQuery />
+    )
+    const img2 = optInContainer.querySelector('img') as HTMLImageElement
+    fireEvent.error(img2)
+    act(() => {
+      vi.advanceTimersByTime(700)
+    })
+    expect(img2.getAttribute('src')).toContain('https://example.com/p2.jpg?_kpuppy_retry=')
   })
 
   it('switches a broken primary image to its fallback after bounded retries', () => {
@@ -51,7 +63,7 @@ describe('PosterImage', () => {
       })
     }
 
-    expect(img.getAttribute('src')).toContain('https://example.com/series.jpg?_kpuppy_retry=')
+    expect(img.getAttribute('src')).toBe('https://example.com/series.jpg')
   })
 
   it('reports failure after the fallback also exhausts its retries', () => {
@@ -100,7 +112,7 @@ describe('PosterImage', () => {
     })
 
     expect(removeSpy).toHaveBeenCalled()
-    expect(img.getAttribute('src')).toContain('_kpuppy_retry=')
+    expect(img.getAttribute('src')).toBe('https://example.com/slow.jpg')
   })
 
   it('defers src assignment and stall timer until IntersectionObserver reports visibility', () => {

@@ -1,7 +1,9 @@
 import { memo } from 'preact/compat'
+import type { ComponentChild } from 'preact'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { Episode } from '../api/kinopub'
 import { EpisodeCard } from './EpisodeCard'
+import { computeHorizontalBands } from './MovieRow'
 import { useScrollToFocused, useWheelScroll } from '../hooks'
 
 const DEFAULT_EPISODE_WIDTH = 280
@@ -141,68 +143,69 @@ export const EpisodeRow = memo(function EpisodeRow({
     return null
   }
 
-  const visibleCount = Math.max(1, Math.ceil(scrollMetrics.width / cardStep))
-  const windowSize = visibleCount + HORIZONTAL_BUFFER * 2
-  let startIndex = 0
-  let endIndex = episodes.length
+  const restoreAnchor = !restoredScrollRef.current && focusedIndex === null && rememberedCol > 0
+    ? rememberedCol
+    : null
+  const bands = computeHorizontalBands(
+    episodes.length,
+    scrollMetrics.left,
+    scrollMetrics.width,
+    cardStep,
+    HORIZONTAL_BUFFER,
+    focusedIndex,
+    restoreAnchor
+  )
 
-  if (episodes.length > windowSize) {
-    startIndex = Math.max(0, Math.floor(scrollMetrics.left / cardStep) - HORIZONTAL_BUFFER)
-    endIndex = Math.min(episodes.length, startIndex + windowSize)
-    startIndex = Math.max(0, endIndex - windowSize)
-
-    const anchorIndex = focusedIndex !== null
-      ? Math.max(0, Math.min(focusedIndex, episodes.length - 1))
-      : (scrollMetrics.left === 0 && rememberedCol > 0 ? Math.min(rememberedCol, episodes.length - 1) : null)
-
-    if (anchorIndex !== null && (anchorIndex < startIndex || anchorIndex >= endIndex)) {
-      const half = Math.floor(windowSize / 2)
-      startIndex = Math.max(0, anchorIndex - half)
-      endIndex = Math.min(episodes.length, startIndex + windowSize)
-      startIndex = Math.max(0, endIndex - windowSize)
+  const children: ComponentChild[] = []
+  let cursor = 0
+  for (let b = 0; b < bands.length; b += 1) {
+    const band = bands[b]
+    if (band.start > cursor) {
+      const gapWidth = (band.start - cursor) * cardStep
+      children.push(
+        <div
+          key={cursor === 0 ? 'episode-spacer-left' : `episode-spacer-gap-${b}`}
+          class="row-spacer"
+          aria-hidden="true"
+          style={{ width: `${gapWidth}px`, flexShrink: 0 }}
+        />
+      )
+    }
+    for (let index = band.start; index < band.end; index += 1) {
+      const episode = episodes[index]
+      children.push(
+        <EpisodeCard
+          key={episode.id}
+          episode={episode}
+          seriesPoster={seriesPoster}
+          index={index}
+          focused={index === focusedIndex}
+          onHoverIndex={handleHoverIndex}
+          onSelectIndex={handleSelectIndex}
+        />
+      )
+    }
+    cursor = band.end
+  }
+  if (cursor < episodes.length) {
+    const rightSpacerWidth = Math.max(0, (episodes.length - cursor) * cardStep - cardGap)
+    if (rightSpacerWidth > 0) {
+      children.push(
+        <div
+          key="episode-spacer-right"
+          class="row-spacer"
+          aria-hidden="true"
+          style={{ width: `${rightSpacerWidth}px`, flexShrink: 0 }}
+        />
+      )
     }
   }
-
-  const leftSpacerWidth = startIndex > 0 ? startIndex * cardStep : 0
-  const rightSpacerWidth = endIndex < episodes.length
-    ? Math.max(0, (episodes.length - endIndex) * cardStep - cardGap)
-    : 0
-  const visibleEpisodes = episodes.slice(startIndex, endIndex)
 
   return (
     <div class="episode-row">
       <h2 class="row-title">{title}</h2>
       <div class="episode-grid" ref={gridRef}>
-        {leftSpacerWidth > 0 && (
-          <div
-            key="episode-spacer-left"
-            class="row-spacer"
-            aria-hidden="true"
-            style={{ width: `${leftSpacerWidth}px`, flexShrink: 0 }}
-          />
-        )}
-        {visibleEpisodes.map((episode, sliceIndex) => {
-          const index = startIndex + sliceIndex
-          return (
-            <EpisodeCard
-              key={episode.id}
-              episode={episode}
-              seriesPoster={seriesPoster}
-              index={index}
-              focused={index === focusedIndex}
-              onHoverIndex={handleHoverIndex}
-              onSelectIndex={handleSelectIndex}
-            />
-          )
-        })}
-        {rightSpacerWidth > 0 && (
-          <div
-            key="episode-spacer-right"
-            class="row-spacer"
-            aria-hidden="true"
-            style={{ width: `${rightSpacerWidth}px`, flexShrink: 0 }}
-          />
-        )}
+        {children}
       </div>
     </div>
   )

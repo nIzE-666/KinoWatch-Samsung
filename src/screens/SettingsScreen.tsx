@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks'
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'preact/hooks'
 import {
   DEFAULT_API_BASE_URL,
   getActiveApiBaseUrl,
@@ -33,6 +33,15 @@ import { OPTIONAL_MENU_CONFIGS } from '../components/SideMenu'
 import { useKeyboardNavigation } from '../hooks'
 import { useI18n, Language } from '../i18n'
 import '../styles/settings.css'
+
+function focusElementSafely(el: HTMLElement | null): void {
+  if (!el || !el.isConnected) return
+  try {
+    el.focus({ preventScroll: true })
+  } catch {
+    el.focus()
+  }
+}
 
 function extractHostLabel(url: string): string {
   try {
@@ -294,6 +303,8 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const screenRef = useRef<HTMLDivElement | null>(null)
   const selectDropdownRef = useRef<HTMLDivElement | null>(null)
   const speedtestModalRef = useRef<HTMLDivElement | null>(null)
+  const mirrorModalRef = useRef<HTMLDivElement | null>(null)
+  const hevcModalRef = useRef<HTMLDivElement | null>(null)
   const menuSectionsListRef = useRef<HTMLDivElement | null>(null)
   const wasModalOpenRef = useRef(false)
 
@@ -739,28 +750,52 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!expandedSelect) return
     const dropdown = selectDropdownRef.current
     const focused = dropdown?.querySelector('.settings-select-item.focused') as HTMLElement | null
+    focusElementSafely(focused || dropdown)
     scrollOptionIntoContainer(dropdown, focused)
   }, [expandedSelect, selectFocusIndex, scrollOptionIntoContainer])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!speedtestOpen) return
     const modal = speedtestModalRef.current
     const focused = modal?.querySelector('.settings-speedtest-row.focused, .settings-modal-button.focused') as HTMLElement | null
+    focusElementSafely(focused || modal)
     scrollOptionIntoContainer(modal, focused)
   }, [speedtestOpen, speedtestFocusIndex, scrollOptionIntoContainer])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!menuSectionsOpen) return
     const list = menuSectionsListRef.current
     const focused = list?.querySelector('.settings-menu-section-row.focused') as HTMLElement | null
+    focusElementSafely(focused || list)
     scrollOptionIntoContainer(list, focused)
   }, [menuSectionsOpen, menuSectionsFocusIndex, scrollOptionIntoContainer])
 
+  useLayoutEffect(() => {
+    if (!hevcConfirmKey) return
+    const modal = hevcModalRef.current
+    const focused = modal?.querySelector('.settings-modal-button.focused') as HTMLElement | null
+    focusElementSafely(focused || modal)
+  }, [hevcConfirmKey, hevcConfirmFocusIndex])
+
+  useLayoutEffect(() => {
+    if (!mirrorOpen) return
+    if (document.activeElement === mirrorInputRef.current && mirrorFocusIndex === 0) return
+    const modal = mirrorModalRef.current
+    const focused = modal?.querySelector('.settings-mirror-input-wrap.focused, .settings-modal-button.focused') as HTMLElement | null
+    focusElementSafely(focused || modal)
+  }, [mirrorOpen, mirrorFocusIndex])
+
   const anyModalOpen = Boolean(expandedSelect || speedtestOpen || mirrorOpen || hevcConfirmKey || menuSectionsOpen)
+
+  const expandedSelectLabel = useMemo(() => {
+    if (!expandedSelect) return undefined
+    const setting = ALL_SETTINGS.find(s => s.id === expandedSelect || s.key === expandedSelect)
+    return setting ? t[setting.labelKey] : t.settings
+  }, [expandedSelect, t])
 
   useEffect(() => {
     const wasOpen = wasModalOpenRef.current
@@ -770,13 +805,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     rafId = window.requestAnimationFrame(() => {
       rafId = 0
       const opener = screenRef.current?.querySelector('.settings-item.focused') as HTMLElement | null
-      if (opener && opener.isConnected) {
-        try {
-          opener.focus({ preventScroll: true })
-        } catch {
-          opener.focus()
-        }
-      }
+      focusElementSafely(opener)
     })
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId)
@@ -1185,7 +1214,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         aria-label={t[item.labelKey]}
         aria-checked={toggleChecked !== undefined ? (toggleChecked ? 'true' : 'false') : undefined}
         aria-haspopup={item.type === 'select' || item.type === 'language' ? 'listbox' : undefined}
-        tabIndex={isFocused ? 0 : -1}
+        tabIndex={!anyModalOpen && isFocused ? 0 : -1}
         class={`settings-item ${isFocused ? 'focused' : ''}`}
         onMouseEnter={() => {
           setFocusedCol(col)
@@ -1338,7 +1367,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         </div>
       )}
 
-      <div class="settings-sections">
+      <div class="settings-sections" aria-hidden={anyModalOpen ? 'true' : undefined}>
         {columns[0].length > 0 && (
           <div class="settings-section">
             <h2 class="settings-section-title">{t.clientSettings}</h2>
@@ -1365,14 +1394,16 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             ref={selectDropdownRef}
             role="dialog"
             aria-modal="true"
+            aria-label={expandedSelectLabel}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
-            <div class="settings-select-list" role="listbox">
+            <div class="settings-select-list" role="listbox" aria-label={expandedSelectLabel}>
               {getSelectOptions(expandedSelect).map((option, index) => (
                 <div
                   key={option.id}
                   role="option"
-                  aria-selected={selectFocusIndex === index ? 'true' : 'false'}
+                  aria-selected={option.selected === 1 ? 'true' : 'false'}
                   tabIndex={selectFocusIndex === index ? 0 : -1}
                   class={`settings-select-item ${selectFocusIndex === index ? 'focused' : ''} ${option.selected ? 'selected' : ''}`}
                   onMouseEnter={() => setSelectFocusIndex(index)}
@@ -1395,10 +1426,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             role="dialog"
             aria-modal="true"
             aria-label={t.speedtestTitle}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
             <h3 class="settings-modal-title">{t.speedtestTitle}</h3>
-            <div class="settings-speedtest-list">
+            <div class="settings-speedtest-list" role="listbox" aria-label={t.speedtestTitle}>
               {servers.map((server, index) => {
                 const result = speedtestResults[index]
                 const isFastest = Boolean(fastestResult && fastestResult.serverId === server.id)
@@ -1406,6 +1438,9 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                 return (
                   <div
                     key={server.id}
+                    role="option"
+                    aria-selected={server.selected === 1 ? 'true' : 'false'}
+                    tabIndex={isFocused ? 0 : -1}
                     class={`settings-speedtest-row ${isFocused ? 'focused' : ''} ${server.selected === 1 ? 'selected' : ''}`}
                     onMouseEnter={() => setSpeedtestFocusIndex(index)}
                     onClick={() => {
@@ -1414,7 +1449,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                   >
                     <span class="settings-speedtest-name">
                       {server.label}
-                      {server.selected === 1 && <span class="settings-speedtest-current"> ✓</span>}
+                      {server.selected === 1 && <span class="settings-speedtest-current" aria-hidden="true"> ✓</span>}
                       {isFastest && <span class="settings-speedtest-badge">{t.speedtestFastest}</span>}
                     </span>
                     <span class="settings-speedtest-metrics">
@@ -1433,6 +1468,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             <div class="settings-modal-actions">
               <button
                 type="button"
+                tabIndex={speedtestFocusIndex === servers.length && !speedtestRunning ? 0 : -1}
                 class={`settings-modal-button ${speedtestFocusIndex === servers.length ? 'focused' : ''}`}
                 disabled={speedtestRunning}
                 onMouseEnter={() => setSpeedtestFocusIndex(servers.length)}
@@ -1450,14 +1486,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         <div class="settings-modal-overlay" onClick={closeMirrorModal}>
           <div
             class="settings-modal settings-mirror-modal"
+            ref={mirrorModalRef}
             role="dialog"
             aria-modal="true"
             aria-label={t.apiMirror}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
             <h3 class="settings-modal-title">{t.apiMirror}</h3>
             <p class="settings-mirror-active">{t.apiMirrorActive.replace('{host}', activeApiHost)}</p>
             <div
+              tabIndex={mirrorFocusIndex === 0 ? 0 : -1}
               class={`settings-mirror-input-wrap ${mirrorFocusIndex === 0 ? 'focused' : ''}`}
               onMouseEnter={() => setMirrorFocusIndex(0)}
               onClick={() => {
@@ -1468,6 +1507,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
               <input
                 ref={mirrorInputRef}
                 type="url"
+                tabIndex={-1}
                 class="settings-mirror-input"
                 value={mirrorDraft}
                 placeholder={t.apiMirrorPlaceholder}
@@ -1494,6 +1534,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             <div class="settings-mirror-buttons">
               <button
                 type="button"
+                tabIndex={mirrorFocusIndex === 1 ? 0 : -1}
                 class={`settings-modal-button ${mirrorFocusIndex === 1 ? 'focused' : ''}`}
                 onMouseEnter={() => setMirrorFocusIndex(1)}
                 onClick={handleSaveMirror}
@@ -1502,6 +1543,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
               </button>
               <button
                 type="button"
+                tabIndex={mirrorFocusIndex === 2 ? 0 : -1}
                 class={`settings-modal-button ${mirrorFocusIndex === 2 ? 'focused' : ''}`}
                 onMouseEnter={() => setMirrorFocusIndex(2)}
                 onClick={handleResetMirror}
@@ -1510,6 +1552,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
               </button>
               <button
                 type="button"
+                tabIndex={mirrorFocusIndex === 3 ? 0 : -1}
                 class={`settings-modal-button ${mirrorFocusIndex === 3 ? 'focused' : ''}`}
                 onMouseEnter={() => setMirrorFocusIndex(3)}
                 onClick={closeMirrorModal}
@@ -1524,9 +1567,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         <div class="settings-modal-overlay" onClick={() => setHevcConfirmKey(null)}>
           <div
             class="settings-modal settings-hevc-modal"
+            ref={hevcModalRef}
             role="dialog"
             aria-modal="true"
             aria-label={t.tu7000HevcConfirmTitle}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
             <h3 class="settings-modal-title">{t.tu7000HevcConfirmTitle}</h3>
@@ -1534,6 +1579,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             <div class="settings-mirror-buttons">
               <button
                 type="button"
+                tabIndex={hevcConfirmFocusIndex === 0 ? 0 : -1}
                 class={`settings-modal-button ${hevcConfirmFocusIndex === 0 ? 'focused' : ''}`}
                 onMouseEnter={() => setHevcConfirmFocusIndex(0)}
                 onClick={() => setHevcConfirmKey(null)}
@@ -1542,6 +1588,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
               </button>
               <button
                 type="button"
+                tabIndex={hevcConfirmFocusIndex === 1 ? 0 : -1}
                 class={`settings-modal-button ${hevcConfirmFocusIndex === 1 ? 'focused' : ''}`}
                 onMouseEnter={() => setHevcConfirmFocusIndex(1)}
                 onClick={confirmHevcEnable}
@@ -1559,10 +1606,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             role="dialog"
             aria-modal="true"
             aria-label={t.menuSections}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
             <h3 class="settings-modal-title">{t.menuSections}</h3>
-            <div class="settings-menu-sections-list" role="listbox" aria-label={t.menuSections} ref={menuSectionsListRef}>
+            <div class="settings-menu-sections-list" role="listbox" aria-label={t.menuSections} aria-multiselectable="true" ref={menuSectionsListRef}>
               {OPTIONAL_MENU_CONFIGS.map((entry, index) => {
                 const isVisible = !hiddenMenuItems.includes(entry.id)
                 const isFocused = menuSectionsFocusIndex === index
@@ -1570,7 +1618,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                   <div
                     key={entry.id}
                     role="option"
-                    aria-selected={isFocused ? 'true' : 'false'}
+                    aria-selected={isVisible ? 'true' : 'false'}
                     aria-checked={isVisible ? 'true' : 'false'}
                     tabIndex={isFocused ? 0 : -1}
                     class={`settings-menu-section-row ${isFocused ? 'focused' : ''}`}

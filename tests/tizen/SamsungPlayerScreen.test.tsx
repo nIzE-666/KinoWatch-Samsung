@@ -390,9 +390,9 @@ describe('Samsung player recovery and remote controls', () => {
   it('adjusts external subtitle delay live without reloading file and cycles subtitle style presets', async () => {
     const srt = '1\n00:00:10,000 --> 00:00:12,000\nEarly Cue\n\n2\n00:00:12,500 --> 00:00:14,500\nShifted Cue'
     const encoded = new TextEncoder().encode(srt)
-    const fetchSpy = vi.fn(async () => ({
-      ok: true,
-      arrayBuffer: async () => encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
+    const fetchSpy = vi.fn(async () => new Response(encoded, {
+      status: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8' }
     }))
     vi.stubGlobal('fetch', fetchSpy)
 
@@ -408,7 +408,10 @@ describe('Samsung player recovery and remote controls', () => {
     key(51)
     key(40)
     key(13)
-    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      expect(document.querySelector('.samsung-message')).toBeNull()
+    })
 
     // At 12.2s, neither cue is active (cue 1 ends at 12.0s, cue 2 starts at 12.5s).
     act(() => listener.oncurrentplaytime(12200))

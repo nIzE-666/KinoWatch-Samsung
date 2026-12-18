@@ -1,4 +1,5 @@
 import { memo } from 'preact/compat'
+import type { ComponentChild } from 'preact'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { MovieItem } from '../api/kinopub'
 import { MovieCard } from './MovieCard'
@@ -35,6 +36,61 @@ interface MovieRowProps {
   onActivate?: (index: number) => void
   onSelectRow?: (rowIndex: number, colIndex: number) => void
   onActivateRow?: (rowIndex: number, colIndex: number) => void
+}
+
+export interface HorizontalBand {
+  start: number
+  end: number
+}
+
+export function computeHorizontalBands(
+  total: number,
+  scrollLeft: number,
+  viewportWidth: number,
+  cardStep: number,
+  buffer: number,
+  focusedIndex: number | null,
+  restoreAnchor: number | null
+): HorizontalBand[] {
+  if (total <= 0) return []
+  const safeStep = Math.max(1, cardStep)
+  const visibleCount = Math.max(1, Math.ceil(viewportWidth / safeStep))
+  const windowSize = visibleCount + buffer * 2
+  if (total <= windowSize) {
+    return [{ start: 0, end: total }]
+  }
+
+  let visStart = Math.max(0, Math.floor(Math.max(0, scrollLeft) / safeStep) - buffer)
+  let visEnd = Math.min(total, visStart + windowSize)
+  visStart = Math.max(0, visEnd - windowSize)
+
+  if (restoreAnchor !== null && scrollLeft === 0) {
+    const safeAnchor = Math.max(0, Math.min(restoreAnchor, total - 1))
+    const half = Math.floor(windowSize / 2)
+    visStart = Math.max(0, safeAnchor - half)
+    visEnd = Math.min(total, visStart + windowSize)
+    visStart = Math.max(0, visEnd - windowSize)
+  }
+
+  if (focusedIndex === null) {
+    return [{ start: visStart, end: visEnd }]
+  }
+
+  const safeFocus = Math.max(0, Math.min(focusedIndex, total - 1))
+  if (safeFocus >= visStart && safeFocus < visEnd) {
+    return [{ start: visStart, end: visEnd }]
+  }
+
+  const focusBand: HorizontalBand = { start: safeFocus, end: safeFocus + 1 }
+  if (focusBand.end === visStart) {
+    return [{ start: focusBand.start, end: visEnd }]
+  }
+  if (focusBand.start === visEnd) {
+    return [{ start: visStart, end: focusBand.end }]
+  }
+  return focusBand.start < visStart
+    ? [focusBand, { start: visStart, end: visEnd }]
+    : [{ start: visStart, end: visEnd }, focusBand]
 }
 
 export const MovieRow = memo(function MovieRow({
@@ -161,68 +217,69 @@ export const MovieRow = memo(function MovieRow({
     return null
   }
 
-  const visibleCount = Math.max(1, Math.ceil(scrollMetrics.width / cardStep))
-  const windowSize = visibleCount + HORIZONTAL_BUFFER * 2
-  let startIndex = 0
-  let endIndex = movies.length
+  const restoreAnchor = !restoredScrollRef.current && focusedIndex === null && rememberedCol > 0
+    ? rememberedCol
+    : null
+  const bands = computeHorizontalBands(
+    movies.length,
+    scrollMetrics.left,
+    scrollMetrics.width,
+    cardStep,
+    HORIZONTAL_BUFFER,
+    focusedIndex,
+    restoreAnchor
+  )
 
-  if (movies.length > windowSize) {
-    startIndex = Math.max(0, Math.floor(scrollMetrics.left / cardStep) - HORIZONTAL_BUFFER)
-    endIndex = Math.min(movies.length, startIndex + windowSize)
-    startIndex = Math.max(0, endIndex - windowSize)
-
-    const anchorIndex = focusedIndex !== null
-      ? Math.max(0, Math.min(focusedIndex, movies.length - 1))
-      : (scrollMetrics.left === 0 && rememberedCol > 0 ? Math.min(rememberedCol, movies.length - 1) : null)
-
-    if (anchorIndex !== null && (anchorIndex < startIndex || anchorIndex >= endIndex)) {
-      const half = Math.floor(windowSize / 2)
-      startIndex = Math.max(0, anchorIndex - half)
-      endIndex = Math.min(movies.length, startIndex + windowSize)
-      startIndex = Math.max(0, endIndex - windowSize)
+  const children: ComponentChild[] = []
+  let cursor = 0
+  for (let b = 0; b < bands.length; b += 1) {
+    const band = bands[b]
+    if (band.start > cursor) {
+      const gapWidth = (band.start - cursor) * cardStep
+      children.push(
+        <div
+          key={cursor === 0 ? 'row-spacer-left' : `row-spacer-gap-${b}`}
+          class="row-spacer"
+          aria-hidden="true"
+          style={{ width: `${gapWidth}px`, flexShrink: 0 }}
+        />
+      )
+    }
+    for (let index = band.start; index < band.end; index += 1) {
+      const movie = movies[index]
+      children.push(
+        <MovieCard
+          key={movie.id}
+          movie={movie}
+          index={index}
+          focused={index === focusedIndex}
+          onHoverIndex={handleHoverIndex}
+          onSelectIndex={handleSelectIndex}
+          episodeInfo={movie.episodeInfo}
+        />
+      )
+    }
+    cursor = band.end
+  }
+  if (cursor < movies.length) {
+    const rightSpacerWidth = Math.max(0, (movies.length - cursor) * cardStep - cardGap)
+    if (rightSpacerWidth > 0) {
+      children.push(
+        <div
+          key="row-spacer-right"
+          class="row-spacer"
+          aria-hidden="true"
+          style={{ width: `${rightSpacerWidth}px`, flexShrink: 0 }}
+        />
+      )
     }
   }
-
-  const leftSpacerWidth = startIndex > 0 ? startIndex * cardStep : 0
-  const rightSpacerWidth = endIndex < movies.length
-    ? Math.max(0, (movies.length - endIndex) * cardStep - cardGap)
-    : 0
-  const visibleMovies = movies.slice(startIndex, endIndex)
 
   return (
     <div class="movie-row">
       <h2 class="row-title">{title}</h2>
       <div class="movie-grid" ref={gridRef}>
-        {leftSpacerWidth > 0 && (
-          <div
-            key="row-spacer-left"
-            class="row-spacer"
-            aria-hidden="true"
-            style={{ width: `${leftSpacerWidth}px`, flexShrink: 0 }}
-          />
-        )}
-        {visibleMovies.map((movie, sliceIndex) => {
-          const index = startIndex + sliceIndex
-          return (
-            <MovieCard
-              key={movie.id}
-              movie={movie}
-              index={index}
-              focused={index === focusedIndex}
-              onHoverIndex={handleHoverIndex}
-              onSelectIndex={handleSelectIndex}
-              episodeInfo={movie.episodeInfo}
-            />
-          )
-        })}
-        {rightSpacerWidth > 0 && (
-          <div
-            key="row-spacer-right"
-            class="row-spacer"
-            aria-hidden="true"
-            style={{ width: `${rightSpacerWidth}px`, flexShrink: 0 }}
-          />
-        )}
+        {children}
       </div>
     </div>
   )

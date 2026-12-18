@@ -39,7 +39,7 @@ function acquireRetrySlot(run: () => void): () => void {
   }
 }
 
-const SIGNED_PARAM_RE = /(?:^|[?&])(token|sig|signature|expires|x-amz-signature|x-amz-credential|policy|key-pair-id|hdnts|hash|auth)=/i
+const SIGNED_PARAM_RE = /(?:^|[?&])(token|sig|signature|expires|x-amz-signature|x-amz-credential|x-amz-algorithm|x-goog-signature|x-goog-algorithm|x-goog-credential|policy|key-pair-id|hdnts|hash|auth)=/i
 
 export function isSignedImageUrl(src: string): boolean {
   const qIndex = src.indexOf('?')
@@ -82,12 +82,17 @@ interface PosterImageProps {
   loading?: 'lazy' | 'eager'
   /** Override maximum retry attempts per source (default 3; pass 0 for immediate fallback). */
   maxRetries?: number
+  /**
+   * Opt in to appending a `_kpuppy_retry` cache-busting query param on unsigned URLs.
+   * Disabled by default so arbitrary signed/query URLs are never mutated (#67).
+   */
+  allowRetryQuery?: boolean
   /** Called only after the primary and fallback sources have both failed. */
   onFailure?: () => void
 }
 
-function retrySource(src: string): string {
-  if (isSignedImageUrl(src)) return src
+function retrySource(src: string, allowRetryQuery: boolean): string {
+  if (!allowRetryQuery || isSignedImageUrl(src)) return src
   retryRequestId += 1
   const hashIndex = src.indexOf('#')
   const hash = hashIndex >= 0 ? src.slice(hashIndex) : ''
@@ -99,10 +104,20 @@ function retrySource(src: string): string {
 
 /**
  * Poster image with Chromium 69-safe IntersectionObserver lazy loading and
- * unified, concurrency-limited backoff retries (no synchronous reflows and
- * no query mutation on signed URLs).
+ * unified, concurrency-limited backoff retries (no synchronous reflows,
+ * active abort of hung retries before releasing slots, and original URL
+ * preserved by default).
  */
-export function PosterImage({ src, fallbackSrc, alt, class: className, loading = 'lazy', maxRetries = MAX_RETRIES, onFailure }: PosterImageProps) {
+export function PosterImage({
+  src,
+  fallbackSrc,
+  alt,
+  class: className,
+  loading = 'lazy',
+  maxRetries = MAX_RETRIES,
+  allowRetryQuery = false,
+  onFailure
+}: PosterImageProps) {
   const baseSrc = (src || '').trim()
   const fallbackBaseSrc = (fallbackSrc || '').trim()
   const retryLimit = Math.max(0, maxRetries)
@@ -153,8 +168,10 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
     let disposed = false
     let stallTimerId = 0
     let backoffTimerId = 0
-    let signedReloadTimerId = 0
+    let deferReloadTimerId = 0
     let releaseSlot: (() => void) | null = null
+    let attemptToken = 0
+    let loadInProgress = true
 
     const releaseCurrentSlot = () => {
       if (releaseSlot) {
@@ -163,13 +180,23 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       }
     }
 
+    const abortActiveLoad = (img: HTMLImageElement | null) => {
+      attemptToken += 1
+      loadInProgress = false
+      if (img) {
+        // Cancel any hung Chromium network request before releasing the retry slot,
+        // without triggering a synchronous layout reflow or fetching document.URL (#67).
+        img.removeAttribute('src')
+      }
+    }
+
     const clearAllTimers = () => {
       window.clearTimeout(stallTimerId)
       stallTimerId = 0
       window.clearTimeout(backoffTimerId)
       backoffTimerId = 0
-      window.clearTimeout(signedReloadTimerId)
-      signedReloadTimerId = 0
+      window.clearTimeout(deferReloadTimerId)
+      deferReloadTimerId = 0
       pendingRetryRef.current = false
     }
 
@@ -181,38 +208,43 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       onFailureRef.current?.()
     }
 
-    const applyReload = (img: HTMLImageElement, targetSrc: string, onApplied: () => void) => {
-      const nextSrc = retrySource(targetSrc)
+    const applyReload = (img: HTMLImageElement, targetSrc: string, onApplied: (token: number) => void) => {
+      const nextSrc = retrySource(targetSrc, allowRetryQuery)
+      const token = ++attemptToken
+      loadInProgress = false
       img.removeAttribute('src')
       if (nextSrc === targetSrc) {
-        signedReloadTimerId = window.setTimeout(() => {
-          signedReloadTimerId = 0
-          if (disposed || loadedRef.current) {
+        deferReloadTimerId = window.setTimeout(() => {
+          deferReloadTimerId = 0
+          if (disposed || loadedRef.current || token !== attemptToken) {
             releaseCurrentSlot()
             return
           }
+          loadInProgress = true
           img.src = nextSrc
-          onApplied()
+          onApplied(token)
         }, 0)
         return
       }
+      loadInProgress = true
       img.src = nextSrc
-      onApplied()
+      onApplied(token)
     }
 
-    const scheduleStallCheck = () => {
+    const scheduleStallCheck = (expectedToken: number) => {
       window.clearTimeout(stallTimerId)
       stallTimerId = window.setTimeout(() => {
         stallTimerId = 0
-        if (disposed || loadedRef.current) return
+        if (disposed || loadedRef.current || expectedToken !== attemptToken) return
         const img = imgRef.current
         if (!img) return
         if (img.complete && img.naturalWidth > 0) {
           loadedRef.current = true
+          loadInProgress = false
           releaseCurrentSlot()
           return
         }
-        handleFailureEvent()
+        handleFailureEvent('stall', expectedToken)
       }, STALL_MS)
     }
 
@@ -239,19 +271,28 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
             releaseCurrentSlot()
             return
           }
-          applyReload(img, targetSrc, () => {
-            scheduleStallCheck()
+          applyReload(img, targetSrc, (token) => {
+            scheduleStallCheck(token)
           })
         })
       }, delayMs)
     }
 
-    const handleFailureEvent = () => {
+    const handleFailureEvent = (reason: 'error' | 'stall', tokenForStall?: number) => {
       if (disposed || loadedRef.current || pendingRetryRef.current) return
+      if (reason === 'stall' && tokenForStall !== attemptToken) return
+      if (reason === 'error' && !loadInProgress) return
       const img = imgRef.current
       if (!img) return
       window.clearTimeout(stallTimerId)
       stallTimerId = 0
+      // Always stop any hung attempt and advance token BEFORE freeing the shared slot (#67).
+      if (reason === 'stall') {
+        abortActiveLoad(img)
+      } else {
+        attemptToken += 1
+        loadInProgress = false
+      }
       releaseCurrentSlot()
 
       if (retriesRef.current >= retryLimit) {
@@ -260,8 +301,8 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
           retriesRef.current = 0
           loadedRef.current = false
           if (retryLimit === 0) {
-            applyReload(img, fallbackBaseSrc, () => {
-              scheduleStallCheck()
+            applyReload(img, fallbackBaseSrc, (token) => {
+              scheduleStallCheck(token)
             })
           } else {
             scheduleQueuedReload(fallbackBaseSrc, 1)
@@ -276,23 +317,28 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       scheduleQueuedReload(activeSrcRef.current, retriesRef.current)
     }
 
-    handleFailureEventRef.current = handleFailureEvent
+    handleFailureEventRef.current = () => handleFailureEvent('error')
     handleLoadSuccessRef.current = () => {
+      if (!loadInProgress) return
       loadedRef.current = true
+      loadInProgress = false
       clearAllTimers()
       releaseCurrentSlot()
     }
 
-    scheduleStallCheck()
+    scheduleStallCheck(attemptToken)
 
     return () => {
       disposed = true
       handleFailureEventRef.current = () => {}
       handleLoadSuccessRef.current = () => {}
       clearAllTimers()
+      if (loadInProgress) {
+        abortActiveLoad(imgRef.current)
+      }
       releaseCurrentSlot()
     }
-  }, [baseSrc, fallbackBaseSrc, retryLimit, shouldLoad])
+  }, [baseSrc, fallbackBaseSrc, retryLimit, allowRetryQuery, shouldLoad])
 
   if (!baseSrc) return null
 

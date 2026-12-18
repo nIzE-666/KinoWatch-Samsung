@@ -1739,7 +1739,8 @@ export async function fetchItemCardMeta(
   const cachedItem = getCached<ItemDetails>(createCacheKey('item', 'nolinks', id))
   if (cachedItem) {
     const meta = itemDetailsToMeta(cachedItem)
-    setCache(metaKey, meta)
+    const rev = beginCacheWrite(metaKey)
+    setCacheIfCurrent(metaKey, rev, meta)
     return meta
   }
 
@@ -1838,6 +1839,9 @@ export interface GetWatchingOptions {
 }
 
 export async function getWatching(options: GetWatchingOptions = {}): Promise<MovieItem[]> {
+  if (options.signal?.aborted) {
+    throw createAbortError()
+  }
   const enrichedKey = 'watching_v2'
   const cachedEnriched = getCached<MovieItem[]>(enrichedKey)
   if (cachedEnriched) return filterHiddenAnime(cachedEnriched)
@@ -1846,12 +1850,14 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
   let baseItems = getCached<MovieItem[]>(baseKey)
   let baseComplete = baseItems !== null
   if (!baseItems) {
-    baseItems = await withInflight(baseKey, async (isCurrent) => {
+    baseItems = await withInflight(baseKey, async (isCurrent, transportSignal) => {
       const [moviesResult, serialsResult] = await Promise.all([
         authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/watching/movies?subscribed=1`, {
+          ...(transportSignal ? { signal: transportSignal } : {}),
           validateJson: (raw) => isPlainRecord(raw) && Array.isArray(raw.items)
         }),
         authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/watching/serials?subscribed=1`, {
+          ...(transportSignal ? { signal: transportSignal } : {}),
           validateJson: (raw) => isPlainRecord(raw) && Array.isArray(raw.items)
         })
       ])
@@ -1867,12 +1873,16 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
       const serialsData = serialsResult.response.ok && serialsResult.data ? serialsResult.data : { items: [] }
       const allItems = [...(moviesData.items || []), ...(serialsData.items || [])]
       const result = allItems.map(mapToMovieItem)
-      if (moviesResult.response.ok && serialsResult.response.ok && isCurrent()) {
+      if (moviesResult.response.ok && serialsResult.response.ok && isCurrent() && !transportSignal?.aborted) {
         setCache(baseKey, result)
       }
       return result
-    })
+    }, options.signal ? { signal: options.signal } : undefined)
     baseComplete = getCached<MovieItem[]>(baseKey) !== null
+  }
+
+  if (options.signal?.aborted) {
+    throw createAbortError()
   }
 
   if (options.enrich === false || baseItems.length === 0) return filterHiddenAnime(baseItems)
@@ -1880,9 +1890,9 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
   const enriched = await withInflight(enrichedKey, async (isCurrent, transportSignal) => {
     const result = await enrichMovieItemsMeta(baseItems!, options.concurrency, {
       signal: transportSignal,
-      isActive: isCurrent
+      isActive: () => isCurrent() && !transportSignal?.aborted
     })
-    if (baseComplete && isCurrent()) {
+    if (baseComplete && isCurrent() && !transportSignal?.aborted) {
       setCache(enrichedKey, result)
     }
     return result
@@ -2523,7 +2533,11 @@ export async function getItem(
     signal: effectiveSignal
   })
   if (getInvalidationVersion() === startVersion && getCached<ItemDetails>(cacheKey) === item) {
-    setCache(createCacheKey('item-meta', id), itemDetailsToMeta(item))
+    // Advance the shared `item-meta:{id}` write revision so an earlier in-flight
+    // `fetchItemCardMeta` OLD response cannot overwrite this fresh full item (#60).
+    const metaKey = createCacheKey('item-meta', id)
+    const metaRev = beginCacheWrite(metaKey)
+    setCacheIfCurrent(metaKey, metaRev, itemDetailsToMeta(item))
   }
   return item
 }

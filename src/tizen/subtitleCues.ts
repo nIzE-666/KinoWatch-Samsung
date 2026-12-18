@@ -29,26 +29,80 @@ function getPrefixMaxEnd(cues: SubtitleCue[]): Float64Array {
   return computePrefixMaxEnd(cues)
 }
 
-function timestamp(value: string): number {
+export function parseSubtitleTimestamp(value: string): number {
   const parts = value.replace(',', '.').split(':').map(Number)
   if (parts.some(part => !Number.isFinite(part))) return NaN
   return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2]
     : parts.length === 2 ? parts[0] * 60 + parts[1] : NaN
 }
 
+/**
+ * Incrementally scan SRT/WebVTT cue blocks line-by-line with early exit at `maxCues`
+ * (never splitting the entire subtitle file into an array upfront, #62).
+ */
+export function scanSubtitleBlocks(
+  text: string,
+  maxCues: number,
+  onCue: (startRaw: string, endRaw: string, settings: string, bodyLines: string[]) => boolean
+): void {
+  const len = text.length
+  let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0
+  let emitted = 0
+  const blockLines: string[] = []
+
+  const flushBlock = () => {
+    if (blockLines.length === 0 || emitted >= maxCues) {
+      blockLines.length = 0
+      return
+    }
+    let timingIdx = -1
+    for (let i = 0; i < blockLines.length; i += 1) {
+      if (blockLines[i].includes('-->')) {
+        timingIdx = i
+        break
+      }
+    }
+    if (timingIdx >= 0) {
+      const match = blockLines[timingIdx].trim().match(/^(\S+)\s+-->\s+(\S+)(.*)$/)
+      if (match) {
+        const bodyLines = blockLines.slice(timingIdx + 1)
+        if (onCue(match[1], match[2], match[3] || '', bodyLines)) {
+          emitted += 1
+        }
+      }
+    }
+    blockLines.length = 0
+  }
+
+  while (pos < len && emitted < maxCues) {
+    const nl = text.indexOf('\n', pos)
+    const lineEnd = nl === -1 ? len : nl
+    let cleanEnd = lineEnd
+    if (cleanEnd > pos && text.charCodeAt(cleanEnd - 1) === 13) {
+      cleanEnd -= 1
+    }
+    const line = text.slice(pos, cleanEnd)
+    pos = nl === -1 ? len : nl + 1
+
+    if (line.trim().length === 0) {
+      flushBlock()
+    } else {
+      blockLines.push(line)
+    }
+  }
+  if (emitted < maxCues) {
+    flushBlock()
+  }
+}
+
 /** SRT and WebVTT only. Render plain text, never subtitle markup as HTML. */
 export function parseSubtitleCues(text: string): SubtitleCue[] {
   const cues: SubtitleCue[] = []
-  for (const block of text.replace(/^\uFEFF/, '').replace(/\r/g, '').split(/\n\s*\n/)) {
-    if (cues.length >= MAX_SUBTITLE_CUES) break
-    const lines = block.split('\n')
-    const timing = lines.findIndex(line => line.includes('-->'))
-    if (timing < 0) continue
-    const match = lines[timing].trim().match(/^(\S+)\s+-->\s+(\S+)/)
-    if (!match) continue
-    const start = timestamp(match[1])
-    const end = timestamp(match[2])
-    const body = lines.slice(timing + 1).join('\n')
+  scanSubtitleBlocks(text, MAX_SUBTITLE_CUES, (startRaw, endRaw, _settings, bodyLines) => {
+    const start = parseSubtitleTimestamp(startRaw)
+    const end = parseSubtitleTimestamp(endRaw)
+    if (!Number.isFinite(start) || !(end > start)) return false
+    const body = bodyLines.join('\n')
       .replace(/\{\\[^}]*\}/g, '')
       .replace(/\\[Nn]/g, '\n')
       .replace(/\\h/g, '\u00A0')
@@ -58,8 +112,10 @@ export function parseSubtitleCues(text: string): SubtitleCue[] {
       .map(line => line.replace(/^[ \t]+|[ \t]+$/g, ''))
       .filter(line => line.length > 0)
       .join('\n')
-    if (Number.isFinite(start) && end > start && body) cues.push({ start, end, text: body })
-  }
+    if (!body) return false
+    cues.push({ start, end, text: body })
+    return true
+  })
   cues.sort((a, b) => a.start - b.start)
   computePrefixMaxEnd(cues)
   return cues

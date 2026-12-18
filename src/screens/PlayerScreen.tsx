@@ -6,7 +6,7 @@ import { withHlsAudioIndex, getStreamUrl, getAvailableQualities } from '../platf
 import { saveAudioPreference, getAudioTrackName, getAuthSessionGeneration, type PlayerType } from '../storage'
 import { KEY_CODES } from '../hooks'
 import { useI18n } from '../i18n'
-import { convertSrtUrlToVtt, isSrtUrl, sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
+import { convertSrtUrlToVtt, sortSubtitleTracks, subtitleLanguageLabel } from '../utils/subtitles'
 import type { EpisodeNavigationTarget, SeasonSummary } from '../utils/episodes'
 import { isVideosSummary } from '../utils/videoVersions'
 import {
@@ -860,7 +860,10 @@ export function PlayerScreen({
 
     try {
       let src = sub.url
-      if (isSrtUrl(sub.url, sub.file)) {
+      const isAlreadyLocalBlob = /^blob:|^data:/i.test(sub.url)
+      // Route ALL external tracks (both .srt and direct .vtt) through bounded
+      // streaming fetch + 10,000-cue WebVTT normalization + LRU Blob cache (#62).
+      if (!isAlreadyLocalBlob) {
         const cached = vttCacheRef.current.get(sub.url)
         if (cached) {
           vttCacheRef.current.delete(sub.url)

@@ -403,9 +403,11 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
   const [voteLoading, setVoteLoading] = useState(false)
   const [userVote, setUserVote] = useState<'up' | 'down' | null>(null)
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null)
+  const screenRootRef = useRef<HTMLDivElement>(null)
   const summarySectionRef = useRef<HTMLElement>(null)
   const detailsPageRef = useRef<HTMLElement>(null)
   const actionsRef = useRef<HTMLDivElement>(null)
+  const commentsModalRef = useRef<HTMLDivElement>(null)
   const commentsListRef = useRef<HTMLDivElement>(null)
   const bannerCanvasRef = useRef<HTMLCanvasElement>(null)
   const similarFetchedForRef = useRef<number | null>(null)
@@ -719,14 +721,53 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
     dispatch({ type: 'SET_WATCHLIST_LOADING', value: false })
   }, [])
 
+  const anyModalOpen = showFolderDialog || showCommentsModal
+
+  useLayoutEffect(() => {
+    const root = screenRootRef.current
+    if (!anyModalOpen || !root) return
+    const disabled: Array<{ el: HTMLElement; prev: string | null }> = []
+    const candidates = root.querySelectorAll('button, a[href], input, select, textarea, [tabindex]')
+    candidates.forEach((node) => {
+      const el = node as HTMLElement
+      const current = el.getAttribute('tabindex')
+      if (current === '-1') return
+      disabled.push({ el, prev: current })
+      el.setAttribute('tabindex', '-1')
+    })
+    return () => {
+      for (let i = 0; i < disabled.length; i++) {
+        const entry = disabled[i]
+        if (!entry.el.isConnected) continue
+        if (entry.prev === null) {
+          entry.el.removeAttribute('tabindex')
+        } else {
+          entry.el.setAttribute('tabindex', entry.prev)
+        }
+      }
+    }
+  }, [anyModalOpen])
+
+  useEffect(() => {
+    if (!showCommentsModal) return
+    const modal = commentsModalRef.current
+    if (!modal) return
+    const target = (modal.querySelector('button.focused') as HTMLElement | null) || modal
+    try {
+      target.focus({ preventScroll: true })
+    } catch {
+      target.focus()
+    }
+  }, [showCommentsModal, commentsError, commentsLoading])
+
   useEffect(() => {
     const wasOpen = wasFolderDialogOpenRef.current
-    wasFolderDialogOpenRef.current = showFolderDialog
-    if (!wasOpen || showFolderDialog) return
+    wasFolderDialogOpenRef.current = anyModalOpen
+    if (!wasOpen || anyModalOpen) return
     let rafId = 0
     rafId = window.requestAnimationFrame(() => {
       rafId = 0
-      const opener = document.querySelector('.item-screen .item-button.focused') as HTMLElement | null
+      const opener = (screenRootRef.current || document).querySelector('.item-button.focused') as HTMLElement | null
       if (opener && opener.isConnected) {
         try {
           opener.focus({ preventScroll: true })
@@ -738,7 +779,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId)
     }
-  }, [showFolderDialog])
+  }, [anyModalOpen])
 
   const handleOpenFolderDialog = useCallback(async () => {
     if (watchlistLoading) return
@@ -1513,7 +1554,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
 
   if (loading && !shell) {
     return (
-      <div class="item-screen">
+      <div class="item-screen" ref={screenRootRef} aria-hidden={anyModalOpen ? 'true' : undefined}>
         <LoadingState />
       </div>
     )
@@ -1521,7 +1562,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
 
   if (showFullScreenError || !shell) {
     return (
-      <div class="item-screen">
+      <div class="item-screen" ref={screenRootRef} aria-hidden={anyModalOpen ? 'true' : undefined}>
         <ErrorState
           message={error || t.errorLoading}
           onRetry={handleRetryLoad}
@@ -1575,7 +1616,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
 
   return (
     <>
-    <div class="item-screen">
+    <div class="item-screen" ref={screenRootRef} aria-hidden={anyModalOpen ? 'true' : undefined}>
       <div class="item-banner">
         {bannerPending && (
           <div class="item-banner-loading" aria-hidden="true">
@@ -1998,7 +2039,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
 
     {showCommentsModal && (
       <div class="item-comments-overlay" role="dialog" aria-modal="true" aria-label={t.comments}>
-        <div class="item-comments-modal">
+        <div class="item-comments-modal" ref={commentsModalRef} tabIndex={-1}>
           <div class="item-comments-header">
             <h2 class="item-comments-title">{t.comments}</h2>
             <span class="item-comments-hint">{t.commentsHint}</span>

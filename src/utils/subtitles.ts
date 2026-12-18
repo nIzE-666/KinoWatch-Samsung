@@ -1,5 +1,5 @@
 import type { Subtitle } from '../api/kinopub'
-import { MAX_SUBTITLE_BYTES } from '../tizen/subtitleCues'
+import { MAX_SUBTITLE_BYTES, MAX_SUBTITLE_CUES, parseSubtitleTimestamp, scanSubtitleBlocks } from '../tizen/subtitleCues'
 import { readBoundedResponseBytes } from './boundedResponse'
 
 const SUBTITLE_LANG_NAMES: Record<string, string> = {
@@ -137,10 +137,7 @@ export async function convertSrtUrlToVtt(src: string, signal?: AbortSignal): Pro
     }
 
     if (signal?.aborted) return null
-    const trimmed = text.trimStart()
-    const vttBody = trimmed.startsWith('WEBVTT')
-      ? text
-      : srtToVtt(text)
+    const vttBody = srtToVtt(text, MAX_SUBTITLE_CUES)
 
     if (signal?.aborted) return null
     const blob = new Blob([vttBody], { type: 'text/vtt' })
@@ -150,31 +147,26 @@ export async function convertSrtUrlToVtt(src: string, signal?: AbortSignal): Pro
   }
 }
 
-export function srtToVtt(srt: string): string {
-  let vtt = 'WEBVTT\n\n'
-  const lines = srt.trim().split(/\r?\n/)
-  let i = 0
-
-  while (i < lines.length) {
-    if (/^\d+$/.test(lines[i]?.trim())) {
-      i++
-    }
-
-    if (lines[i] && lines[i].includes('-->')) {
-      const timestamp = lines[i].replace(/,/g, '.')
-      vtt += timestamp + '\n'
-      i++
-
-      while (i < lines.length && lines[i]?.trim() !== '') {
-        vtt += lines[i] + '\n'
-        i++
-      }
-      vtt += '\n'
-    }
-    i++
-  }
-
-  return vtt
+/**
+ * Convert SRT or normalize WebVTT into a bounded WebVTT string capped at
+ * `maxCues` (default 10,000) via sequential scanning, preserving valid
+ * WebVTT cue settings (#62).
+ */
+export function srtToVtt(input: string, maxCues: number = MAX_SUBTITLE_CUES): string {
+  const parts: string[] = ['WEBVTT\n\n']
+  scanSubtitleBlocks(input, maxCues, (startRaw, endRaw, settings, bodyLines) => {
+    const start = parseSubtitleTimestamp(startRaw)
+    const end = parseSubtitleTimestamp(endRaw)
+    if (!Number.isFinite(start) || !(end > start)) return false
+    const nonEmptyBody = bodyLines.filter(line => line.trim().length > 0)
+    if (nonEmptyBody.length === 0) return false
+    const normalizedStart = startRaw.replace(/,/g, '.')
+    const normalizedEnd = endRaw.replace(/,/g, '.')
+    const cleanSettings = settings ? ` ${settings.trim()}` : ''
+    parts.push(`${normalizedStart} --> ${normalizedEnd}${cleanSettings}\n${nonEmptyBody.join('\n')}\n\n`)
+    return true
+  })
+  return parts.join('')
 }
 
 export function isSrtUrl(url: string, file?: string): boolean {

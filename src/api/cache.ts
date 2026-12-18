@@ -167,12 +167,21 @@ export function getCached<T>(key: string, ttl: number = DEFAULT_TTL): T | null {
 
 export function setCache<T>(key: string, data: T, ttl?: number): void {
   const now = Date.now()
+  const weight = estimateCacheWeight(data)
+  if (weight > MAX_CACHE_WEIGHT_BYTES) {
+    // Oversized entry cannot fit inside the shared LRU weight budget: drop any stale
+    // value for this key without evicting useful existing entries or exceeding the cap (#59).
+    if (cache.has(key)) {
+      deleteCacheKey(key)
+    }
+    return
+  }
+
   if (cache.has(key)) {
     deleteCacheKey(key)
   }
   pruneExpiredEntries(now)
 
-  const weight = estimateCacheWeight(data)
   const entry: CacheEntry<T> = {
     data,
     timestamp: now,
@@ -184,7 +193,7 @@ export function setCache<T>(key: string, data: T, ttl?: number): void {
 
   while (
     cache.size > MAX_CACHE_ENTRIES ||
-    (totalCacheWeight > MAX_CACHE_WEIGHT_BYTES && cache.size > 1)
+    totalCacheWeight > MAX_CACHE_WEIGHT_BYTES
   ) {
     const oldestKey = cache.keys().next().value
     if (oldestKey === undefined) break

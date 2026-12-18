@@ -133,6 +133,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const [engine, setEngine] = useState<LiveEngine>(() => pickDefaultEngine(props.url, props.channelId))
   const engineRef = useRef<LiveEngine>(engine)
   engineRef.current = engine
+  const initialEngineResolvedRef = useRef(true)
 
   const [isPlaying, setIsPlaying] = useState(false)
   const [buffering, setBuffering] = useState(true)
@@ -985,7 +986,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       displayIndexRef.current = currentProps.channelIndex
       setDisplayIndex(currentProps.channelIndex)
     }
-    const defaultEng = pickDefaultEngine(props.url, props.channelId)
+    const defaultEng = initialEngineResolvedRef.current
+      ? engineRef.current
+      : pickDefaultEngine(props.url, props.channelId)
+    initialEngineResolvedRef.current = false
     void startStreamRef.current(nextChannel, defaultEng, { resetAttempts: true })
     return () => {
       mountedRef.current = false

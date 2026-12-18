@@ -16,6 +16,7 @@ const BUFFER_ROWS = 2
 interface RowBand {
   startRow: number
   endRow: number
+  role: 'viewport' | 'focus'
 }
 
 function computeRowBands(
@@ -32,49 +33,62 @@ function computeRowBands(
   const visEnd = Math.max(visStart, Math.min(totalRows, rawEnd))
 
   if (focusedRow < 0 || focusedRow >= totalRows) {
-    return visEnd > visStart ? [{ startRow: visStart, endRow: visEnd }] : []
+    return visEnd > visStart ? [{ startRow: visStart, endRow: visEnd, role: 'viewport' }] : []
   }
 
   const focusStart = Math.max(0, focusedRow - 1)
   const focusEnd = Math.min(totalRows, focusedRow + 2)
 
   if (visEnd <= visStart) {
-    return [{ startRow: focusStart, endRow: focusEnd }]
+    return [{ startRow: focusStart, endRow: focusEnd, role: 'viewport' }]
   }
   if (focusStart <= visEnd && focusEnd >= visStart) {
     return [{
       startRow: Math.min(visStart, focusStart),
-      endRow: Math.max(visEnd, focusEnd)
+      endRow: Math.max(visEnd, focusEnd),
+      role: 'viewport'
     }]
   }
-  return focusStart < visStart
-    ? [{ startRow: focusStart, endRow: focusEnd }, { startRow: visStart, endRow: visEnd }]
-    : [{ startRow: visStart, endRow: visEnd }, { startRow: focusStart, endRow: focusEnd }]
+  return [
+    { startRow: visStart, endRow: visEnd, role: 'viewport' },
+    { startRow: focusStart, endRow: focusEnd, role: 'focus' }
+  ]
 }
 
 interface LiveTVChannelCardProps {
   channel: TVChannel
   index: number
   focused: boolean
+  failedLogoUrlsRef: { current: Map<number, string> }
   onHoverIndex: (index: number) => void
   onSelectIndex: (index: number) => void
 }
 
-const LiveTVChannelCard = memo(function LiveTVChannelCard({
+export const LiveTVChannelCard = memo(function LiveTVChannelCard({
   channel,
   index,
   focused,
+  failedLogoUrlsRef,
   onHoverIndex,
   onSelectIndex
 }: LiveTVChannelCardProps) {
   const logoUrl = (channel.logo || '').trim()
   const logoKey = logoUrl ? `${channel.id}:${logoUrl}` : ''
-  const [failedLogoKey, setFailedLogoKey] = useState<string | null>(null)
-  const showLogo = Boolean(logoKey) && failedLogoKey !== logoKey
+  const [failedLogoKey, setFailedLogoKey] = useState<string | null>(() => (
+    logoUrl && failedLogoUrlsRef.current.get(channel.id) === logoUrl ? logoKey : null
+  ))
+  const previouslyFailedSameUrl = Boolean(logoUrl) && failedLogoUrlsRef.current.get(channel.id) === logoUrl
+  if (logoUrl && failedLogoUrlsRef.current.has(channel.id) && !previouslyFailedSameUrl) {
+    failedLogoUrlsRef.current.delete(channel.id)
+  }
+  const showLogo = Boolean(logoKey) && failedLogoKey !== logoKey && !previouslyFailedSameUrl
 
   const handleFailure = useCallback(() => {
+    if (logoUrl) {
+      failedLogoUrlsRef.current.set(channel.id, logoUrl)
+    }
     setFailedLogoKey(logoKey)
-  }, [logoKey])
+  }, [failedLogoUrlsRef, channel.id, logoUrl, logoKey])
 
   const handleHover = useCallback(() => {
     onHoverIndex(index)
@@ -133,6 +147,7 @@ export function LiveTVScreen({ onNavigateToMenu, onPlayChannel, isActive, initia
   const [scrollMetrics, setScrollMetrics] = useState({ localTop: 0, height: DEFAULT_VIEWPORT_HEIGHT })
   const containerRef = useRef<HTMLDivElement>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
+  const failedLogoUrlsRef = useRef<Map<number, string>>(new Map())
   const channelsRef = useRef(channels)
   channelsRef.current = channels
   const requestIdRef = useRef(0)
@@ -372,7 +387,7 @@ export function LiveTVScreen({ onNavigateToMenu, onPlayChannel, isActive, initia
             const endIndex = Math.min(channels.length, band.endRow * LIVE_COLUMNS)
             return (
               <div
-                key={`band-${band.startRow}`}
+                key={`band-${band.role}`}
                 data-livetv-band={band.startRow}
                 class="livetv-grid"
                 style={{
@@ -390,6 +405,7 @@ export function LiveTVScreen({ onNavigateToMenu, onPlayChannel, isActive, initia
                       channel={channel}
                       index={index}
                       focused={focusedIndex === index}
+                      failedLogoUrlsRef={failedLogoUrlsRef}
                       onHoverIndex={handleHoverIndex}
                       onSelectIndex={handleSelectIndex}
                     />

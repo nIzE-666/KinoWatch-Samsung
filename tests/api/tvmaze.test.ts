@@ -9,6 +9,13 @@ import {
   type TvMazeEpisode
 } from '../../src/api/tvmaze'
 
+function makeJsonResponse(data: unknown): Response {
+  return new Response(JSON.stringify(data), {
+    status: 200,
+    headers: { 'content-type': 'application/json' }
+  })
+}
+
 describe('TVMaze direct episode schedule client', () => {
   const originalFetch = global.fetch
 
@@ -27,22 +34,14 @@ describe('TVMaze direct episode schedule client', () => {
     global.fetch = vi.fn(async (input) => {
       const url = String(input)
       if (url.includes('/lookup/shows?imdb=tt0903747')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ id: 169, name: 'Breaking Bad', status: 'Running' })
-        } as unknown as Response
+        return makeJsonResponse({ id: 169, name: 'Breaking Bad', status: 'Running' })
       }
       if (url.includes('/shows/169/episodes')) {
         const futureDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ([
-            { id: 1, season: 1, number: 1, name: 'Pilot', airdate: '2020-01-01', airstamp: '2020-01-01T20:00:00+00:00' },
-            { id: 2, season: 1, number: 2, name: 'Next Ep', airdate: futureDate, airstamp: `${futureDate}T20:00:00+00:00` }
-          ])
-        } as unknown as Response
+        return makeJsonResponse([
+          { id: 1, season: 1, number: 1, name: 'Pilot', airdate: '2020-01-01', airstamp: '2020-01-01T20:00:00+00:00' },
+          { id: 2, season: 1, number: 2, name: 'Next Ep', airdate: futureDate, airstamp: `${futureDate}T20:00:00+00:00` }
+        ])
       }
       return { ok: false, status: 404 } as unknown as Response
     })
@@ -70,13 +69,9 @@ describe('TVMaze direct episode schedule client', () => {
     global.fetch = vi.fn(async (input) => {
       const url = String(input)
       if (url.includes('/lookup/shows')) {
-        return { ok: true, status: 200, json: async () => ({ id: 500, name: 'Ended Show', status: 'Ended' }) } as unknown as Response
+        return makeJsonResponse({ id: 500, name: 'Ended Show', status: 'Ended' })
       }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ([{ id: 1, season: 1, number: 1, name: 'Old', airdate: '2020-01-01', airstamp: '2020-01-01T20:00:00+00:00' }])
-      } as unknown as Response
+      return makeJsonResponse([{ id: 1, season: 1, number: 1, name: 'Old', airdate: '2020-01-01', airstamp: '2020-01-01T20:00:00+00:00' }])
     })
 
     await fetchTvMazeSchedule('tt8888888')
@@ -158,9 +153,9 @@ describe('TVMaze direct episode schedule client', () => {
     global.fetch = vi.fn(async (input) => {
       const url = String(input)
       if (url.includes('/lookup/shows')) {
-        return { ok: true, status: 200, json: async () => ({ id: 700, name: 'Long Show', status: 'Running' }) } as unknown as Response
+        return makeJsonResponse({ id: 700, name: 'Long Show', status: 'Running' })
       }
-      return { ok: true, status: 200, json: async () => manyEpisodes } as unknown as Response
+      return makeJsonResponse(manyEpisodes)
     })
 
     const schedule = await fetchTvMazeSchedule('tt0700700')

@@ -121,8 +121,10 @@ Samsung fork Live TV (Tizen 5.5), P0/P1 resilience & upstream port pass
   `PLAYER_ERROR_NOT_SUPPORTED_FORMAT`, whereas bundled `hls.light.min.js`
   started 1080p59.94 live in ~3.35 s (830 decoded frames, 0 errors). Live TV
   now routes through a dedicated `SamsungLivePlayerScreen` starting on MSE
-  (`createTizenLiveHls()`: `backBufferLength: 15`, `maxBufferLength: 15`,
-  `maxMaxBufferLength: 30`, `maxBufferSize: 20 MB`, `enableWorker: false`) for
+  (`createTizenLiveHls()`: originally `backBufferLength: 15`,
+  `maxBufferLength: 15`, `maxMaxBufferLength: 30`, `maxBufferSize: 20 MB`,
+  `enableWorker: false`; subsequently tightened in Wave 3 #61 to `6/12/4 s`,
+  `8 MB`) for
   HLS streams with automatic and manual `MSE <-> AVPlay` fallback, per-channel
   session engine cache, strict single-HW-decoder teardown serialization, 12 s
   stall watchdog, bounded exponential reconnect with `refreshTVChannelUrl`,
@@ -331,9 +333,10 @@ Samsung fork VOD Upgrades A/B/C + Audit 1 & Audit 2 bugfix pass
   `src/player/mseHls.ts`, `src/screens/SamsungPlayerScreen.tsx`, `src/app.tsx`):
   routes Tizen VOD unconditionally through `SamsungPlaybackScreen` /
   `SamsungPlayerScreen` with live `AVPlay <-> MSE (hls.js)` switching in Panel
-  `5` and Settings (`createTizenVodHls()`: `enableWorker: true`,
+  `5` and Settings (`createTizenVodHls()`: `enableWorker: true`, originally
   `maxBufferLength: 15`, `maxMaxBufferLength: 25`, `maxBufferSize: 20 MB`,
-  `backBufferLength: 10`), strict single-HW-decoder teardown (`close()`,
+  `backBufferLength: 10`; subsequently tightened in Wave 3 #61 to `10/18/6 s`,
+  `10 MB`), strict single-HW-decoder teardown (`close()`,
   `.avplay-active` toggle, `rAF + 50 ms` settle on `mse -> avplay`), and
   automatic `MSE -> AVPlay` fallback when only demuxed `hls4` or unsupported
   codecs are available (never sending `?ac3default=1` to MSE).
@@ -403,18 +406,27 @@ Media Buffers & Bundle Hygiene (**#53–#70**, **2026-12-18**, PC-verified):
   (#61–#63, #67–#70):
   - Recalibrated `hls.js` buffers (`src/player/mseHls.ts`) using `hls.js`'s
     `Math.min(maxMaxBufferLength, Math.max(maxBufferLength, 8 * maxBufferSize / bitrate))`
-    forward-buffer formula so high-bitrate streams stay bounded on Tizen 5.5:
+    forward-buffer formula so high-bitrate streams stay bounded on Tizen 5.5
+    (all figures below are **nominal media-buffer estimates**; actual
+    back-buffer eviction depends on HLS segment duration and rounding in
+    `hls.js` `base-stream-controller.ts` / `buffer-controller.ts`, and real-TV
+    hardware measurements remain pending):
     - **VOD (`createTizenVodHls`)**: `maxBufferLength: 10`,
-      `maxMaxBufferLength: 18`, `maxBufferSize: 10 MB`, `backBufferLength: 6`
-      (at 20 Mbps / 2.5 MB/s: `max(10, 4) = 10 s` = `25 MB` forward + `15 MB`
-      back vs previous `37.5 MB` forward + `25 MB` back = `-36%`; at 8 Mbps:
-      `10 MB` forward + `6 MB` back vs `35 MB` = `-54%`; at 4 Mbps: capped at
-      `18 s` = `9 MB` forward + `3 MB` back).
+      `maxMaxBufferLength: 18`, `maxBufferSize: 10 MB`, `backBufferLength: 6`,
+      `enableWorker: true` (nominal media-buffer estimate at 20 Mbps /
+      2.5 MB/s: `max(10, 4) = 10 s` = `25 MB` forward + `15 MB` back = `40 MB`
+      vs previous `37.5 MB` + `25 MB` = `62.5 MB`, `~−36%`; at 8 Mbps /
+      1 MB/s: `10 s` = `10 MB` forward + `6 s` = `6 MB` back = `16 MB` vs
+      previous `20 s` = `20 MB` forward + `10 s` = `10 MB` back = `30 MB`,
+      `~−47%`; at 4 Mbps / 0.5 MB/s: capped at `18 s` = `9 MB` forward +
+      `6 s` = `3 MB` back = `12 MB` vs previous `17.5 MB`, `~−31%`).
     - **Live (`createTizenLiveHls` & `createLiveHls`)**: `maxBufferLength: 6`,
-      `maxMaxBufferLength: 12`, `maxBufferSize: 8 MB`, `backBufferLength: 4`
-      (at 20 Mbps: `max(6, 3.2) = 6 s` = `15 MB` forward + `10 MB` back vs
-      previous `37.5 MB` forward + `37.5 MB` back = `-67%`; at 6 Mbps: `8 MB`
-      forward + `3 MB` back).
+      `maxMaxBufferLength: 12`, `maxBufferSize: 8 MB`, `backBufferLength: 4`,
+      `enableWorker: false` (nominal media-buffer estimate at 20 Mbps /
+      2.5 MB/s: `max(6, 3.2) = 6 s` = `15 MB` forward + `10 MB` back = `25 MB`
+      vs previous `37.5 MB` + `37.5 MB` = `75 MB`, `~−67%`; at 6 Mbps /
+      0.75 MB/s: `10.67 s` = `8 MB` forward + `4 s` = `3 MB` back = `11 MB` vs
+      previous `31.25 MB`, `~−65%`).
   - Enforced incremental 4 MiB streaming byte cap (`readBoundedResponseBytes`)
     and 10,000-cue cap for SRT/VTT parsing, aborted/revoked stale & evicted
     VTT Blob Object URLs (`MAX_VTT_CACHE_ENTRIES = 8`) in `PlayerScreen`, and
@@ -517,7 +529,7 @@ add new lint debt.
 | --- | --- | --- |
 | VOD stream startup & migration | Classic muxed `hls` (`master-v1aN.m3u8`) prioritized by default on Tizen with non-destructive `v1 -> v2` migration and rewritten primary HLS preserved first | Cuts AVPlay VOD preparation latency (~2x faster than demuxed `hls4`) while preserving user server/codec settings and audio-track switches |
 | Dead-CDN detection & startup UX | Advisory parallel `probeStreamCdn` (plain CORS GET, 8 s timeout, 0 buffered media bytes, 2-probe fast-fail) + live AVPlay/MSE startup stage labels + 1-press `OK` server switch | Surfaces unresponsive CDN nodes within ~2–3 s instead of leaving users staring at `0%` without false-positiving 5.3 s cold TLS handshakes |
-| Unified VOD MSE engine | `SamsungVodMsePlayer` + `createTizenVodHls()` (15 s forward / 25 s max / 10 s back / 20 MB cap, `enableWorker: true`) integrated inside `SamsungPlayerScreen` with strict HW-decoder teardown and auto-fallback to AVPlay | Offers faster ~4.4 s MSE startup on muxed classic `hls` streams while staying within Tizen 5.5 ARMv7 RAM bounds and safely falling back on `hls4`/unsupported codecs |
+| Unified VOD MSE engine | `SamsungVodMsePlayer` + `createTizenVodHls()` (10 s forward / 18 s max / 6 s back / 10 MB cap, `enableWorker: true`; tightened from 15/25/10 s & 20 MB in Wave 3 #61) integrated inside `SamsungPlayerScreen` with strict HW-decoder teardown and auto-fallback to AVPlay | Offers faster MSE startup on muxed classic `hls` streams with tighter nominal media-buffer bounds on Tizen 5.5 ARMv7 (8 Mbps VOD estimate `30 -> 16 MB`, 20 Mbps `62.5 -> 40 MB`; on-TV validation pending) and safely falls back on `hls4`/unsupported codecs |
 | Storage, images & virtualization | TVMaze cache prunes past episodes and caps to 40 earliest upcoming per show; `ItemScreen` gates hidden full-details actor portraits on `detailsExpanded`; `VirtualGrid` skips `focusedRow` clamp when `focusedIndex === -1` | Reduces 80-show TVMaze `localStorage` footprint from `> 1 MB` to `< 25 KB`, eliminates 12 hidden Chromium 69 actor JPEG fetches on item open, and restores top-side virtualization for unfocused grids |
 | Auth, API & UI focus hygiene | Concurrent `401` single-refresh reuse, `markTime` per-target coalescing, final-host full failover timeout, `AVPlay.seek()` cancel on `close()`, Settings 1080p scroll + modal overlays, and D-pad focus/hook fixes across catalog screens | Eliminates spurious token logouts, redundant seek queues, leaked seek timers, and remote focus traps on 1080p TVs |
 
@@ -525,7 +537,7 @@ add new lint debt.
 
 | Area | Current design | Expected effect |
 | --- | --- | --- |
-| Tizen Live TV engine & buffers | `SamsungLivePlayerScreen` starts HLS live streams directly on MSE (`createTizenLiveHls()` with 15 s back/forward buffer, 30 s max buffer, 20 MB cap, no worker) with bidirectional `MSE <-> AVPlay` fallback, session engine cache, strict HW-decoder serialization, and 300 ms channel-zap debounce | Avoids 1.3–2.9 s wasted AVPlay `NOT_SUPPORTED_FORMAT` startup penalty on UE43TU7090UXRU, bounds live RAM usage on ARMv7, and prevents rapid channel-zapping stream storms |
+| Tizen Live TV engine & buffers | `SamsungLivePlayerScreen` starts HLS live streams directly on MSE (`createTizenLiveHls()` with 6 s forward / 12 s max / 4 s back / 8 MB cap, `enableWorker: false`; tightened from 15/30/15 s & 20 MB in Wave 3 #61) with bidirectional `MSE <-> AVPlay` fallback, session engine cache, strict HW-decoder serialization, and 300 ms channel-zap debounce | Avoids 1.3–2.9 s wasted AVPlay `NOT_SUPPORTED_FORMAT` startup penalty on UE43TU7090UXRU, lowers nominal live media-buffer estimate (20 Mbps `75 -> 25 MB`; on-TV validation pending), and prevents rapid channel-zapping stream storms |
 | Cache & inflight safety | `src/api/cache.ts` uses `try/finally` with `invalidationVersion` (`isCurrent()`) and key-boundary `invalidateCache`; `getMediaLinks` races caller abort signals outside shared inflight fetches; `getTVChannels({ refresh })` updates only `'tv'` | Prevents stale inflight responses from poisoning fresh caches, avoids prefix-collision evictions (`bookmark:1` vs `bookmark:10`), and stops one caller's abort from breaking shared prefetch |
 | Banner image closure cleanup | `useDecodedImage` nulls closure-held `HTMLImageElement` inside `detachCurrent()` on completion, retry, and `releaseImage()` while keeping all 4 webOS defensive banner stages intact | Releases decoded full-size banner bitmaps immediately after `drawBannerCover` instead of pinning them until unmount |
 | Catalog & player responsiveness | `VirtualGrid` defaults to `renderBuffer = 24` (PR #5); `PlayerScreen` applies quality on OK in all modes (PR #3); `SearchScreen` keeps the grid mounted during reloads with inline indicator (PR #4); `PlayerScreen` bounds fatal live MSE retries with backoff | Eliminates unnecessary stream reloads during quality browsing, reduces offscreen grid DOM, keeps search browsing smooth, and avoids infinite error loops |
@@ -642,14 +654,17 @@ based on likely TV impact.
    `src/api/cache.ts` enforces a 250-entry LRU cap, key-boundary
    `invalidateCache()` matching, and `invalidationVersion` (`isCurrent()`)
    protection for `withInflight` and `cachedFetch` (upstream PR #2).
-6. **hls.js runs on the main thread with 40-second buffers.** *(Mitigated for Tizen 2026-12-06 / 2026-12-09)*
-   Tizen Live TV (`createTizenLiveHls()`) caps live buffers at 15 s
-   back/forward (`maxMaxBufferLength: 30`, `maxBufferSize: 20 MB`,
-   `enableWorker: false`), Tizen VOD MSE (`createTizenVodHls()`) uses
-   `enableWorker: true` with `maxBufferLength: 15`, `maxMaxBufferLength: 25`,
-   `backBufferLength: 10`, and `maxBufferSize: 20 MB`, and webOS
-   `createLiveHls()` adds `backBufferLength: 30`. Measure buffering, memory,
-   and dropped frames on real TVs before tuning further.
+6. **hls.js runs on the main thread with 40-second buffers.** *(Mitigated 2026-12-06 / 2026-12-09 / tightened Wave 3 #61)*
+   Live TV (`createTizenLiveHls()` and `createLiveHls()`) caps live buffers at
+   `maxBufferLength: 6`, `maxMaxBufferLength: 12`, `backBufferLength: 4`, and
+   `maxBufferSize: 8 MB` (`enableWorker: false`), while Tizen VOD MSE
+   (`createTizenVodHls()`) uses `enableWorker: true` with
+   `maxBufferLength: 10`, `maxMaxBufferLength: 18`, `backBufferLength: 6`, and
+   `maxBufferSize: 10 MB`. Nominal media-buffer estimates drop from `30 -> 16 MB`
+   (`~−47%`) at 8 Mbps VOD and `62.5 -> 40 MB` (VOD) / `75 -> 25 MB` (Live) at
+   20 Mbps, subject to HLS segment duration and rounding. Real-TV hardware
+   measurements (buffering, actual `buffered` ranges, peak memory, dropped
+   frames) remain pending before tuning further.
 7. ~~**The decoded source for the item banner may remain alive after canvas
    draw.**~~ *(Implemented 2026-11-26 / 2026-12-06)*
    `ItemScreen` calls `releaseImage()` right after `drawBannerCover` and zeroes
@@ -657,9 +672,9 @@ based on likely TV impact.
    closure-captured `HTMLImageElement` reference on finish/retry/release while
    preserving all 4 stages and `<canvas>` intact. Verify on a real TV with
    several large posters.
-8. **The `<video>` poster can use large artwork.** Confirm whether it causes the
-   same compositor/memory class of problem before using a smaller thumbnail or
-   omitting it.
+8. **The `<video>` poster can use large artwork.** *(Mitigated Wave 3 #67)*
+   HTML `<video poster>` now selects `medium || small || big` instead of full
+   `big` artwork; confirm memory/compositor impact on real TV hardware.
 
 ### P2 — lower expected impact
 

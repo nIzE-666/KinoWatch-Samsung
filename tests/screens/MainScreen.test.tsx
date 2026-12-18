@@ -116,8 +116,8 @@ describe('MainScreen', () => {
       await waitFor(() => {
         expect(screen.getByText('Test Movie')).toBeDefined()
       })
-      expect(kinopub.getWatching).toHaveBeenCalledWith({ enrich: false })
-      expect(kinopub.getWatching).toHaveBeenCalledWith({ concurrency: 3 })
+      expect(kinopub.getWatching).toHaveBeenCalledWith(expect.objectContaining({ enrich: false }))
+      expect(kinopub.getWatching).toHaveBeenCalledWith(expect.objectContaining({ concurrency: 3 }))
     })
 
     it('loads popular movies via views-+month and series via watchers-', async () => {

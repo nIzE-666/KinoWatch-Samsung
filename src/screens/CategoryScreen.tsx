@@ -145,6 +145,7 @@ export function CategoryScreen({
   const itemsRef = useRef(items)
   itemsRef.current = items
   const requestIdRef = useRef(0)
+  const watchingAbortRef = useRef<AbortController | null>(null)
   const isFirstRenderRef = useRef(true)
   const prevCategoryIdRef = useRef<string>(categoryId)
   const appliedExternalNonceRef = useRef<number>(externalFilterNonce)
@@ -252,6 +253,8 @@ export function CategoryScreen({
 
   const loadItems = useCallback(async (page: number, append: boolean = false) => {
     const requestId = ++requestIdRef.current
+    watchingAbortRef.current?.abort()
+    watchingAbortRef.current = null
     if (append) {
       loadingMoreRef.current = true
       setLoadingMore(true)
@@ -267,19 +270,23 @@ export function CategoryScreen({
 
     try {
       if (categoryId === 'watching') {
-        const watchingItems = await getWatching({ enrich: false })
-        if (requestIdRef.current !== requestId) return
+        const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
+        watchingAbortRef.current = abort
+        const signalOpt = abort ? { signal: abort.signal } : {}
+        const watchingItems = await getWatching({ enrich: false, ...signalOpt })
+        if (requestIdRef.current !== requestId || abort?.signal.aborted) return
         setItems(watchingItems)
         lastFetchedPageRef.current = 1
         hasMoreRef.current = false
         setHasMore(false)
         setLoadError(null)
         setFocusArea(prev => (prev === 'filterErrorRetry' || prev === 'loadMoreRetry' ? 'grid' : prev))
-        void getWatching({ concurrency: 3 }).then(enrichedItems => {
-          if (requestIdRef.current === requestId && categoryIdRef.current === 'watching') {
+        void getWatching({ concurrency: 3, ...signalOpt }).then(enrichedItems => {
+          if (requestIdRef.current === requestId && categoryIdRef.current === 'watching' && !abort?.signal.aborted) {
             setItems(enrichedItems)
           }
         }).catch(err => {
+          if (requestIdRef.current !== requestId || abort?.signal.aborted) return
           if (import.meta.env.DEV) console.error('Failed to enrich continue watching:', err)
         })
       } else {
@@ -466,6 +473,8 @@ export function CategoryScreen({
   useEffect(() => {
     return () => {
       requestIdRef.current += 1
+      watchingAbortRef.current?.abort()
+      watchingAbortRef.current = null
     }
   }, [])
 

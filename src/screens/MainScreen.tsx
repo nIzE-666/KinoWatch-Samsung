@@ -219,6 +219,7 @@ export function MainScreen({
     const gen = ++loadGenRef.current
     loadingMoreRef.current = {}
     let cancelled = false
+    const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null
 
     async function loadRow(index: number) {
       const config = rowConfigs[index]
@@ -229,8 +230,10 @@ export function MainScreen({
         if (config.isWatching) {
           // Paint the row after the two lightweight watching requests. Missing
           // ratings/quality are filled in the background with bounded fan-out.
-          items = await getWatching({ enrich: false })
-          watchingEnrichment = getWatching({ concurrency: 3 })
+          const signalOpt = abortController ? { signal: abortController.signal } : {}
+          items = await getWatching({ enrich: false, ...signalOpt })
+          if (cancelled || abortController?.signal.aborted) return
+          watchingEnrichment = getWatching({ concurrency: 3, ...signalOpt })
           hasMore = false
         } else if (config.feed === 'fresh') {
           const page = config.params?.page ?? 0
@@ -250,11 +253,12 @@ export function MainScreen({
 
         if (watchingEnrichment) {
           void watchingEnrichment.then(enrichedItems => {
-            if (cancelled) return
+            if (cancelled || abortController?.signal.aborted) return
             setRows(prev => prev.map((row, i) =>
               i === index ? { ...row, items: enrichedItems } : row
             ))
           }).catch(err => {
+            if (cancelled || abortController?.signal.aborted) return
             if (import.meta.env.DEV) console.error('Failed to enrich continue watching:', err)
           })
         }
@@ -302,6 +306,7 @@ export function MainScreen({
     void loadPrioritizedRows()
     return () => {
       cancelled = true
+      abortController?.abort()
       if (loadGenRef.current === gen) {
         loadGenRef.current += 1
       }

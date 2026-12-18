@@ -25,6 +25,8 @@ interface ScanBatchResult {
   failed: boolean
 }
 
+type PendingScanOp = 'az' | 'shuffle'
+
 interface CollectionsScreenProps {
   onSelectItem: (itemId: number, preview?: MovieItem) => void
   onNavigateToMenu: () => void
@@ -66,6 +68,8 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [loadMoreRetryFocused, setLoadMoreRetryFocused] = useState(false)
   const [scanProgress, setScanProgress] = useState<{ fetched: number; total: number } | null>(null)
+  const [pendingScanOp, setPendingScanOp] = useState<PendingScanOp | null>(null)
+  const [totalKnownPages, setTotalKnownPages] = useState(1)
   const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const [viewMode, setViewMode] = useState<ViewMode>('collections')
@@ -118,6 +122,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       }
       setHasMore(page < response.pagination.total)
       setCurrentPage(page)
+      setTotalKnownPages(Math.max(page, response.pagination.total || page))
       setCollectionsError(null)
       setLoadMoreError(null)
     } catch (err) {
@@ -144,6 +149,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     scanActiveRef.current = false
     ensureAllInflightRef.current = null
     setScanProgress(null)
+    setPendingScanOp(null)
     if (!loadingMoreRef.current) {
       setLoadingMore(false)
     }
@@ -187,7 +193,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       setLoadMoreError(null)
       setLoadMoreRetryFocused(false)
       let lastSuccessfulPage = currentPageRef.current
-      let totalPages = lastSuccessfulPage + 1
+      let totalPages = Math.max(totalKnownPages, lastSuccessfulPage + 1)
       let more = hasMoreRef.current
       let pagesFetchedInBatch = 0
       const seen = new Set(all.map(c => c.id))
@@ -213,26 +219,28 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
             }
           }
           more = nextPage < response.pagination.total
+          // Persist every confirmed page immediately in original order so Back
+          // cancellation or a later page failure never discards confirmed pages (#64).
+          const snapshot = all.slice()
+          collectionsRef.current = snapshot
+          currentPageRef.current = lastSuccessfulPage
+          hasMoreRef.current = more
+          setCollections(snapshot)
+          setCurrentPage(lastSuccessfulPage)
+          setHasMore(more)
+          setTotalKnownPages(totalPages)
           setScanProgress({ fetched: lastSuccessfulPage, total: totalPages })
         }
 
         if (!mountedRef.current || viewModeRef.current !== 'collections' || scanSeqRef.current !== seq) {
           return { items: all, complete: false, cancelled: true, failed: false }
         }
-        setCollections(all)
-        setCurrentPage(lastSuccessfulPage)
-        setHasMore(more)
         setLoadMoreError(null)
         return { items: all, complete: !more, cancelled: false, failed: false }
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load collections batch:', err)
         if (!mountedRef.current || scanSeqRef.current !== seq) {
           return { items: all, complete: false, cancelled: true, failed: false }
-        }
-        if (pagesFetchedInBatch > 0) {
-          setCollections(all)
-          setCurrentPage(lastSuccessfulPage)
-          setHasMore(true)
         }
         setLoadMoreError(t.errorLoading)
         return { items: all, complete: false, cancelled: false, failed: true }
@@ -250,7 +258,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
     ensureAllInflightRef.current = promise
     return promise
-  }, [t.errorLoading])
+  }, [t.errorLoading, totalKnownPages])
 
   const getPageJumpSize = useCallback(() => {
     const container = containerRef.current
@@ -337,22 +345,28 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     setFocusedIndex(0)
   }, [])
 
-  const shuffleCollections = useCallback(async () => {
+  const runScanOperation = useCallback(async (op: PendingScanOp) => {
+    setPendingScanOp(op)
     const result = await ensureAllLoaded()
     if (result.cancelled || result.failed || !mountedRef.current || viewModeRef.current !== 'collections') return
-    setCollections(shuffleInPlace(result.items))
-    setFocusedIndex(0)
-  }, [ensureAllLoaded])
-
-  const sortCollectionsAz = useCallback(async () => {
-    const result = await ensureAllLoaded()
-    if (result.cancelled || result.failed || !mountedRef.current || viewModeRef.current !== 'collections') return
-    const locale = language === 'en' ? 'en' : language
-    setCollections(
-      [...result.items].sort((a, b) => a.title.localeCompare(b.title, locale, { sensitivity: 'base' }))
-    )
+    // Keep original catalog order until every page has been fetched; apply A–Z or
+    // shuffle exactly once when `result.complete === true` (#64).
+    if (!result.complete) return
+    setPendingScanOp(null)
+    if (op === 'shuffle') {
+      setCollections(shuffleInPlace(result.items))
+    } else {
+      const locale = language === 'en' ? 'en' : language
+      setCollections(
+        [...result.items].sort((a, b) => a.title.localeCompare(b.title, locale, { sensitivity: 'base' }))
+      )
+    }
     setFocusedIndex(0)
   }, [ensureAllLoaded, language])
+
+  const shuffleCollections = useCallback(() => runScanOperation('shuffle'), [runScanOperation])
+
+  const sortCollectionsAz = useCallback(() => runScanOperation('az'), [runScanOperation])
 
   const collectionsHandlers = useMemo(() => {
     if (loadMoreRetryFocused) {
@@ -395,7 +409,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       onYellow: jumpByPage,
       onBlue: jumpToTop,
       onBack: () => {
-        if (scanActiveRef.current) {
+        if (scanActiveRef.current || pendingScanOp !== null) {
           cancelScan()
           return
         }
@@ -410,6 +424,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     focusedIndex,
     onNavigateToMenu,
     cancelScan,
+    pendingScanOp,
     loadCollectionItems,
     hasMore,
     loadMore,
@@ -622,6 +637,35 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
             </button>
           </div>
         )}
+        {(scanProgress || (pendingScanOp && hasMore)) && (
+          <div class="collections-scan-bar" role="status">
+            <span class="collections-scan-status">
+              {pendingScanOp === 'shuffle' ? t.collectionsShuffle : t.collectionsSortAz}
+              {' · '}
+              {scanProgress
+                ? `${t.loadingMore} (${scanProgress.fetched}/${scanProgress.total})`
+                : `${currentPage}/${totalKnownPages}`}
+            </span>
+            <div class="collections-scan-actions">
+              {!scanProgress && pendingScanOp && hasMore && (
+                <button
+                  type="button"
+                  class="collections-scan-btn collections-scan-btn-continue"
+                  onClick={() => { void runScanOperation(pendingScanOp) }}
+                >
+                  {t.loadMore}
+                </button>
+              )}
+              <button
+                type="button"
+                class="collections-scan-btn collections-scan-btn-cancel"
+                onClick={cancelScan}
+              >
+                {t.cancel}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
       <div class="collections-scroll" ref={containerRef}>
         {collections.length > 0 && (
@@ -638,14 +682,9 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
             scrollToFocused={isActive && !loading && !loadMoreRetryFocused}
           />
         )}
-        {loadingMore && (
+        {loadingMore && !scanProgress && (
           <div class="category-loading-more" role="status">
             <LoadingState />
-            {scanProgress && (
-              <span class="collections-scan-status">
-                {t.loadingMore} ({scanProgress.fetched}/{scanProgress.total})
-              </span>
-            )}
           </div>
         )}
         {loadMoreError && !loadingMore && (

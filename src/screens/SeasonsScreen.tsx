@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
 import { getItem, toggleWatched, clearHistoryForSeason, Episode, ItemDetails } from '../api/kinopub'
-import { fetchTvMazeSchedule, getMsUntilNextLocalMidnight, getUpcomingEpisodesForSeason, type TvMazeEpisode } from '../api/tvmaze'
+import { fetchTvMazeSchedule, getMsUntilNextLocalMidnight, getUpcomingEpisodesForSeason, type TvMazeEpisode, type UpcomingEpisodeInfo } from '../api/tvmaze'
 import { EpisodeRow } from '../components/EpisodeRow'
 import { EpisodeCard } from '../components/EpisodeCard'
 import { VirtualGrid } from '../components/VirtualGrid'
@@ -15,7 +15,11 @@ import { formatImdbId } from '../utils/imdb'
 import '../styles/seasons.css'
 import '../styles/category.css'
 
-const DEFAULT_SEASON_ROW_HEIGHT = 310
+const DEFAULT_SEASON_ROW_HEIGHT = 355
+
+function getUpcomingDisplayDate(episode: Pick<UpcomingEpisodeInfo, 'airdate' | 'displayDate'>): string {
+  return episode.displayDate || episode.airdate
+}
 
 /** LG Magic Remote: red=1, green=2, yellow=3, blue=4 dots. */
 function RemoteKeyDots({ count }: { count: 1 | 2 | 3 | 4 }) {
@@ -58,6 +62,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
   const seasonRowHeightsRef = useRef<Record<number, number>>({})
+  const [measuredRowFallbackHeight, setMeasuredRowFallbackHeight] = useState(DEFAULT_SEASON_ROW_HEIGHT)
   const [verticalScroll, setVerticalScroll] = useState({ top: 0, height: 960, hasLayout: false })
   /** Last focused episode per season row — same as home shelves. */
   const rowColMemory = useRef<Record<number, number>>({ 0: 0 })
@@ -433,7 +438,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
         },
         onEnter: () => {
           const ep = upcomingForSelectedSeason[upcomingFocusIndex]
-          if (ep) showUnairedEpisodeNotice(ep.airdate)
+          if (ep) showUnairedEpisodeNotice(getUpcomingDisplayDate(ep))
         },
         onBack: () => setUpcomingFocusIndex(null)
       }
@@ -626,11 +631,11 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       mounted.add(i)
     }
     if (verticalScroll.hasLayout) {
-      const viewTop = verticalScroll.top - DEFAULT_SEASON_ROW_HEIGHT
-      const viewBottom = verticalScroll.top + verticalScroll.height + DEFAULT_SEASON_ROW_HEIGHT
+      const viewTop = verticalScroll.top - measuredRowFallbackHeight
+      const viewBottom = verticalScroll.top + verticalScroll.height + measuredRowFallbackHeight
       let y = 0
       for (let i = 0; i < seasons.length; i += 1) {
-        const h = seasonRowHeightsRef.current[i] || DEFAULT_SEASON_ROW_HEIGHT
+        const h = seasonRowHeightsRef.current[i] || measuredRowFallbackHeight
         if (y + h >= viewTop && y <= viewBottom) {
           mounted.add(i)
         }
@@ -638,24 +643,41 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       }
     }
     return mounted
-  }, [isGridMode, seasons.length, focusedRow, verticalScroll])
+  }, [isGridMode, seasons.length, focusedRow, verticalScroll, measuredRowFallbackHeight])
 
   useEffect(() => {
     if (isGridMode || loading || seasons.length === 0) return
     const container = containerRef.current
     if (!container) return
     const nodes = container.querySelectorAll('[data-season-row]')
+    let sampleHeight = 0
     for (let i = 0; i < nodes.length; i += 1) {
       const node = nodes[i] as HTMLElement
       if (node.classList.contains('episode-row-placeholder')) continue
       const idx = Number(node.getAttribute('data-season-row'))
       if (!Number.isFinite(idx)) continue
-      const h = node.getBoundingClientRect().height
+      const style = window.getComputedStyle(node)
+      const nodeTotal = node.getBoundingClientRect().height
+        + (parseFloat(style.marginTop) || 0)
+        + (parseFloat(style.marginBottom) || 0)
+      const innerRow = node.firstElementChild as HTMLElement | null
+      let innerTotal = 0
+      if (innerRow) {
+        const innerStyle = window.getComputedStyle(innerRow)
+        innerTotal = innerRow.getBoundingClientRect().height
+          + (parseFloat(innerStyle.marginTop) || 0)
+          + (parseFloat(innerStyle.marginBottom) || 0)
+      }
+      const h = Math.round(Math.max(nodeTotal, innerTotal))
       if (h > 0) {
-        seasonRowHeightsRef.current[idx] = Math.round(h)
+        seasonRowHeightsRef.current[idx] = h
+        if (!sampleHeight) sampleHeight = h
       }
     }
-  }, [isGridMode, loading, seasons.length, mountedSeasonIndices])
+    if (sampleHeight > 0 && Math.abs(sampleHeight - measuredRowFallbackHeight) > 1) {
+      setMeasuredRowFallbackHeight(sampleHeight)
+    }
+  }, [isGridMode, loading, seasons.length, mountedSeasonIndices, measuredRowFallbackHeight])
 
   if (loading) {
     return (
@@ -694,7 +716,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       </h3>
       <div class="seasons-upcoming-list" ref={upcomingListRef}>
         {upcomingForSelectedSeason.map((ep, idx) => {
-          const displayAirDate = ep.displayDate || ep.airdate
+          const displayAirDate = getUpcomingDisplayDate(ep)
           const formattedDate = formatShortIsoDate(displayAirDate, language)
           const whenText = ep.daysUntil <= 0
             ? t.scheduleToday
@@ -831,19 +853,19 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       <div class="seasons-container" ref={containerRef}>
         {seasons.map((season, rowIndex) => {
           if (!mountedSeasonIndices.has(rowIndex)) {
-            const placeholderHeight = seasonRowHeightsRef.current[rowIndex] || DEFAULT_SEASON_ROW_HEIGHT
+            const placeholderHeight = seasonRowHeightsRef.current[rowIndex] || measuredRowFallbackHeight
             return (
               <div
                 key={season.number}
                 data-season-row={rowIndex}
                 class="episode-row-placeholder"
-                style={{ height: `${placeholderHeight}px` }}
+                style={{ height: `${placeholderHeight}px`, flex: '0 0 auto' }}
                 aria-hidden="true"
               />
             )
           }
           return (
-            <div key={season.number} data-season-row={rowIndex}>
+            <div key={season.number} data-season-row={rowIndex} style={{ flex: '0 0 auto' }}>
               <EpisodeRow
                 title={`${t.season} ${season.number}`}
                 episodes={season.episodes}

@@ -23,6 +23,7 @@ interface VirtualGridProps<T> {
 interface RowBand {
   startRow: number
   endRow: number
+  role: 'viewport' | 'focus'
 }
 
 function resolveScrollContainer(
@@ -71,7 +72,7 @@ export function computeVirtualBands(
   const visEndRow = Math.max(visStartRow, Math.min(totalRows, rawEndRow))
 
   if (focusedIndex < 0 || focusedIndex >= itemCount) {
-    return visEndRow > visStartRow ? [{ startRow: visStartRow, endRow: visEndRow }] : []
+    return visEndRow > visStartRow ? [{ startRow: visStartRow, endRow: visEndRow, role: 'viewport' }] : []
   }
 
   const focusedRow = Math.floor(focusedIndex / safePerRow)
@@ -80,7 +81,7 @@ export function computeVirtualBands(
   const focusEndRow = Math.min(totalRows, focusedRow + focusPad + 1)
 
   if (visEndRow <= visStartRow) {
-    return [{ startRow: focusStartRow, endRow: focusEndRow }]
+    return [{ startRow: focusStartRow, endRow: focusEndRow, role: 'viewport' }]
   }
 
   // Overlap or adjacent -> single contiguous band.
@@ -89,13 +90,14 @@ export function computeVirtualBands(
   if (focusStartRow <= visEndRow && focusEndRow >= visStartRow) {
     return [{
       startRow: Math.min(visStartRow, focusStartRow),
-      endRow: Math.max(visEndRow, focusEndRow)
+      endRow: Math.max(visEndRow, focusEndRow),
+      role: 'viewport'
     }]
   }
 
   return focusStartRow < visStartRow
-    ? [{ startRow: focusStartRow, endRow: focusEndRow }, { startRow: visStartRow, endRow: visEndRow }]
-    : [{ startRow: visStartRow, endRow: visEndRow }, { startRow: focusStartRow, endRow: focusEndRow }]
+    ? [{ startRow: focusStartRow, endRow: focusEndRow, role: 'focus' }, { startRow: visStartRow, endRow: visEndRow, role: 'viewport' }]
+    : [{ startRow: visStartRow, endRow: visEndRow, role: 'viewport' }, { startRow: focusStartRow, endRow: focusEndRow, role: 'focus' }]
 }
 
 export function VirtualGrid<T>({
@@ -258,6 +260,11 @@ export function VirtualGrid<T>({
   }
 
   const totalHeight = Math.ceil(items.length / Math.max(1, itemsPerRow)) * rowHeight
+  // Render viewport band first and optional disjoint focus band second with stable keys
+  // so shifting `startRow` on scroll never destroys/remounts still-visible cells (#55-#57).
+  const orderedBandsForRender = bands.length === 2 && bands[0].role === 'focus'
+    ? [bands[1], bands[0]]
+    : bands
 
   return (
     <div
@@ -265,13 +272,13 @@ export function VirtualGrid<T>({
       ref={rootRef}
       style={{ height: `${totalHeight}px`, position: 'relative' }}
     >
-      {bands.map(band => {
+      {orderedBandsForRender.map(band => {
         const startIndex = band.startRow * itemsPerRow
         const endIndex = Math.min(items.length, band.endRow * itemsPerRow)
         const slice = items.slice(startIndex, endIndex)
         return (
           <div
-            key={`band-${band.startRow}`}
+            key={`band-${band.role}`}
             data-virtual-band={band.startRow}
             class={containerClass}
             style={{

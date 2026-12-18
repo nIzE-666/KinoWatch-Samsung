@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'preact/hooks'
+import { useLayoutEffect, useRef } from 'preact/hooks'
 import { BookmarkFolder } from '../api/kinopub'
 import { useI18n } from '../i18n'
 
@@ -35,19 +35,35 @@ function scrollOptionIntoContainer(container: HTMLElement, focused: HTMLElement)
   }
 }
 
+function focusElementSafely(el: HTMLElement | null): void {
+  if (!el || !el.isConnected) return
+  try {
+    el.focus({ preventScroll: true })
+  } catch {
+    el.focus()
+  }
+}
+
 export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error = null, onRetry, onSelect, onConfirm }: FolderDialogProps) {
   const { t } = useI18n()
   const dialogRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const container = dialogRef.current
-    const focused = container?.querySelector('.item-folder-option.focused') as HTMLElement | null
-    if (!container || !focused) return
+    if (!container) return
+    if (error) {
+      const retryBtn = container.querySelector('.item-folder-error button') as HTMLElement | null
+      focusElementSafely(retryBtn || container)
+      return
+    }
+    const focused = container.querySelector('.item-folder-option.focused') as HTMLElement | null
+    if (!focused) {
+      focusElementSafely(container)
+      return
+    }
+    focusElementSafely(focused)
     scrollOptionIntoContainer(container, focused)
-  }, [focusedIndex, folders.length])
-
-  const activeFolder = folders[focusedIndex]
-  const activeDescendantId = activeFolder ? `folder-option-${activeFolder.id}` : undefined
+  }, [focusedIndex, folders.length, error])
 
   return (
     <div class="item-folder-dialog-overlay">
@@ -57,6 +73,7 @@ export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error
         role="dialog"
         aria-modal="true"
         aria-labelledby="folder-dialog-title"
+        tabIndex={-1}
       >
         <h2 id="folder-dialog-title">{t.addToBookmarks}</h2>
         {error ? (
@@ -65,6 +82,7 @@ export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error
             {onRetry && (
               <button
                 type="button"
+                tabIndex={0}
                 class="item-button item-button-secondary focused"
                 onClick={onRetry}
               >
@@ -78,7 +96,7 @@ export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error
               class="item-folder-list"
               role="listbox"
               aria-label={t.addToBookmarks}
-              aria-activedescendant={activeDescendantId}
+              aria-multiselectable="true"
             >
               {folders.map((folder, idx) => {
                 const isBookmarked = bookmarkedFolderIds.includes(folder.id)
@@ -88,7 +106,7 @@ export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error
                     key={folder.id}
                     id={`folder-option-${folder.id}`}
                     role="option"
-                    aria-selected={isFocused ? 'true' : 'false'}
+                    aria-selected={isBookmarked ? 'true' : 'false'}
                     aria-checked={isBookmarked ? 'true' : 'false'}
                     tabIndex={isFocused ? 0 : -1}
                     class={`item-folder-option ${isFocused ? 'focused' : ''}`}

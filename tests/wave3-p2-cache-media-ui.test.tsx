@@ -532,7 +532,10 @@ describe('Wave 3 P2 (#59-#70): Cache, Enrichment, Buffers, Subtitles, External A
       const { response: bigTvRes, cancelSpy: tvCancel } = makeStreamingResponse([bigTvChunk])
       global.fetch = vi.fn(async (input) => {
         if (String(input).includes('/lookup/shows')) {
-          return { ok: true, status: 200, json: async () => ({ id: 42, name: 'Huge', status: 'Running' }) } as unknown as Response
+          return new Response(JSON.stringify({ id: 42, name: 'Huge', status: 'Running' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
         }
         return bigTvRes
       })
@@ -691,7 +694,10 @@ describe('Wave 3 P2 (#59-#70): Cache, Enrichment, Buffers, Subtitles, External A
 
       const options = container.querySelectorAll('.item-folder-option')
       expect(options[0].getAttribute('role')).toBe('option')
-      expect(options[0].getAttribute('aria-selected')).toBe('true')
+      expect(options[0].getAttribute('aria-selected')).toBe('false')
+      expect(options[0].getAttribute('tabindex')).toBe('0')
+      expect(document.activeElement).toBe(options[0])
+      expect(options[1].getAttribute('aria-selected')).toBe('true')
       expect(options[1].getAttribute('aria-checked')).toBe('true')
 
       // Simulate viewport where container sits at top=200, height=300 and focused item 10 sits below viewport at top=700, height=50.

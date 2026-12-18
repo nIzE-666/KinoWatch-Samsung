@@ -115,6 +115,10 @@
   -ms-overflow-style: none;
 }
 
+.seasons-container > [data-season-row] {
+  flex: 0 0 auto;
+}
+
 .seasons-container::-webkit-scrollbar {
   display: none;
 }

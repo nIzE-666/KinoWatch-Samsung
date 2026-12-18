@@ -226,10 +226,47 @@
   margin: 0;
 }
 
+.collections-scan-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
 .collections-scan-status {
-  margin-left: 12px;
-  color: #b8b8b8;
+  color: #e6e6e6;
   font-size: 20px;
+  font-weight: 600;
+}
+
+.collections-scan-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.collections-scan-actions > * + * {
+  margin-left: 10px;
+}
+
+.collections-scan-btn {
+  padding: 8px 16px;
+  border: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 18px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+}
+
+.collections-scan-btn-continue {
+  background: #e50914;
 }
 
 .collections-item:hover {
