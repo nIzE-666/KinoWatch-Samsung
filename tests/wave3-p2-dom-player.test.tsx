@@ -7,7 +7,7 @@ import { EpisodeRow } from '../src/components/EpisodeRow'
 import { VirtualGrid, computeVirtualBands } from '../src/components/VirtualGrid'
 import { SideMenu } from '../src/components/SideMenu'
 import { MainScreen } from '../src/screens/MainScreen'
-import { LiveTVScreen } from '../src/screens/LiveTVScreen'
+import { LiveTVScreen, LiveTVChannelCard } from '../src/screens/LiveTVScreen'
 import { SeasonsScreen } from '../src/screens/SeasonsScreen'
 import { NewEpisodesScreen } from '../src/screens/NewEpisodesScreen'
 import { SamsungPlayerScreen } from '../src/screens/SamsungPlayerScreen'
@@ -423,12 +423,44 @@ describe('Wave 3 P2 (#53-#58): Player CPU, Shelf/LiveTV/VirtualGrid Windowing, M
       expect(card1.querySelector('img.livetv-logo')).not.toBeNull()
       expect(card1.querySelector('.livetv-logo-placeholder')).toBeNull()
 
-      // Refresh with an updated logo URL for channel 1 -> clears failure for channel 1.
-      const updated = channels.map((ch, idx) => idx === 0
-        ? { ...ch, logos: { s: 'https://img.test/ch1-fixed.png', m: 'https://img.test/ch1-fixed.png' } }
-        : ch
+      // Refresh/update with a new `logo` URL (not `logos`) clears failure ONLY for that changed URL.
+      const failedLogoUrlsRef = { current: new Map<number, string>([[1, channels[0].logo]]) }
+      const updatedChannel = { ...channels[0], logo: 'https://img.test/ch1-fixed.png' }
+      const cardHarness = renderWithI18n(
+        <LiveTVChannelCard
+          channel={channels[0]}
+          index={0}
+          focused={true}
+          failedLogoUrlsRef={failedLogoUrlsRef}
+          onHoverIndex={vi.fn()}
+          onSelectIndex={vi.fn()}
+        />
       )
-      vi.mocked(kinopub.getTVChannels).mockResolvedValueOnce(updated)
+      // Same broken URL stays placeholder without creating an <img>.
+      expect(cardHarness.container.querySelector('.livetv-logo-placeholder')).not.toBeNull()
+      expect(cardHarness.container.querySelector('img.livetv-logo')).toBeNull()
+
+      // Mutating `channel.logo` clears the persisted failure and mounts the new <img>.
+      cardHarness.rerender(
+        <I18nProvider>
+          <LiveTVChannelCard
+            channel={updatedChannel}
+            index={0}
+            focused={true}
+            failedLogoUrlsRef={failedLogoUrlsRef}
+            onHoverIndex={vi.fn()}
+            onSelectIndex={vi.fn()}
+          />
+        </I18nProvider>
+      )
+      expect(cardHarness.container.querySelector('.livetv-logo-placeholder')).toBeNull()
+      const recoveredImg = cardHarness.container.querySelector('img.livetv-logo') as HTMLImageElement | null
+      expect(recoveredImg).not.toBeNull()
+      expect(recoveredImg?.getAttribute('src')).toBe('https://img.test/ch1-fixed.png')
+      expect(failedLogoUrlsRef.current.has(1)).toBe(false)
+      cardHarness.unmount()
+
+      // Unchanged rerender on main screen still keeps card 0 placeholder and card 1 image intact.
       rerender(
         <I18nProvider>
           <LiveTVScreen
@@ -438,8 +470,8 @@ describe('Wave 3 P2 (#53-#58): Player CPU, Shelf/LiveTV/VirtualGrid Windowing, M
           />
         </I18nProvider>
       )
-      // Trigger explicit refresh path via remount/new logo URL check on card 0.
-      expect(updated[0].logos.m).toContain('ch1-fixed.png')
+      expect(container.querySelector('.livetv-card[data-channel-index="0"] .livetv-logo-placeholder')).not.toBeNull()
+      expect(container.querySelector('.livetv-card[data-channel-index="1"] img.livetv-logo')).not.toBeNull()
     })
   })
 
