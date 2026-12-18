@@ -20,7 +20,8 @@ Certificate Extension должна быть версии 2.0.73 или нове�
 [Установка SDK](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/installing-tv-sdk.html).
 
 Для сборки из исходников дополнительно установите Node.js 22+ с npm.
-Для готового архива `KinoWatch-0.2.2-build.zip` Node.js не требуется.
+Для готового архива `KinoWatch-0.3.0-build.zip` (или архивного `KinoWatch-0.2.2-build.zip`)
+Node.js не требуется.
 
 ## 2. Включить Developer Mode на телевизоре
 
@@ -57,9 +58,10 @@ Certificate Extension должна быть версии 2.0.73 или нове�
 ### Вариант A: готовая сборка
 
 На странице [Releases](https://github.com/nIzE-666/KinoWatch-Samsung/releases)
-скачайте `KinoWatch-0.2.2-build.zip` и
-распакуйте его. Откройте PowerShell в распакованном каталоге, где находятся
-`dist`, `scripts` и `README.md`. Подпишите сборку своим профилем:
+скачайте актуальный архив `KinoWatch-0.3.0-build.zip` (октябрьский пре-релиз
+`KinoWatch-0.2.2-build.zip` сохранён в архиве релизов) и распакуйте его.
+Откройте PowerShell в распакованном каталоге, где находятся `dist`, `scripts`
+и `README.md`. Подпишите сборку своим профилем:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-tizen.ps1 -SdkRoot C:\tizen-studio -Profile KinoWatch -SkipBuild
@@ -67,9 +69,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-tizen.ps1 -S
 
 Замените каталог SDK и имя профиля своими значениями. `-SkipBuild` использует
 готовый `dist` из архива и не запускает Node.js. ZIP сам по себе не
-устанавливается на ТВ; скрипт создаёт подписанный `.wgt`.
+устанавливается на ТВ; скрипт подписывает пакет во временном каталоге, сверяет
+`config.xml` и создаёт `artifacts\KinoWatch.wgt`.
 
-### Вариант B: исходники
+### Вариант B: исходники (`main`, `0.3.0`)
 
 Скачайте ZIP [репозитория](https://github.com/nIzE-666/KinoWatch-Samsung)
 через Code → Download ZIP или клонируйте его.
@@ -90,9 +93,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-tizen.ps1 -S
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-tizen.ps1 -SdkRoot C:\tizen-studio -TvAddress 192.168.1.50
 ```
 
-Скрипт подключится по SDB, установит пакет и запустит приложение. Для
-установки без запуска добавьте `-NoRun`. Можно открыть KinoWatch вручную
-в Apps. Первичная активация описана в [USAGE.md](USAGE.md).
+Скрипт подключится по SDB, строго проверит подтверждение установки `KinoWatch1.App`
+и запустит приложение. Для установки без запуска добавьте `-NoRun`. Можно
+открыть KinoWatch вручную в Apps. Первичная активация описана в [USAGE.md](USAGE.md).
 
 Скрипты также понимают переменные PowerShell `KINOWATCH_SDK_ROOT`,
 `KINOWATCH_CERT_PROFILE` и `KINOWATCH_TV_ADDRESS`. Параметры команд имеют
@@ -103,7 +106,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-tizen.ps1 -S
 
 Скачайте новый архив или исходники, подпишите **тем же author certificate**
 и установите поверх старой версии. ID приложения — `KinoWatch1.App`,
-ID пакета — `KinoWatch1`. Удаление приложения может стереть вход и настройки.
+ID пакета — `KinoWatch1`, `required_version="5.5"` — они остаются неизменными,
+поэтому обновление с `0.2.2` на `0.3.0` сохраняет вход и локальные настройки.
+Удаление приложения может стереть вход и настройки.
 [Требование одинакового сертификата](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/creating-certificates.html).
 
 ## Если установка не получилась

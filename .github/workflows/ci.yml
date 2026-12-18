@@ -22,10 +22,27 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm.cmd ci
+      - name: Lint TypeScript and Preact hooks
+        run: npm.cmd run lint
+      - name: Lint CSS for Chrome 69
+        run: npm.cmd run lint:css
+      - name: TypeScript typecheck
+        run: npx.cmd tsc --noEmit
       - name: Unit tests
         run: npm.cmd run test:run
+      - name: Production build
+        run: npm.cmd run build
+      - name: Verify ES2019 JS & Chrome 69 CSS AST bundle
+        run: npm.cmd run verify:bundle
       - name: Build public archive
-        run: npm.cmd run release:prepare
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild
+          } else {
+            $sha = "${{ github.sha }}".Substring(0, 7)
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild -CommitSha $sha
+          }
       - name: Upload build and checksum
         uses: actions/upload-artifact@v7
         with:

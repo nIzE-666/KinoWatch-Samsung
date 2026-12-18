@@ -718,6 +718,27 @@ export function CategoryScreen({
     }
   }, [dropdownFocusIndex, filterDropdownOpen])
 
+  const handleHoverIndex = useCallback((index: number) => {
+    setScrollWithFocus(false)
+    setFocusArea('grid')
+    setFocusedIndex(index)
+  }, [])
+
+  const handleSelectIndex = useCallback((index: number) => {
+    const item = itemsRef.current[index]
+    if (item) onSelectItem(item.id, item)
+  }, [onSelectItem])
+
+  const renderCategoryItem = useCallback((item: MovieItem, index: number, focused: boolean) => (
+    <MovieCard
+      movie={item}
+      index={index}
+      focused={focused}
+      onHoverIndex={handleHoverIndex}
+      onSelectIndex={handleSelectIndex}
+    />
+  ), [handleHoverIndex, handleSelectIndex])
+
   if (loading && items.length === 0 && !showFilters) {
     return (
       <div class="category-screen">
@@ -845,27 +866,6 @@ export function CategoryScreen({
       ? [{ kind: 'finished' as const, label: t.filterFinished, value: finishedOnly ? t.finishedOnly : t.finishedAny }]
       : []),
   ]
-
-  const handleHoverIndex = useCallback((index: number) => {
-    setScrollWithFocus(false)
-    setFocusArea('grid')
-    setFocusedIndex(index)
-  }, [])
-
-  const handleSelectIndex = useCallback((index: number) => {
-    const item = itemsRef.current[index]
-    if (item) onSelectItem(item.id, item)
-  }, [onSelectItem])
-
-  const renderCategoryItem = useCallback((item: MovieItem, index: number, focused: boolean) => (
-    <MovieCard
-      movie={item}
-      index={index}
-      focused={focused}
-      onHoverIndex={handleHoverIndex}
-      onSelectIndex={handleSelectIndex}
-    />
-  ), [handleHoverIndex, handleSelectIndex])
 
   return (
     <GridScreen

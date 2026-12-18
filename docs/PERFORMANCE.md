@@ -461,6 +461,48 @@ Media Buffers & Bundle Hygiene (**#53–#70**, **2026-12-18**, PC-verified):
   errors and 0 `flexbox-gap` warnings; on-TV hardware measurements remain
   pending).
 
+Samsung fork Audit Wave 4 — P3 Upstream Shelf Focus, TV UX, Release `0.3.0`,
+CI AST Gate & Script Hardening (**#71–#83**, **2026-12-18**, PC-verified):
+- Shelf & TV UX (`#71`, `#80–#83`): added exact overflowing-shelf trailing
+  center spacer (`computeTrailingCenterSpacer`, inert `aria-hidden` spacer,
+  `:last-child` / `data-last-card` spacing fix, SideMenu resize recomputation)
+  in `MovieRow` / `EpisodeRow` + `useScrollToFocused`; added localized host and
+  field disclosures for TVMaze (`IMDb ID`) and IntroDB (`IMDb ID + season +
+  episode`) plus one-press disable + selective cache clear (`clearTvMazeCache`
+  + `clearIntroDbCache`) and immediate active request abort; added bottom-row
+  pagination (`perpage=48`, dedup, stale query guard, bottom Retry, focus
+  restore by ID, `VirtualGrid`) to `SearchScreen`; propagated refreshed Live TV
+  channel URLs via `onChannelsRefreshed` without restarting active playback
+  and added in-memory instant Previous Channel (`PRE_CH` `10190` / `0` / OSD /
+  channel drawer, zero signed URLs persisted to disk); added progressive
+  accelerated seek (`10s -> 30s -> 60s` on rapid repeat/hold without requiring
+  `keyup`, reset on `keyup`/reversal/pause/panel, single 450 ms debounced seek
+  with target time + delta display).
+- Release `0.3.0`, CI AST gate & script hardening (`#72–#79`): synced version
+  `0.3.0` across `package.json`, `package-lock.json`, and `tizen-meta/config.xml`
+  (preserving `KinoWatch1.App` / `KinoWatch1` / `5.5`); updated `README.md`,
+  `CONTRIBUTING.md`, and `docs/*` while keeping historical `0.2.2` logs intact;
+  added `scripts/verify-bundle.mjs` (Acorn ES2019 AST + PostCSS Chrome 69 CSS
+  AST + HTML/config/license gate) and Preact Rules-of-Hooks ESLint rule (which
+  also fixed 4 pre-existing conditional hook placements in `CategoryScreen` and
+  `CollectionsScreen`) wired into `.github/workflows/ci.yml`; hardened
+  `prepare-release.ps1` (strict allowlist staging, `-Force` hidden-file scan,
+  ZIP entry + unpack + SHA256 verification, `-CommitSha`), `package-tizen.ps1`
+  (isolated temp dir + internal `.wgt` `config.xml` check), `install-tizen.ps1`
+  + `tizen-sdk-parsers.ps1` (line-by-line rejection of `disconnected`/
+  `unsuccessful` before positive serial/app-ID confirmation),
+  `capture-screenshots.mjs` (synthetic offline fixtures by default, strict
+  loopback + top-frame origin guard in opt-in real mode), and
+  `tv-diagnostics.mjs` / `diagnostics.ts` (strict per-event schema preserving
+  switch fields, URL/header scrubbing, explicit origin allowlist, one-time
+  session token, explicit local bind host).
+- Production bundle (`0.3.0`, `dist/assets/index-BpEUpJAE.js`): **926 334 B**
+  (`904.62 KiB`) raw / **273 237 B** (`266.83 KiB` zlib-9; `273.82 kB` Vite
+  gzip) (`+12.13 kB` raw / `+3.77 kB` gzip vs Wave 3 `914 203 B`), `verify:bundle`
+  PASS (`762` CSS rules, `2 991` declarations, 0 Acorn ES2019 errors, 0 banned
+  CSS features, 0 `.remote-debug`, 0 webOS/diagnostics leakage). Real-TV
+  re-verification on UE43TU7090UXRU pending next device session.
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
@@ -559,7 +601,7 @@ add new lint debt.
 
 | Area | Current design | Expected effect |
 | --- | --- | --- |
-| Samsung stream priority | `streamCandidates` always puts HLS (`hls4` -> primary HLS -> `hls2` -> `hls`) before HTTP MP4 even after `withHlsAudioIndex` rewrites `master-v1aN` | Avoids falling back to AVPlay MP4 seek hangs when switching audio tracks |
+| Samsung stream priority | Historical 2026-11-25 pass put HLS (`hls4` -> primary HLS -> `hls2` -> `hls`) before HTTP MP4; superseded in 2026-12-09 Upgrade A by classic `hls` priority (`hls` -> `hls4` -> `hls2`) and Wave 1 #05 (MP4 routed strictly to HTML `<video>`, never AVPlay) | Avoids AVPlay MP4 seek hangs and cuts VOD startup latency |
 | Samsung seek & UI load | 450 ms debounced buffered seek with immediate preview, throttled `onBuffering` (>=5% and >=200 ms), single stable `keydown` listener, no per-second `localStorage` writes in `onTime`/`timeupdate` | Prevents dropped remote seek presses, reduces main-thread jank and synchronous storage I/O during playback |
 | Recovery & errors | `recoveryAttempts` resets after 5 stable ticks; auto-recovery refreshes links on `PLAYER_ERROR_INVALID_URI` and `PrepareTimeout`; `App.handlePlay` displays a dismissible error toast instead of swallowing failures | Keeps long sessions resilient to CDN link expiry and surfaces startup errors clearly |
 | Play preparation & App focus | `ScreenManager` stays mounted under `.player-preparing-overlay` (input blocked); `screenFocus` moved to `useRef` | Eliminates browse UI unmount/remount churn on Play and avoids full `App`/`SideMenu` re-renders on D-pad navigation |

@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 /**
- * Capture GitHub README screenshots via Playwright (1920×1080).
+ * Capture GitHub README screenshots via Playwright (1920x1080).
  *
- * Auth:
- *   - Reuses .kpuppy-tokens.json if still valid, or
- *   - Device-code login (prints user code; authorize at kinopub.online), then saves tokens.
+ * Security (#78):
+ *   - Defaults to synthetic offline/mock API fixtures so zero real KinoPub tokens
+ *     are ever required or written to disk.
+ *   - Real capture mode requires explicit opt-in (`KPUPPY_REAL_AUTH=1`), restricts
+ *     BASE_URL strictly to a loopback origin (127.0.0.1 / localhost / [::1]),
+ *     guards localStorage injection with `window === window.top && location.origin === expectedOrigin`,
+ *     and keeps real tokens strictly in memory (never persisting plaintext JSON by default).
  *
  * Usage:
  *   npm run capture:screenshots
- *   KPUPPY_BASE_URL=http://127.0.0.1:5173 npm run capture:screenshots
+ *   KPUPPY_REAL_AUTH=1 KPUPPY_BASE_URL=http://127.0.0.1:4173 npm run capture:screenshots
  */
 import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { chromium } from 'playwright'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -21,12 +25,168 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 const OUT_DIR = resolve(ROOT, '.github/screenshots')
 const TOKENS_PATH = resolve(ROOT, '.kpuppy-tokens.json')
-const BASE_URL = process.env.KPUPPY_BASE_URL || 'http://127.0.0.1:4173'
+const DEFAULT_BASE_URL = 'http://127.0.0.1:4173'
 const VIEWPORT = { width: 1920, height: 1080 }
 const API = 'https://api.service-kp.com'
 const CLIENT_ID = 'xbmc'
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 
-function loadClientSecret() {
+/**
+ * Strictly enforce that BASE_URL is an HTTP loopback origin without credentials (#78).
+ * Throws on any external host, HTTPS remote origin, userinfo, or malformed URL.
+ */
+export function assertLoopbackBaseUrl(rawUrl) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    throw new Error(`Invalid BASE_URL: ${rawUrl}`)
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error(`BASE_URL must use http:// loopback origin, got ${parsed.protocol}`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('BASE_URL must not contain credentials')
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`Refusing non-loopback BASE_URL host "${parsed.hostname}" to prevent token leakage`)
+  }
+  return parsed.origin
+}
+
+/**
+ * Pure origin/top-frame guard evaluated inside browser init scripts before writing tokens (#78).
+ */
+export function shouldInjectAuthForContext(ctx) {
+  return Boolean(ctx && ctx.isTopFrame === true && typeof ctx.origin === 'string' && ctx.origin === ctx.expectedOrigin)
+}
+
+function createSyntheticPosterDataUrl(title, bgA, bgB) {
+  const safeTitle = String(title || 'KinoWatch').replace(/[<>&"']/g, '')
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="720" viewBox="0 0 480 720"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bgA}"/><stop offset="100%" stop-color="${bgB}"/></linearGradient></defs><rect width="480" height="720" fill="url(#g)"/><text x="32" y="640" fill="#ffffff" font-family="sans-serif" font-size="34" font-weight="700">${safeTitle}</text></svg>`
+  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`
+}
+
+export function createSyntheticApiFixtures() {
+  const palettes = [
+    ['#1d3557', '#457b9d'],
+    ['#2b2d42', '#8d99ae'],
+    ['#3c096c', '#7b2cbf'],
+    ['#1b4332', '#40916c'],
+    ['#590d22', '#a4133c'],
+    ['#3d405b', '#e07a5f']
+  ]
+  const makeItem = (id, title, type = 'movie', year = 2025) => {
+    const [a, b] = palettes[id % palettes.length]
+    const poster = createSyntheticPosterDataUrl(title, a, b)
+    return {
+      id,
+      title,
+      type,
+      year,
+      plot: 'Synthetic offline fixture item for README screenshot capture.',
+      posters: { small: poster, medium: poster, big: poster },
+      rating: 8.4,
+      imdb_rating: 8.2,
+      kinopoisk_rating: 8.5,
+      rating_percentage: 92,
+      quality: 2160,
+      views: 15000,
+      countries: [{ id: 1, title: 'Demo' }],
+      genres: [{ id: 1, title: 'Sci-Fi' }],
+      cast: 'Alex Mercer, Dana Sterling',
+      director: 'Jordan Hale',
+      videos: [
+        {
+          id: id * 10,
+          number: 1,
+          title,
+          duration: 5400,
+          files: [
+            {
+              quality: '1080p',
+              url: {
+                hls: 'http://127.0.0.1:4173/synthetic-stream.m3u8',
+                http: 'http://127.0.0.1:4173/synthetic-stream.mp4'
+              }
+            }
+          ],
+          audios: [{ index: 0, lang: 'rus', type: { title: 'Dub', short_title: 'Dub' }, author: { title: 'Studio' } }],
+          subtitles: []
+        }
+      ]
+    }
+  }
+  const movies = Array.from({ length: 12 }, (_, i) => makeItem(100 + i, `Sample Film ${i + 1}`, 'movie', 2020 + (i % 6)))
+  const series = Array.from({ length: 8 }, (_, i) => makeItem(200 + i, `Sample Series ${i + 1}`, 'serial', 2021 + (i % 5)))
+  const allById = new Map([...movies, ...series].map(item => [item.id, item]))
+
+  return {
+    movies,
+    series,
+    resolve(pathname) {
+      if (pathname.startsWith('/v1/types')) {
+        return { items: [{ id: 'movie', title: 'Movies' }, { id: 'serial', title: 'Series' }] }
+      }
+      if (pathname.startsWith('/v1/genres') || pathname.startsWith('/v1/countries') || pathname.startsWith('/v1/subtitles')) {
+        return { items: [] }
+      }
+      if (pathname.startsWith('/v1/device/info')) {
+        return {
+          device: {
+            id: 1,
+            title: 'KinoWatch Demo',
+            settings: {
+              support4k: 1,
+              supportHevc: 0,
+              supportHdr: 0,
+              supportSsl: 1,
+              mixedPlaylist: 0,
+              serverLocation: [{ id: 1, label: 'Demo CDN', selected: 1 }],
+              streamingType: [{ id: 1, label: 'HLS', selected: 1 }]
+            }
+          }
+        }
+      }
+      if (pathname.startsWith('/v1/user')) {
+        return { user: { username: 'demo', subscription: { active: true, days: 365 } } }
+      }
+      if (pathname.startsWith('/v1/watching')) {
+        return { items: movies.slice(0, 4) }
+      }
+      const itemMatch = pathname.match(/^\/v1\/items\/(\d+)$/)
+      if (itemMatch) {
+        const found = allById.get(Number(itemMatch[1])) || movies[0]
+        return { item: found }
+      }
+      if (pathname.startsWith('/v1/items/similar')) {
+        return { items: movies.slice(1, 7) }
+      }
+      if (pathname.startsWith('/v1/items/media-links')) {
+        return {
+          files: movies[0].videos[0].files,
+          audios: movies[0].videos[0].audios,
+          subtitles: []
+        }
+      }
+      if (pathname.startsWith('/v1/items')) {
+        return {
+          items: pathname.includes('serial') ? series : movies,
+          pagination: { current: 1, total: 1, total_items: movies.length, perpage: 48 }
+        }
+      }
+      if (pathname.startsWith('/v1/bookmarks')) {
+        return { items: [] }
+      }
+      return { items: [], status: 200 }
+    }
+  }
+}
+
+function loadPublicClientSecret() {
+  // Note: KinoPub public OAuth client secret is public in the client bundle;
+  // never pass private server secrets into VITE_* variables (#78).
   try {
     const env = readFileSync(resolve(ROOT, '.env'), 'utf8')
     const m = env.match(/^VITE_CLIENT_SECRET=(.+)$/m)
@@ -37,28 +197,25 @@ function loadClientSecret() {
   return process.env.VITE_CLIENT_SECRET || 'cgg3gtifu46urtfp2zp1nqtba0k2ezxh'
 }
 
-const CLIENT_SECRET = loadClientSecret()
-
-function loadSavedTokens() {
-  if (!existsSync(TOKENS_PATH)) return null
+function loadOptionalDiskTokens() {
+  if (process.env.KPUPPY_PERSIST_TOKENS !== '1' || !existsSync(TOKENS_PATH)) return null
   try {
     const tokens = JSON.parse(readFileSync(TOKENS_PATH, 'utf8'))
     if (!tokens?.access || !tokens?.refresh || !tokens?.expiresAt) return null
-    // Allow 2 minutes of skew; refresh later if near expiry
-    if (tokens.expiresAt < Date.now() + 120_000) return tokens
     return tokens
   } catch {
     return null
   }
 }
 
-function saveTokens(tokens) {
-  writeFileSync(TOKENS_PATH, JSON.stringify(tokens, null, 2) + '\n')
-  console.log(`Saved tokens → ${TOKENS_PATH} (gitignored)`)
+function maybePersistTokens(tokens) {
+  if (process.env.KPUPPY_PERSIST_TOKENS !== '1') return
+  writeFileSync(TOKENS_PATH, JSON.stringify(tokens, null, 2) + '\n', { mode: 0o600 })
+  console.log(`Saved tokens -> ${TOKENS_PATH} (opt-in KPUPPY_PERSIST_TOKENS=1)`)
 }
 
-async function refreshTokens(refreshToken) {
-  const body = `grant_type=refresh_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&refresh_token=${encodeURIComponent(refreshToken)}`
+async function refreshTokens(refreshToken, clientSecret) {
+  const body = `grant_type=refresh_token&client_id=${CLIENT_ID}&client_secret=${encodeURIComponent(clientSecret)}&refresh_token=${encodeURIComponent(refreshToken)}`
   const res = await fetch(`${API}/oauth2/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -73,8 +230,8 @@ async function refreshTokens(refreshToken) {
   }
 }
 
-async function deviceCodeLogin() {
-  const body = `grant_type=device_code&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}`
+async function deviceCodeLogin(clientSecret) {
+  const body = `grant_type=device_code&client_id=${CLIENT_ID}&client_secret=${encodeURIComponent(clientSecret)}`
   const res = await fetch(`${API}/oauth2/device`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -89,14 +246,14 @@ async function deviceCodeLogin() {
   const expiresAt = Date.now() + (data.expires_in || 300) * 1000
 
   console.log('\n========================================')
-  console.log('Authorize KPuppy for screenshots:')
+  console.log('Authorize KinoWatch for screenshots (in-memory session):')
   console.log(`  1. Open: ${uri}`)
   console.log(`  2. Enter code: ${userCode}`)
   console.log('========================================\n')
 
   while (Date.now() < expiresAt) {
     await sleep(interval)
-    const pollBody = `grant_type=device_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&code=${code}`
+    const pollBody = `grant_type=device_token&client_id=${CLIENT_ID}&client_secret=${encodeURIComponent(clientSecret)}&code=${encodeURIComponent(code)}`
     const poll = await fetch(`${API}/oauth2/device`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -126,24 +283,30 @@ async function deviceCodeLogin() {
   throw new Error('Device code expired before authorization')
 }
 
-async function ensureTokens() {
-  let tokens = loadSavedTokens()
+async function ensureRealTokens() {
+  if (process.env.KPUPPY_ACCESS_TOKEN && process.env.KPUPPY_REFRESH_TOKEN) {
+    return {
+      access: process.env.KPUPPY_ACCESS_TOKEN,
+      refresh: process.env.KPUPPY_REFRESH_TOKEN,
+      expiresAt: Date.now() + 3600_000,
+    }
+  }
+  const clientSecret = loadPublicClientSecret()
+  let tokens = loadOptionalDiskTokens()
   if (tokens) {
     if (tokens.expiresAt < Date.now() + 300_000) {
       try {
-        tokens = await refreshTokens(tokens.refresh)
-        saveTokens(tokens)
+        tokens = await refreshTokens(tokens.refresh, clientSecret)
+        maybePersistTokens(tokens)
       } catch (err) {
         console.warn('Token refresh failed, re-auth:', err.message)
         tokens = null
       }
-    } else {
-      console.log('Using saved .kpuppy-tokens.json')
     }
   }
   if (!tokens) {
-    tokens = await deviceCodeLogin()
-    saveTokens(tokens)
+    tokens = await deviceCodeLogin(clientSecret)
+    maybePersistTokens(tokens)
   }
   return tokens
 }
@@ -166,9 +329,9 @@ function startPreviewServer() {
   if (process.env.KPUPPY_BASE_URL) return null
   const hasDist = existsSync(resolve(ROOT, 'dist/index.html'))
   const start = () => {
-    console.log('Starting vite preview (no debug REMOTE overlay)…')
+    console.log('Starting vite preview on 127.0.0.1:4173...')
     const child = spawn(
-      'npm',
+      process.platform === 'win32' ? 'npm.cmd' : 'npm',
       ['run', 'preview', '--', '--host', '127.0.0.1', '--port', '4173'],
       {
         cwd: ROOT,
@@ -188,44 +351,62 @@ function startPreviewServer() {
     console.log('Using existing dist/ for screenshots')
     return Promise.resolve(start())
   }
-  console.log('Building production bundle for screenshots…')
-  const build = spawn('npm', ['run', 'build'], {
+  console.log('Building production bundle for screenshots...')
+  const build = spawn(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build'], {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env },
   })
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, reject) => {
     build.on('exit', (code) => {
       if (code !== 0) {
         reject(new Error(`npm run build failed with ${code}`))
         return
       }
-      resolve(start())
+      resolvePromise(start())
     })
   })
 }
 
-async function injectAuth(page, tokens) {
-  await page.addInitScript((tok) => {
+async function injectScopedAuth(page, expectedOrigin, tokens) {
+  await page.addInitScript(({ origin, tok }) => {
+    // Strictly guard against leaking credentials to iframes or off-origin redirects (#78).
+    if (window !== window.top || window.location.origin !== origin) return
     localStorage.setItem('kpuppy_tokens', JSON.stringify(tok))
     localStorage.setItem('kpuppy_language', 'ru')
     localStorage.setItem('kpuppy_device_defaults_applied', '1')
+    localStorage.setItem('kinowatch_tizen_avc_hls_defaults_applied_v2', '1')
     localStorage.setItem(
       'kpuppy_settings',
       JSON.stringify({
-        // Desktop Chromium often cannot decode 4K/HEVC — prefer 720p for captures.
         defaultQuality: '720p',
         playerType: 'builtin',
         showContinueWatching: true,
         pinSideMenu: false,
+        enableIntroSkip: false,
+        showEpisodeSchedule: false,
       })
     )
-  }, tokens)
+  }, { origin: expectedOrigin, tok: tokens })
+}
+
+async function installSyntheticRoutes(page) {
+  const fixtures = createSyntheticApiFixtures()
+  await page.route('https://api.service-kp.com/**', async (route) => {
+    const reqUrl = new URL(route.request().url())
+    const body = fixtures.resolve(reqUrl.pathname)
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    })
+  })
+  await page.route('https://api.tvmaze.com/**', route => route.fulfill({ status: 404, body: '{}' }))
+  await page.route('https://api.introdb.app/**', route => route.fulfill({ status: 404, body: '{}' }))
 }
 
 async function waitForHome(page) {
   await page.waitForSelector('.movie-card img.movie-card-image', { timeout: 90_000 })
-  // Wait until at least one poster has a real src (not empty)
   await page.waitForFunction(() => {
     const imgs = [...document.querySelectorAll('.movie-card img.movie-card-image')]
     return imgs.some((img) => img.complete && img.naturalWidth > 40 && img.src && !img.src.endsWith('/'))
@@ -241,7 +422,6 @@ async function capture(page, name) {
 }
 
 async function openTitleCard(page) {
-  // Prefer popular row over "continue watching".
   const popular = page.locator('.movie-row').nth(1).locator('.movie-card').first()
   if (await popular.count()) {
     await popular.click()
@@ -249,49 +429,9 @@ async function openTitleCard(page) {
     await page.locator('.movie-row .movie-card').first().click()
   }
   await page.waitForSelector('.item-summary .item-button-primary', { timeout: 30_000 })
-  await page.waitForSelector('.item-scroll-hint', { timeout: 15_000 })
-  // Stay on the summary ("first") screen — do not open full information.
-  await sleep(2200)
+  await sleep(1800)
 }
 
-async function goHome(page) {
-  await goMenu(page, 'home')
-  await waitForHome(page)
-}
-
-async function capturePlayer(page) {
-  async function backToMoviesGrid() {
-    for (let n = 0; n < 4; n++) {
-      if ((await page.locator('.category-grid .movie-card').count()) >= 2) return
-      await page.keyboard.press('Backspace')
-      await sleep(500)
-    }
-    await goMenu(page, 'movies')
-    await page.waitForSelector('.category-grid .movie-card, .movie-card img.movie-card-image', {
-      timeout: 45_000,
-    })
-    await sleep(1000)
-  }
-
-  await backToMoviesGrid()
-  const card = page.locator('.category-grid .movie-card, .movie-card').first()
-  await card.click()
-  await page.waitForSelector('.item-button-primary', { timeout: 20_000 })
-  await sleep(900)
-  await page.locator('.item-button-primary').first().click()
-  await page.waitForSelector('.player-screen', { timeout: 20_000 })
-  await sleep(2500)
-
-  // Desktop Chromium often cannot decode the stream — hide the error overlay for README shots.
-  await page.addStyleTag({
-    content: '.player-error, .player-error-title, .player-error-message, .player-error-url { display: none !important; }',
-  })
-  await page.keyboard.press('ArrowUp')
-  await sleep(800)
-  await capture(page, 'screen4.png')
-}
-
-/** Indices match SideMenu MENU_ITEM_CONFIGS order. */
 const MENU_INDEX = {
   home: 0,
   search: 1,
@@ -310,11 +450,54 @@ async function goMenu(page, menuId) {
   await sleep(1500)
 }
 
+async function goHome(page) {
+  await goMenu(page, 'home')
+  await waitForHome(page)
+}
+
+async function capturePlayer(page) {
+  for (let n = 0; n < 4; n++) {
+    if ((await page.locator('.category-grid .movie-card').count()) >= 2) break
+    await page.keyboard.press('Backspace')
+    await sleep(500)
+  }
+  if ((await page.locator('.category-grid .movie-card').count()) < 2) {
+    await goMenu(page, 'movies')
+    await page.waitForSelector('.category-grid .movie-card, .movie-card img.movie-card-image', { timeout: 45_000 })
+    await sleep(1000)
+  }
+
+  const card = page.locator('.category-grid .movie-card, .movie-card').first()
+  await card.click()
+  await page.waitForSelector('.item-button-primary', { timeout: 20_000 })
+  await sleep(900)
+  await page.locator('.item-button-primary').first().click()
+  await page.waitForSelector('.player-screen', { timeout: 20_000 })
+  await sleep(2500)
+
+  await page.addStyleTag({
+    content: '.player-error, .player-error-title, .player-error-message, .player-error-url { display: none !important; }',
+  })
+  await page.keyboard.press('ArrowUp')
+  await sleep(800)
+  await capture(page, 'screen4.png')
+}
+
 async function run() {
-  const tokens = await ensureTokens()
+  const baseUrl = process.env.KPUPPY_BASE_URL || DEFAULT_BASE_URL
+  const expectedOrigin = assertLoopbackBaseUrl(baseUrl)
+  const useRealAuth = process.env.KPUPPY_REAL_AUTH === '1'
+  const tokens = useRealAuth
+    ? await ensureRealTokens()
+    : { access: 'synthetic-demo-token', refresh: 'synthetic-demo-refresh', expiresAt: Date.now() + 86_400_000 }
+
+  if (!useRealAuth) {
+    console.log('Using synthetic offline API fixtures (set KPUPPY_REAL_AUTH=1 to opt into real account capture).')
+  }
+
   const server = await startPreviewServer()
   try {
-    await waitForServer(BASE_URL)
+    await waitForServer(baseUrl)
     const browser = await chromium.launch({
       headless: true,
       args: ['--autoplay-policy=no-user-gesture-required'],
@@ -324,8 +507,11 @@ async function run() {
       deviceScaleFactor: 1,
     })
     const page = await context.newPage()
-    await injectAuth(page, tokens)
-    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+    if (!useRealAuth) {
+      await installSyntheticRoutes(page)
+    }
+    await injectScopedAuth(page, expectedOrigin, tokens)
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 })
     await waitForHome(page)
 
     const only = (process.env.KPUPPY_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean)
@@ -334,23 +520,17 @@ async function run() {
     if (want(1)) {
       await capture(page, 'screen1.png')
     }
-
     if (want(2)) {
       await openTitleCard(page)
       await capture(page, 'screen2.png')
     }
-
     if (want(3) || want(4)) {
-      if (want(2) || !want(1)) {
-        // may already be on an item card
-      }
       await goHome(page)
       await goMenu(page, 'movies')
       await page.waitForSelector('.movie-card img.movie-card-image', { timeout: 45_000 })
       await sleep(1500)
       if (want(3)) await capture(page, 'screen3.png')
     }
-
     if (want(4)) {
       await capturePlayer(page)
     }
@@ -364,7 +544,9 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error(err)
-  process.exit(1)
-})
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  run().catch((err) => {
+    console.error(err)
+    process.exit(1)
+  })
+}

@@ -536,6 +536,12 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     />
   ), [handleHoverItem, handleSelectItemIndex])
 
+  useLayoutEffect(() => {
+    if (viewMode === 'collections' && loadMoreRetryFocused && loadMoreRetryRef.current) {
+      scrollElementIntoContainer(containerRef.current, loadMoreRetryRef.current, 24)
+    }
+  }, [viewMode, loadMoreRetryFocused, loadMoreError])
+
   if (loading && collections.length === 0 && viewMode === 'collections') {
     return (
       <div class="category-screen">
@@ -599,12 +605,6 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       />
     )
   }
-
-  useLayoutEffect(() => {
-    if (loadMoreRetryFocused && loadMoreRetryRef.current) {
-      scrollElementIntoContainer(containerRef.current, loadMoreRetryRef.current, 24)
-    }
-  }, [loadMoreRetryFocused, loadMoreError])
 
   if (showCollectionsError) {
     return (
