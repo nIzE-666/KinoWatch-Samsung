@@ -126,6 +126,12 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [expandedSelect, setExpandedSelect] = useState<string | null>(null)
   const [selectFocusIndex, setSelectFocusIndex] = useState(0)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [statusIsError, setStatusIsError] = useState(false)
+  const mountedRef = useRef(true)
+  const confirmedSettingsRef = useRef<DeviceSettings | null>(null)
+  const settingQueuesRef = useRef<Map<string, Promise<void>>>(new Map())
+  const settingSeqRef = useRef<Map<string, number>>(new Map())
+  const activeSavesRef = useRef(0)
 
   // Menu sections visibility modal state
   const [menuSectionsOpen, setMenuSectionsOpen] = useState(false)
@@ -167,7 +173,9 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [isActive, abortSpeedtest])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       speedtestAbortRef.current?.abort()
       speedtestAbortRef.current = null
     }
@@ -177,28 +185,85 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     async function loadSettings() {
       try {
         const deviceInfo = await getDeviceInfo()
+        if (!mountedRef.current) return
         setDeviceId(deviceInfo.id)
+        confirmedSettingsRef.current = deviceInfo.settings
         setSettings(deviceInfo.settings)
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load settings:', err)
       } finally {
-        setLoading(false)
+        if (mountedRef.current) setLoading(false)
       }
     }
     loadSettings()
   }, [])
 
-  const saveSettingChange = useCallback(async (key: string, value: number) => {
-    if (!deviceId) return
-    setSaving(true)
-    try {
-      await updateDeviceSettings(deviceId, { [key]: value })
-    } catch (err) {
-      if (import.meta.env.DEV) console.error('Failed to save setting:', err)
-    } finally {
-      setSaving(false)
+  const saveSettingChange = useCallback((
+    key: keyof DeviceSettings,
+    value: number,
+    options?: {
+      applyOptimistic?: (prev: DeviceSettings) => DeviceSettings
+      successMessage?: string
+      onRollback?: () => void
     }
-  }, [deviceId])
+  ): Promise<boolean> => {
+    if (!deviceId) return Promise.resolve(false)
+    const seq = (settingSeqRef.current.get(key) || 0) + 1
+    settingSeqRef.current.set(key, seq)
+    const applyField = (target: DeviceSettings): DeviceSettings => {
+      if (options?.applyOptimistic) return options.applyOptimistic(target)
+      return { ...target, [key]: value }
+    }
+    setSettings(prev => (prev ? applyField(prev) : prev))
+    setStatusMessage(null)
+    setStatusIsError(false)
+    activeSavesRef.current += 1
+    setSaving(true)
+
+    const prevQueue = settingQueuesRef.current.get(key) || Promise.resolve()
+    const run = async (): Promise<boolean> => {
+      try {
+        await updateDeviceSettings(deviceId, { [key]: value })
+        if (!mountedRef.current) return true
+        if (confirmedSettingsRef.current) {
+          confirmedSettingsRef.current = applyField(confirmedSettingsRef.current)
+        }
+        if (settingSeqRef.current.get(key) === seq) {
+          const confirmed = confirmedSettingsRef.current
+          if (confirmed) {
+            setSettings(prev => (prev ? { ...prev, [key]: confirmed[key] } : prev))
+          }
+          if (options?.successMessage) {
+            setStatusIsError(false)
+            setStatusMessage(options.successMessage)
+          }
+        }
+        return true
+      } catch (err) {
+        if (import.meta.env.DEV) console.error('Failed to save setting:', err)
+        if (!mountedRef.current) return false
+        if (settingSeqRef.current.get(key) === seq) {
+          const confirmed = confirmedSettingsRef.current
+          if (confirmed) {
+            setSettings(prev => (prev ? { ...prev, [key]: confirmed[key] } : prev))
+          }
+          options?.onRollback?.()
+          setStatusIsError(true)
+          setStatusMessage(t.settingsSaveFailed)
+        }
+        return false
+      } finally {
+        activeSavesRef.current = Math.max(0, activeSavesRef.current - 1)
+        if (mountedRef.current && activeSavesRef.current === 0) {
+          setSaving(false)
+        }
+      }
+    }
+
+    const nextPromise = prevQueue.catch(() => {}).then(run)
+    settingQueuesRef.current.set(key, nextPromise.then(() => undefined))
+    return nextPromise
+  }, [deviceId, t.settingsSaveFailed])
 
   const servers = settings?.serverLocation || []
   const streamingTypes = settings?.streamingType || []
@@ -260,14 +325,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     const chosen = servers[serverIndex]
     if (!chosen || !settings) return
     abortSpeedtest()
-    const newOptions = servers.map(o => ({
-      ...o,
-      selected: o.id === chosen.id ? 1 : 0
-    }))
-    setSettings({ ...settings, serverLocation: newOptions })
-    void saveSettingChange('serverLocation', chosen.id)
-    setStatusMessage(t.speedtestApplied.replace('{server}', chosen.label))
     setSpeedtestOpen(false)
+    void saveSettingChange('serverLocation', chosen.id, {
+      applyOptimistic: (prev) => ({
+        ...prev,
+        serverLocation: prev.serverLocation.map(o => ({
+          ...o,
+          selected: o.id === chosen.id ? 1 : 0
+        }))
+      }),
+      successMessage: t.speedtestApplied.replace('{server}', chosen.label)
+    })
   }, [servers, settings, abortSpeedtest, saveSettingChange, t.speedtestApplied])
 
   const openMirrorModal = useCallback(() => {
@@ -322,9 +390,12 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       trustCustomApiOrigin(normalized)
     }
     saveLocalSettings({ apiBaseUrl: normalized })
-    if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(normalized)
+    // Clear previous last-good pin so the newly configured mirror is tried first
+    // and only saved as lastGoodApiBase after a verified JSON API response (#34).
+    if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(null)
     invalidateCache()
     setApiBaseUrl(normalized)
+    setStatusIsError(false)
     setStatusMessage(t.apiMirrorSaved)
     closeMirrorModal()
   }, [apiBaseUrl, mirrorDraft, mirrorPendingConfirm, t.apiMirrorInvalid, t.apiMirrorSaved, closeMirrorModal])
@@ -335,6 +406,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     if (typeof setLastGoodApiBase === 'function') setLastGoodApiBase(null)
     invalidateCache()
     setApiBaseUrl(undefined)
+    setStatusIsError(false)
     setStatusMessage(t.apiMirrorSaved)
     closeMirrorModal()
   }, [t.apiMirrorSaved, closeMirrorModal])
@@ -345,10 +417,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       return
     }
     const key = hevcConfirmKey
+    const otherKey = key === 'supportHevc' ? 'supportHdr' : 'supportHevc'
+    const otherWasEnabled = Boolean(confirmedSettingsRef.current?.[otherKey] ?? settings[otherKey])
     setHevcConfirmKey(null)
     if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
-    setSettings({ ...settings, [key]: 1 })
-    void saveSettingChange(key, 1)
+    void saveSettingChange(key, 1, {
+      onRollback: () => {
+        if (!otherWasEnabled && typeof setHevcUserOverride === 'function') {
+          setHevcUserOverride(false)
+        }
+      }
+    })
   }, [hevcConfirmKey, settings, saveSettingChange])
 
   const openMenuSectionsModal = useCallback(() => {
@@ -489,13 +568,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           setPlayerType(newPlayer)
           saveLocalSettings({ playerType: newPlayer })
         }
-      } else if (settings) {
-        const newOptions = options.map(o => ({
-          ...o,
-          selected: o.id === selectedOption.id ? 1 : 0
-        }))
-        setSettings({ ...settings, [expandedSelect]: newOptions })
-        saveSettingChange(expandedSelect, selectedOption.id)
+      } else if (settings && (expandedSelect === 'serverLocation' || expandedSelect === 'streamingType')) {
+        const settingKey = expandedSelect
+        void saveSettingChange(settingKey, selectedOption.id, {
+          applyOptimistic: (prev) => ({
+            ...prev,
+            [settingKey]: prev[settingKey].map(o => ({
+              ...o,
+              selected: o.id === selectedOption.id ? 1 : 0
+            }))
+          })
+        })
       }
     }
     setExpandedSelect(null)
@@ -515,19 +598,31 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       return
     }
     if (item.type === 'action' && item.id === 'applyRecommended') {
+      activeSavesRef.current += 1
       setSaving(true)
       setStatusMessage(null)
+      setStatusIsError(false)
       void (async () => {
         try {
           await applyPreferredDeviceDefaults(true)
           const deviceInfo = await getDeviceInfo()
+          if (!mountedRef.current) return
           setDeviceId(deviceInfo.id)
+          confirmedSettingsRef.current = deviceInfo.settings
           setSettings(deviceInfo.settings)
+          setStatusIsError(false)
           setStatusMessage(t.recommendedSettingsApplied)
         } catch (err) {
           if (import.meta.env.DEV) console.error('applyPreferredDeviceDefaults failed:', err)
+          if (mountedRef.current) {
+            setStatusIsError(true)
+            setStatusMessage(t.settingsSaveFailed)
+          }
         } finally {
-          setSaving(false)
+          activeSavesRef.current = Math.max(0, activeSavesRef.current - 1)
+          if (mountedRef.current && activeSavesRef.current === 0) {
+            setSaving(false)
+          }
         }
       })()
       return
@@ -583,8 +678,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           setHevcUserOverride(false)
         }
       }
-      setSettings({ ...settings, [item.key]: newValue })
-      saveSettingChange(item.key, newValue)
+      void saveSettingChange(item.key, newValue)
     } else if (item.type === 'select') {
       const selectKey = item.key || item.id
       const options = getSelectOptions(selectKey)
@@ -597,7 +691,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setSelectFocusIndex(Math.max(0, selectedIdx))
       setExpandedSelect('language')
     }
-  }, [settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied])
+  }, [settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied, t.settingsSaveFailed])
 
   const handleActivateItem = useCallback(() => {
     const currentItem = columns[focusedCol]?.[focusedRow]
@@ -902,7 +996,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     <div class="settings-screen" ref={screenRef}>
       <h1 class="settings-title">{t.settings}</h1>
       {saving && <div class="settings-saving">{t.saving}</div>}
-      {!saving && statusMessage && <div class="settings-saving">{statusMessage}</div>}
+      {!saving && statusMessage && (
+        <div class={`settings-saving${statusIsError ? ' settings-saving-error' : ''}`} role={statusIsError ? 'alert' : 'status'}>
+          {statusMessage}
+        </div>
+      )}
 
       <div class="settings-sections">
         {columns[0].length > 0 && (

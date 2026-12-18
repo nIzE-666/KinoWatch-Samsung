@@ -180,6 +180,10 @@
   color: rgba(255, 255, 255, 0.85);
 }
 
+.user-dialog-error {
+  color: #ff8a80;
+}
+
 .user-dialog-buttons {
   display: flex;
   flex-wrap: wrap;

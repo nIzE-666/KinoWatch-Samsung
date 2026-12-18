@@ -274,7 +274,7 @@ describe('SettingsScreen', () => {
 
       fireEvent.click(screen.getByText('Trust & save'))
       expect(storage.saveLocalSettings).toHaveBeenCalledWith({ apiBaseUrl: 'https://mirror.example.com' })
-      expect(kinopub.setLastGoodApiBase).toHaveBeenCalledWith('https://mirror.example.com')
+      expect(kinopub.setLastGoodApiBase).toHaveBeenCalledWith(null)
 
       // Re-open and reset to default.
       fireEvent.click(screen.getByText('API Mirror'))

@@ -29,6 +29,10 @@
   font-size: 18px;
 }
 
+.settings-saving-error {
+  color: #ff8a80;
+}
+
 .settings-sections {
   display: flex;
 }

@@ -9,6 +9,7 @@ vi.mock('../../src/api/kinopub', () => ({
   getHistory: vi.fn(),
   clearHistoryForItem: vi.fn(),
   clearHistoryForMedia: vi.fn(),
+  cancelPendingMarkTimeForTarget: vi.fn(),
 }))
 
 function renderWithI18n(component: preact.ComponentChild) {

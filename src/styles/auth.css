@@ -73,3 +73,33 @@
   font-size: 20px;
   margin-top: 24px;
 }
+
+.auth-error-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 24px;
+}
+
+.auth-action-button {
+  min-width: 260px;
+  padding: 14px 28px;
+  border: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  font-size: 20px;
+  font-weight: 500;
+  color: #ffffff;
+  background: #333333;
+  cursor: pointer;
+  margin-bottom: 14px;
+}
+
+.auth-action-button:last-child {
+  margin-bottom: 0;
+}
+
+.auth-action-button.focused,
+.auth-action-button:hover {
+  border-color: #ffffff;
+  background: #e50914;
+}

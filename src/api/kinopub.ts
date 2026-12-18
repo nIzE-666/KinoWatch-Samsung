@@ -9,6 +9,14 @@ import {
   getTokens,
   saveTokens,
   saveLocalPlaybackProgress,
+  clearPlaybackProgressForVideo,
+  clearPlaybackProgressForSeason,
+  clearPlaybackProgressForItem,
+  saveDurablePendingMarkTime,
+  getDurablePendingMarkTimes,
+  clearDurablePendingMarkTime,
+  clearDurablePendingMarkTimeByScope,
+  clearAllDurablePendingMarkTimes,
   getLocalSettings,
   normalizeApiBaseUrl,
   readStorage,
@@ -18,7 +26,16 @@ import {
 } from '../storage'
 import { getTranslations, isLanguage } from '../i18n/translations'
 import { detectSystemLanguage } from '../i18n/systemLanguage'
-import { getCached, setCache, createCacheKey, invalidateCache, cachedFetch, withInflight } from './cache'
+import {
+  getCached,
+  setCache,
+  createCacheKey,
+  invalidateCache,
+  cachedFetch,
+  withInflight,
+  fetchWithRefresh,
+  getCachedEntriesByPrefix
+} from './cache'
 
 export const DEFAULT_API_BASE_URL = DEFAULT_API_BASES[0]
 export const FAILOVER_PROBE_TIMEOUT_MS = 7000
@@ -64,13 +81,30 @@ export function getLastGoodApiBase(): string | null {
 export function setLastGoodApiBase(base: string | null): void {
   const normalized = base ? (normalizeApiBaseUrl(base) || null) : null
   if (normalized && isTrustedApiBaseUrl(normalized)) {
+    if (getLastGoodApiBase() === normalized) {
+      return
+    }
     writeStorage(LAST_GOOD_API_BASE_KEY, normalized)
     cachedLastGoodRaw = normalized
     cachedLastGoodVal = normalized
   } else {
+    if (getLastGoodApiBase() === null && readStorage(LAST_GOOD_API_BASE_KEY) === null) {
+      return
+    }
     removeStorage(LAST_GOOD_API_BASE_KEY)
     cachedLastGoodRaw = null
     cachedLastGoodVal = null
+  }
+}
+
+function markVerifiedApiBase(base: string): void {
+  const activeCandidates = getApiBaseCandidates()
+  if (
+    activeCandidates.length > 1 &&
+    isTrustedApiBaseUrl(base) &&
+    activeCandidates.includes(base)
+  ) {
+    setLastGoodApiBase(base)
   }
 }
 
@@ -436,7 +470,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status: number,
-    public isBlockPage = false
+    public isBlockPage = false,
+    public isAuthRevoked?: boolean
   ) {
     super(message)
     this.name = 'ApiError'
@@ -444,7 +479,10 @@ export class ApiError extends Error {
 }
 
 export function isAuthFailure(err: unknown): boolean {
-  return err instanceof ApiError && (err.status === 400 || err.status === 401)
+  if (!(err instanceof ApiError)) return false
+  if (err.isBlockPage) return false
+  if (typeof err.isAuthRevoked === 'boolean') return err.isAuthRevoked
+  return err.status === 400 || err.status === 401
 }
 
 function createAbortError(): Error {
@@ -456,101 +494,15 @@ function createAbortError(): Error {
   return err
 }
 
-function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) {
-    promise.catch(() => {})
-    return Promise.reject(createAbortError())
-  }
-
-  let onAbort: (() => void) | null = null
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      promise.catch(() => {})
-      reject(createAbortError())
-    }
-    signal.addEventListener('abort', onAbort)
-  })
-
-  const cleanup = () => {
-    if (onAbort) {
-      signal.removeEventListener('abort', onAbort)
-      onAbort = null
-    }
-  }
-
-  return Promise.race([promise, abortPromise]).then(
-    value => {
-      cleanup()
-      return value
-    },
-    err => {
-      cleanup()
-      throw err
-    }
-  )
+interface ResponseLifecycle {
+  isTimedOut: () => boolean
+  isExternalAborted: () => boolean
+  abortPromise: Promise<never>
+  cleanup: () => void
+  base?: string
 }
 
-async function fetchWithTimeout(
-  url: string,
-  options: RequestInit = {},
-  timeoutMs = 15000
-): Promise<Response> {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-  const externalSignal = options.signal
-  let onExternalAbort: (() => void) | null = null
-  if (controller && externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort()
-    } else {
-      onExternalAbort = () => controller.abort()
-      externalSignal.addEventListener('abort', onExternalAbort)
-    }
-  }
-
-  const cleanupExternalSignal = () => {
-    if (externalSignal && onExternalAbort) {
-      externalSignal.removeEventListener('abort', onExternalAbort)
-    }
-  }
-
-  const fetchOptions: RequestInit = controller
-    ? { ...options, signal: controller.signal }
-    : options
-
-  let timedOut = false
-  return new Promise<Response>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      timedOut = true
-      controller?.abort()
-      cleanupExternalSignal()
-      reject(new ApiError('Request timeout', 408))
-    }, timeoutMs)
-
-    fetch(url, fetchOptions).then(
-      (res) => {
-        window.clearTimeout(timer)
-        cleanupExternalSignal()
-        resolve(res)
-      },
-      (err) => {
-        window.clearTimeout(timer)
-        cleanupExternalSignal()
-        if (timedOut) {
-          reject(new ApiError('Request timeout', 408))
-        } else {
-          reject(err)
-        }
-      }
-    )
-  })
-}
-
-function buildApiUrl(base: string, path: string): string {
-  if (/^https?:\/\//i.test(path)) return path
-  const normalizedPath = path.startsWith('/') ? path : `/${path}`
-  return `${base}${normalizedPath}`
-}
+const responseLifecycles = new WeakMap<Response, ResponseLifecycle>()
 
 function cancelResponseBody(response: Response): void {
   try {
@@ -558,6 +510,158 @@ function cancelResponseBody(response: Response): void {
       void response.body.cancel().catch(() => {})
     }
   } catch { /* ignore */ }
+}
+
+function discardResponse(response: Response): void {
+  cancelResponseBody(response)
+  const lifecycle = responseLifecycles.get(response)
+  lifecycle?.cleanup()
+}
+
+async function readResponseJson<T = unknown>(response: Response): Promise<T> {
+  const lifecycle = responseLifecycles.get(response)
+  try {
+    if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+    if (lifecycle?.isExternalAborted()) throw createAbortError()
+    const jsonPromise = response.json() as Promise<T>
+    if (!lifecycle) return await jsonPromise
+    jsonPromise.catch(() => {})
+    return await Promise.race([jsonPromise, lifecycle.abortPromise])
+  } catch (err) {
+    cancelResponseBody(response)
+    if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+    if (lifecycle?.isExternalAborted()) throw createAbortError()
+    throw err
+  } finally {
+    lifecycle?.cleanup()
+  }
+}
+
+async function readResponseText(response: Response): Promise<string> {
+  const lifecycle = responseLifecycles.get(response)
+  try {
+    if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+    if (lifecycle?.isExternalAborted()) throw createAbortError()
+    const textPromise = response.text()
+    if (!lifecycle) return await textPromise
+    textPromise.catch(() => {})
+    return await Promise.race([textPromise, lifecycle.abortPromise])
+  } catch (err) {
+    cancelResponseBody(response)
+    if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+    if (lifecycle?.isExternalAborted()) throw createAbortError()
+    throw err
+  } finally {
+    lifecycle?.cleanup()
+  }
+}
+
+function isExplicitNonJsonResponse(response: Pick<Response, 'headers'>): boolean {
+  const headers = response.headers
+  if (!headers || typeof headers.get !== 'function') return false
+  const contentType = (headers.get('content-type') || '').trim().toLowerCase()
+  if (!contentType) return false
+  return !contentType.includes('json')
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 15000,
+  base?: string
+): Promise<Response> {
+  const externalSignal = options.signal
+  if (externalSignal?.aborted) {
+    throw createAbortError()
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  let timedOut = false
+  let externalAborted = false
+  let cleanedUp = false
+  let rejectAbort!: (err: Error) => void
+
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject
+  })
+  // Prevent unhandled rejection when timeout/abort fires outside an active body read.
+  abortPromise.catch(() => {})
+
+  let onExternalAbort: (() => void) | null = null
+  let timer = 0
+
+  const cleanup = () => {
+    if (cleanedUp) return
+    cleanedUp = true
+    if (timer) {
+      window.clearTimeout(timer)
+      timer = 0
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+      onExternalAbort = null
+    }
+  }
+
+  if (externalSignal) {
+    onExternalAbort = () => {
+      if (externalAborted || timedOut) return
+      externalAborted = true
+      try { controller?.abort() } catch { /* ignore */ }
+      cleanup()
+      rejectAbort(createAbortError())
+    }
+    externalSignal.addEventListener('abort', onExternalAbort)
+  }
+
+  timer = window.setTimeout(() => {
+    if (timedOut || externalAborted) return
+    timedOut = true
+    try { controller?.abort() } catch { /* ignore */ }
+    cleanup()
+    rejectAbort(new ApiError('Request timeout', 408))
+  }, timeoutMs)
+
+  const fetchOptions: RequestInit = controller
+    ? { ...options, signal: controller.signal }
+    : options
+
+  const fetchPromise = fetch(url, fetchOptions)
+  fetchPromise.catch(() => {})
+
+  try {
+    const res = await Promise.race([fetchPromise, abortPromise])
+    if (res && typeof res === 'object') {
+      responseLifecycles.set(res, {
+        isTimedOut: () => timedOut,
+        isExternalAborted: () => externalAborted,
+        abortPromise,
+        cleanup: () => {
+          cleanup()
+          responseLifecycles.delete(res)
+        },
+        base
+      })
+    } else {
+      cleanup()
+    }
+    return res
+  } catch (err) {
+    cleanup()
+    if (timedOut) {
+      throw new ApiError('Request timeout', 408)
+    }
+    if (externalAborted || externalSignal?.aborted) {
+      throw createAbortError()
+    }
+    throw err
+  }
+}
+
+function buildApiUrl(base: string, path: string): string {
+  if (/^https?:\/\//i.test(path)) return path
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`
+  return `${base}${normalizedPath}`
 }
 
 export interface ApiFetchOptions extends RequestInit {
@@ -593,12 +697,12 @@ function assertTrustedOAuthResponseOrigin(response: Response, expectedBase: stri
     const actual = new URL(responseUrl)
     const expected = new URL(expectedBase)
     if (actual.protocol !== 'https:' || actual.origin !== expected.origin) {
-      cancelResponseBody(response)
+      discardResponse(response)
       throw new ApiError('Untrusted OAuth response origin', 502)
     }
   } catch (err) {
     if (err instanceof ApiError) throw err
-    cancelResponseBody(response)
+    discardResponse(response)
     throw new ApiError('Untrusted OAuth response origin', 502)
   }
 }
@@ -643,7 +747,7 @@ async function fetchApiPath(
 
     let response: Response
     try {
-      response = await fetchWithTimeout(url, fetchOptions, attemptTimeout)
+      response = await fetchWithTimeout(url, fetchOptions, attemptTimeout, base)
     } catch (err) {
       if (fetchOptions.signal?.aborted) throw err
       const isFailoverError = !(err instanceof ApiError) || err.status === 408
@@ -658,7 +762,7 @@ async function fetchApiPath(
     }
 
     if (isNonJsonForbiddenResponse(response)) {
-      cancelResponseBody(response)
+      discardResponse(response)
       if (hasAllowedFallbackAfter(i)) {
         continue
       }
@@ -666,20 +770,130 @@ async function fetchApiPath(
     }
 
     if (response.status >= 500 && hasAllowedFallbackAfter(i)) {
-      cancelResponseBody(response)
+      discardResponse(response)
       continue
     }
 
-    const activeCandidates = getApiBaseCandidates()
-    if (
-      activeCandidates.length > 1 &&
-      response.ok &&
-      isTrustedApiBaseUrl(base) &&
-      activeCandidates.includes(base)
-    ) {
-      setLastGoodApiBase(base)
-    }
     return response
+  }
+
+  throw new ApiError('All API hosts failed', 503)
+}
+
+interface ApiJsonResult<T> {
+  response: Response
+  data: T | null
+}
+
+async function fetchApiJson<T = unknown>(
+  path: string,
+  options: ApiFetchOptions = {},
+  timeoutMs = 15000
+): Promise<ApiJsonResult<T>> {
+  const allowFailover = isFailoverSafeRequest(path, options)
+  const isOAuth = Boolean(options.isOAuth)
+  const restOptions: ApiFetchOptions = { ...options }
+  delete restOptions.allowFailoverRetry
+  delete restOptions.idempotent
+  delete restOptions.isOAuth
+  const fetchOptions: RequestInit = isOAuth ? { ...restOptions, redirect: 'error' } : restOptions
+  const initialCandidates = getApiBaseCandidates()
+  const candidates = allowFailover ? initialCandidates : [initialCandidates[0]]
+
+  const resolveCurrentlyAllowedCandidate = (candidate: string | undefined): string | null => {
+    const normalized = normalizeApiBaseUrl(candidate)
+    if (!normalized) return null
+    if (!isTrustedApiBaseUrl(normalized)) return null
+    if (!getApiBaseCandidates().includes(normalized)) return null
+    return normalized
+  }
+
+  const hasAllowedFallbackAfter = (index: number): boolean => {
+    for (let next = index + 1; next < candidates.length; next++) {
+      if (resolveCurrentlyAllowedCandidate(candidates[next])) return true
+    }
+    return false
+  }
+
+  for (let i = 0; i < candidates.length; i++) {
+    const base = resolveCurrentlyAllowedCandidate(candidates[i])
+    if (!base) continue
+    const attemptTimeout = hasAllowedFallbackAfter(i)
+      ? Math.min(timeoutMs, FAILOVER_PROBE_TIMEOUT_MS)
+      : timeoutMs
+    const url = buildApiUrl(base, path)
+
+    let response: Response
+    try {
+      response = await fetchWithTimeout(url, fetchOptions, attemptTimeout, base)
+    } catch (err) {
+      if (fetchOptions.signal?.aborted) throw err
+      const isFailoverError = !(err instanceof ApiError) || err.status === 408
+      if (hasAllowedFallbackAfter(i) && isFailoverError) {
+        continue
+      }
+      throw err
+    }
+
+    if (isOAuth) {
+      assertTrustedOAuthResponseOrigin(response, base)
+    }
+
+    if (isNonJsonForbiddenResponse(response)) {
+      discardResponse(response)
+      if (hasAllowedFallbackAfter(i)) {
+        continue
+      }
+      throw new ApiError(getNonJson403Message(), 403, true)
+    }
+
+    if (response.status >= 500 && hasAllowedFallbackAfter(i)) {
+      discardResponse(response)
+      continue
+    }
+
+    if (!response.ok) {
+      // Non-OK response (e.g. 401/404/400/500 on last host): release timeout/body cleanly.
+      discardResponse(response)
+      return { response, data: null }
+    }
+
+    if (isExplicitNonJsonResponse(response)) {
+      discardResponse(response)
+      if (allowFailover && hasAllowedFallbackAfter(i)) {
+        continue
+      }
+      throw new ApiError('Unexpected non-JSON API response', 502, true)
+    }
+
+    let parsed: T
+    try {
+      parsed = await readResponseJson<T>(response)
+    } catch (err) {
+      if (fetchOptions.signal?.aborted) throw err
+      const isTimeoutOrFormat =
+        (err instanceof ApiError && err.status === 408) ||
+        err instanceof SyntaxError ||
+        !(err instanceof ApiError)
+      if (allowFailover && hasAllowedFallbackAfter(i) && isTimeoutOrFormat) {
+        continue
+      }
+      if (err instanceof ApiError) throw err
+      if (err instanceof SyntaxError) {
+        throw new ApiError('Invalid JSON API response', 502, true)
+      }
+      throw err
+    }
+
+    if (parsed === null || typeof parsed !== 'object') {
+      if (allowFailover && hasAllowedFallbackAfter(i)) {
+        continue
+      }
+      throw new ApiError('Invalid JSON API response', 502, true)
+    }
+
+    markVerifiedApiBase(base)
+    return { response, data: parsed }
   }
 
   throw new ApiError('All API hosts failed', 503)
@@ -749,6 +963,61 @@ function mapToBookmarkFolder(folder: Record<string, unknown>): BookmarkFolder {
   }
 }
 
+const OAUTH_REVOCATION_ERRORS = new Set([
+  'invalid_grant',
+  'invalid_token',
+  'unauthorized_client',
+  'access_denied',
+  'expired_token',
+  'invalid_client'
+])
+
+export interface PollTokenDirective {
+  kind: 'pending' | 'slow_down' | 'rate_limited' | 'transient'
+  retryAfterMs?: number
+}
+
+function parseRetryAfterMs(rawHeader: string | null | undefined): number | undefined {
+  if (!rawHeader) return undefined
+  const trimmed = rawHeader.trim()
+  if (!trimmed) return undefined
+  const numericSeconds = Number(trimmed)
+  if (Number.isFinite(numericSeconds) && numericSeconds >= 0) {
+    return Math.min(60_000, Math.max(1000, Math.round(numericSeconds * 1000)))
+  }
+  const dateMs = Date.parse(trimmed)
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now()
+    return Math.min(60_000, Math.max(1000, delta))
+  }
+  return undefined
+}
+
+function normalizeTokenResponse(
+  data: unknown,
+  options?: { fallbackRefreshToken?: string }
+): TokenResponse {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new ApiError('Malformed token response', 502)
+  }
+  const record = data as Record<string, unknown>
+  const accessToken = typeof record.access_token === 'string' ? record.access_token.trim() : ''
+  const rawExpiresIn = Number(record.expires_in)
+  if (!accessToken || !Number.isFinite(rawExpiresIn) || rawExpiresIn <= 0) {
+    throw new ApiError('Malformed token response', 502)
+  }
+  const rawRefreshToken = typeof record.refresh_token === 'string' ? record.refresh_token.trim() : ''
+  const refreshToken = rawRefreshToken || options?.fallbackRefreshToken || ''
+  if (!refreshToken) {
+    throw new ApiError('Malformed token response', 502)
+  }
+  return {
+    accessToken,
+    refreshToken,
+    expiresIn: rawExpiresIn
+  }
+}
+
 export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
   const body = `grant_type=device_code&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}`
 
@@ -761,20 +1030,56 @@ export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError(`Failed to request device code: ${response.status}`, response.status)
   }
 
-  const data = await response.json()
+  if (isExplicitNonJsonResponse(response)) {
+    discardResponse(response)
+    throw new ApiError('Malformed device code response', 502, true)
+  }
+
+  const verifiedBase = responseLifecycles.get(response)?.base
+  let data: Record<string, unknown>
+  try {
+    data = await readResponseJson<Record<string, unknown>>(response)
+  } catch (err) {
+    if (err instanceof ApiError) throw err
+    throw new ApiError('Malformed device code response', 502, true)
+  }
+
+  const code = typeof data?.code === 'string' ? data.code.trim() : ''
+  const userCode = typeof data?.user_code === 'string' ? data.user_code.trim() : ''
+  const verificationUri = typeof data?.verification_uri === 'string' ? data.verification_uri.trim() : ''
+  const expiresIn = Number(data?.expires_in)
+  const interval = Number(data?.interval)
+
+  if (
+    !code ||
+    !userCode ||
+    !verificationUri ||
+    !Number.isFinite(expiresIn) ||
+    expiresIn <= 0 ||
+    !Number.isFinite(interval) ||
+    interval < 1
+  ) {
+    throw new ApiError('Malformed device code response', 502)
+  }
+
+  if (verifiedBase) markVerifiedApiBase(verifiedBase)
   return {
-    code: data.code,
-    userCode: data.user_code,
-    verificationUri: data.verification_uri,
-    expiresIn: data.expires_in,
-    interval: data.interval
+    code,
+    userCode,
+    verificationUri,
+    expiresIn,
+    interval
   }
 }
 
-export async function pollForToken(deviceCode: string): Promise<TokenResponse | null> {
+export async function pollForToken(
+  deviceCode: string,
+  onDirective?: (directive: PollTokenDirective) => void
+): Promise<TokenResponse | null> {
   const body = `grant_type=device_token&client_id=${CLIENT_ID}&client_secret=${CLIENT_SECRET}&code=${encodeURIComponent(deviceCode)}`
   const response = await fetchApiPath('/oauth2/device', {
     method: 'POST',
@@ -786,21 +1091,43 @@ export async function pollForToken(deviceCode: string): Promise<TokenResponse | 
     isOAuth: true
   })
 
-  if (response.status >= 500 || response.status === 429) {
+  if (response.status === 429) {
+    const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'))
+    discardResponse(response)
+    onDirective?.({ kind: 'rate_limited', retryAfterMs })
     return null
   }
 
+  if (response.status >= 500) {
+    discardResponse(response)
+    onDirective?.({ kind: 'transient' })
+    return null
+  }
+
+  if (response.ok && isExplicitNonJsonResponse(response)) {
+    discardResponse(response)
+    throw new ApiError('Malformed token response', 502, true)
+  }
+
+  const verifiedBase = responseLifecycles.get(response)?.base
   let data: Record<string, unknown> | null = null
   try {
-    data = await response.json()
-  } catch {
+    data = await readResponseJson<Record<string, unknown>>(response)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 408) throw err
     if (!response.ok) {
       throw new ApiError(`Failed to get token: ${response.status}`, response.status)
     }
+    throw new ApiError('Malformed token response', 502, true)
+  }
+
+  if (data?.error === 'authorization_pending') {
+    onDirective?.({ kind: 'pending' })
     return null
   }
 
-  if (data?.error === 'authorization_pending' || data?.error === 'slow_down') {
+  if (data?.error === 'slow_down') {
+    onDirective?.({ kind: 'slow_down' })
     return null
   }
 
@@ -808,11 +1135,9 @@ export async function pollForToken(deviceCode: string): Promise<TokenResponse | 
     throw new ApiError(String(data?.error || 'Failed to get token'), response.status)
   }
 
-  return {
-    accessToken: data.access_token as string,
-    refreshToken: data.refresh_token as string,
-    expiresIn: data.expires_in as number
-  }
+  const normalized = normalizeTokenResponse(data)
+  if (verifiedBase) markVerifiedApiBase(verifiedBase)
+  return normalized
 }
 
 export async function refreshAccessToken(refreshToken: string): Promise<TokenResponse> {
@@ -828,24 +1153,64 @@ export async function refreshAccessToken(refreshToken: string): Promise<TokenRes
   })
 
   if (!response.ok) {
-    throw new ApiError('Failed to refresh token', response.status)
+    if (response.status === 400) {
+      if (isExplicitNonJsonResponse(response)) {
+        discardResponse(response)
+        throw new ApiError('Non-JSON HTTP 400 during token refresh', 400, true, false)
+      }
+      let errBody: Record<string, unknown> | null = null
+      try {
+        errBody = await readResponseJson<Record<string, unknown>>(response)
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 408) throw err
+        throw new ApiError('Non-JSON HTTP 400 during token refresh', 400, true, false)
+      }
+      if (!errBody || typeof errBody !== 'object' || Array.isArray(errBody)) {
+        throw new ApiError('Malformed HTTP 400 during token refresh', 400, true, false)
+      }
+      const oauthError = typeof errBody.error === 'string' ? errBody.error.trim().toLowerCase() : ''
+      const errDesc = typeof errBody.error_description === 'string'
+        ? errBody.error_description
+        : (typeof errBody.message === 'string' ? errBody.message : '')
+      const isRevoked =
+        OAUTH_REVOCATION_ERRORS.has(oauthError) ||
+        /invalid[_\s-]?grant|invalid[_\s-]?token|token.*(?:revok|expir|invalid)/i.test(errDesc)
+      if (isRevoked) {
+        throw new ApiError(oauthError || 'Failed to refresh token', 400, false, true)
+      }
+      throw new ApiError(oauthError || 'HTTP 400 during token refresh', 400, false, false)
+    }
+
+    if (response.status === 401) {
+      const nonJson = isExplicitNonJsonResponse(response)
+      discardResponse(response)
+      if (nonJson) {
+        throw new ApiError('Non-JSON HTTP 401 during token refresh', 401, true, false)
+      }
+      throw new ApiError('Failed to refresh token', 401, false, true)
+    }
+
+    discardResponse(response)
+    throw new ApiError('Failed to refresh token', response.status, false, false)
   }
 
-  const data = await response.json()
-  const accessToken = typeof data?.access_token === 'string' ? data.access_token.trim() : ''
-  if (!accessToken) {
-    throw new ApiError('Malformed token refresh response', 502)
+  if (isExplicitNonJsonResponse(response)) {
+    discardResponse(response)
+    throw new ApiError('Malformed token refresh response', 502, true, false)
   }
-  const rawExpiresIn = Number(data?.expires_in)
-  const expiresIn = Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 3600
-  const nextRefreshToken = typeof data?.refresh_token === 'string' && data.refresh_token.trim()
-    ? data.refresh_token.trim()
-    : refreshToken
-  return {
-    accessToken,
-    refreshToken: nextRefreshToken,
-    expiresIn
+
+  const verifiedBase = responseLifecycles.get(response)?.base
+  let data: unknown
+  try {
+    data = await readResponseJson(response)
+  } catch (err) {
+    if (err instanceof ApiError) throw err
+    throw new ApiError('Malformed token refresh response', 502, true, false)
   }
+
+  const normalized = normalizeTokenResponse(data, { fallbackRefreshToken: refreshToken })
+  if (verifiedBase) markVerifiedApiBase(verifiedBase)
+  return normalized
 }
 
 export const TOKEN_CLOCK_SKEW_MS = 60_000
@@ -884,15 +1249,14 @@ export async function forceRefreshTokens(
     entry.promise = (async () => {
       try {
         const newTokens = await refreshAccessToken(refreshToken)
-        if (!newTokens?.accessToken) {
+        const rawExpiresIn = Number(newTokens?.expiresIn)
+        if (!newTokens?.accessToken || !Number.isFinite(rawExpiresIn) || rawExpiresIn <= 0) {
           throw new ApiError('Malformed token refresh response', 502)
         }
-        const rawExpiresIn = Number(newTokens.expiresIn)
-        const expiresIn = Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 3600
         const updatedTokens: Tokens = {
           access: newTokens.accessToken,
           refresh: newTokens.refreshToken || refreshToken,
-          expiresAt: Date.now() + expiresIn * 1000
+          expiresAt: Date.now() + rawExpiresIn * 1000
         }
         const currentTokens = getTokens()
         if (
@@ -945,6 +1309,21 @@ async function ensureFreshTokens(expectedGeneration?: number): Promise<Tokens> {
   }
 }
 
+function buildAuthHeaders(options: ApiFetchOptions, accessToken: string): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (options.headers) {
+    if (options.headers instanceof Headers) {
+      options.headers.forEach((value, key) => {
+        headers[key] = value
+      })
+    } else if (typeof options.headers === 'object') {
+      Object.assign(headers, options.headers)
+    }
+  }
+  headers['Authorization'] = `Bearer ${accessToken}`
+  return headers
+}
+
 async function authFetch(
   path: string,
   options: ApiFetchOptions = {},
@@ -961,23 +1340,12 @@ async function authFetch(
     throw new ApiError('Auth session invalidated', 401)
   }
   const accessToken = freshTokens.access
-
-  const headers: Record<string, string> = {}
-  if (options.headers) {
-    if (options.headers instanceof Headers) {
-      options.headers.forEach((value, key) => {
-        headers[key] = value
-      })
-    } else if (typeof options.headers === 'object') {
-      Object.assign(headers, options.headers)
-    }
-  }
-  headers['Authorization'] = `Bearer ${accessToken}`
+  const headers = buildAuthHeaders(options, accessToken)
 
   const response = await fetchApiPath(path, { ...options, headers }, timeoutMs)
 
   if (response.status === 401) {
-    cancelResponseBody(response)
+    discardResponse(response)
     if (generation !== getAuthSessionGeneration()) {
       throw new ApiError('Auth session invalidated', 401)
     }
@@ -1011,6 +1379,62 @@ async function authFetch(
   }
 
   return response
+}
+
+async function authFetchJson<T = Record<string, unknown>>(
+  path: string,
+  options: ApiFetchOptions = {},
+  timeoutMs = 20000,
+  isRetry = false,
+  capturedGeneration?: number
+): Promise<ApiJsonResult<T>> {
+  const generation = capturedGeneration ?? getAuthSessionGeneration()
+  if (generation !== getAuthSessionGeneration()) {
+    throw new ApiError('Auth session invalidated', 401)
+  }
+  const freshTokens = await ensureFreshTokens(generation)
+  if (generation !== getAuthSessionGeneration()) {
+    throw new ApiError('Auth session invalidated', 401)
+  }
+  const accessToken = freshTokens.access
+  const headers = buildAuthHeaders(options, accessToken)
+
+  const result = await fetchApiJson<T>(path, { ...options, headers }, timeoutMs)
+
+  if (result.response.status === 401) {
+    if (generation !== getAuthSessionGeneration()) {
+      throw new ApiError('Auth session invalidated', 401)
+    }
+    if (!isRetry && freshTokens.refresh) {
+      const latest = getTokens()
+      if (generation !== getAuthSessionGeneration() || !latest) {
+        throw new ApiError('Auth session invalidated', 401)
+      }
+      if (latest.access && latest.access !== accessToken) {
+        return authFetchJson<T>(path, options, timeoutMs, true, generation)
+      }
+      try {
+        await forceRefreshTokens(latest.refresh || freshTokens.refresh, generation)
+      } catch (err) {
+        if (generation !== getAuthSessionGeneration()) {
+          throw new ApiError('Auth session invalidated', 401)
+        }
+        if (isAuthFailure(err)) {
+          handleAuthError(generation)
+          throw new ApiError('Not authenticated', 401)
+        }
+        throw err
+      }
+      if (generation !== getAuthSessionGeneration()) {
+        throw new ApiError('Auth session invalidated', 401)
+      }
+      return authFetchJson<T>(path, options, timeoutMs, true, generation)
+    }
+    handleAuthError(generation)
+    throw new ApiError('Not authenticated', 401)
+  }
+
+  return result
 }
 
 export interface WatchingItem {
@@ -1120,20 +1544,23 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
   let baseComplete = baseItems !== null
   if (!baseItems) {
     baseItems = await withInflight(baseKey, async (isCurrent) => {
-      const [moviesRes, serialsRes] = await Promise.all([
-        authFetch(`/v1/watching/movies?subscribed=1`),
-        authFetch(`/v1/watching/serials?subscribed=1`)
+      const [moviesResult, serialsResult] = await Promise.all([
+        authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/watching/movies?subscribed=1`),
+        authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/watching/serials?subscribed=1`)
       ])
 
-      if (!moviesRes.ok && !serialsRes.ok) {
-        throw new ApiError('Failed to fetch watching list', moviesRes.status || serialsRes.status || 500)
+      if (!moviesResult.response.ok && !serialsResult.response.ok) {
+        throw new ApiError(
+          'Failed to fetch watching list',
+          moviesResult.response.status || serialsResult.response.status || 500
+        )
       }
 
-      const moviesData = moviesRes.ok ? await moviesRes.json() : { items: [] }
-      const serialsData = serialsRes.ok ? await serialsRes.json() : { items: [] }
+      const moviesData = moviesResult.response.ok && moviesResult.data ? moviesResult.data : { items: [] }
+      const serialsData = serialsResult.response.ok && serialsResult.data ? serialsResult.data : { items: [] }
       const allItems = [...(moviesData.items || []), ...(serialsData.items || [])]
       const result = allItems.map(mapToMovieItem)
-      if (moviesRes.ok && serialsRes.ok && isCurrent()) {
+      if (moviesResult.response.ok && serialsResult.response.ok && isCurrent()) {
         setCache(baseKey, result)
       }
       return result
@@ -1159,13 +1586,12 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`/v1/watching/serials?subscribed=1`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/watching/serials?subscribed=1`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch watching serials', response.status)
     }
 
-    const data = await response.json()
     const items = data.items || []
 
     const result: WatchingItem[] = items.map((item: Record<string, unknown>) => ({
@@ -1188,32 +1614,20 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
 }
 
 export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse> {
-  const cacheKey = createCacheKey(
-    'items',
-    params.type,
-    params.sort,
-    params.page,
-    params.perpage,
-    params.genre,
-    params.country,
-    params.year,
-    params.quality,
-    params.subtitles,
-    params.finished,
-    ...(params.conditions || [])
-  )
+  const query = buildItemsQuery(params)
+  const cacheKey = query ? `items:${query}` : 'items'
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return applyHideAnimeToResponse(cached)
 
   const result = await withInflight(cacheKey, async (isCurrent) => {
-    const query = buildItemsQuery(params)
-    const response = await authFetch(`/v1/items?${query}`)
+    const { response, data } = await authFetchJson<{
+      items: Record<string, unknown>[]
+      pagination: { current: number; total: number; total_items: number; perpage: number }
+    }>(`/v1/items?${query}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch items', response.status)
     }
-
-    const data = await response.json()
 
     const parsed: ItemsResponse = {
       items: data.items.map(mapToMovieItem),
@@ -1239,7 +1653,7 @@ async function getItemsShortcut(
   page: number = 0,
   perpage: number = 20
 ): Promise<ItemsResponse> {
-  const cacheKey = createCacheKey('items', path, type, page, perpage)
+  const cacheKey = `items:${path}:type=${encodeQueryValue(type || '')}&page=${encodeQueryValue(page)}&perpage=${encodeQueryValue(perpage)}`
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return applyHideAnimeToResponse(cached)
 
@@ -1249,13 +1663,14 @@ async function getItemsShortcut(
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
 
-    const response = await authFetch(`/v1/items/${path}?${searchParams}`)
+    const { response, data } = await authFetchJson<{
+      items?: Record<string, unknown>[]
+      pagination?: { current?: number; total?: number; total_items?: number; perpage?: number }
+    }>(`/v1/items/${path}?${searchParams}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError(`Failed to fetch ${path} items`, response.status)
     }
-
-    const data = await response.json()
 
     const parsed: ItemsResponse = {
       items: (data.items || []).map(mapToMovieItem),
@@ -1302,7 +1717,12 @@ export interface SearchParams {
 }
 
 export async function searchItems(params: SearchParams): Promise<ItemsResponse> {
-  const cacheKey = createCacheKey('search', params.q, params.field, params.type, params.page, params.perpage)
+  const keyParts: string[] = [`q=${encodeQueryValue(params.q)}`]
+  if (params.field) keyParts.push(`field=${encodeQueryValue(params.field)}`)
+  if (params.type) keyParts.push(`type=${encodeQueryValue(params.type)}`)
+  if (params.page) keyParts.push(`page=${encodeQueryValue(params.page)}`)
+  if (params.perpage) keyParts.push(`perpage=${encodeQueryValue(params.perpage)}`)
+  const cacheKey = `search:${keyParts.join('&')}`
   const cached = getCached<ItemsResponse>(cacheKey)
   if (cached) return applyHideAnimeToResponse(cached)
 
@@ -1314,13 +1734,14 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
     if (params.page) searchParams.set('page', params.page.toString())
     if (params.perpage) searchParams.set('perpage', params.perpage.toString())
 
-    const response = await authFetch(`/v1/items/search?${searchParams}`)
+    const { response, data } = await authFetchJson<{
+      items?: Record<string, unknown>[]
+      pagination?: { current: number; total: number; total_items: number; perpage: number }
+    }>(`/v1/items/search?${searchParams}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to search items', response.status)
     }
-
-    const data = await response.json()
 
     const parsed: ItemsResponse = {
       items: (data.items || []).map(mapToMovieItem),
@@ -1368,19 +1789,47 @@ export interface DeviceInfo {
   settings: DeviceSettings
 }
 
-export async function getDeviceInfo(): Promise<DeviceInfo> {
+let lastKnownDeviceInfo: { generation: number; info: DeviceInfo } | null = null
+
+export function getCachedDeviceInfo(): DeviceInfo | null {
+  const cached = getCached<DeviceInfo>(createCacheKey('device', 'info'))
+  if (cached) return cached
+  if (lastKnownDeviceInfo && lastKnownDeviceInfo.generation === getAuthSessionGeneration()) {
+    return lastKnownDeviceInfo.info
+  }
+  return null
+}
+
+export async function getDeviceInfo(options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<DeviceInfo> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    throw createAbortError()
+  }
   const cacheKey = createCacheKey('device', 'info')
   const cached = getCached<DeviceInfo>(cacheKey)
   if (cached) return cached
 
-  return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`/v1/device/info`)
+  return withInflight(cacheKey, async (isCurrent, transportSignal) => {
+    const captureGen = getAuthSessionGeneration()
+    const { response, data } = await authFetchJson<{
+      device: {
+        id: number
+        settings?: {
+          support4k?: { value?: number }
+          supportHevc?: { value?: number }
+          supportHdr?: { value?: number }
+          supportSsl?: { value?: number }
+          mixedPlaylist?: { value?: number }
+          serverLocation?: { value?: SelectOption[] }
+          streamingType?: { value?: SelectOption[] }
+        }
+      }
+    }>(`/v1/device/info`, { ...(transportSignal ? { signal: transportSignal } : {}) }, options?.timeoutMs ?? 20000)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch device info', response.status)
     }
 
-    const data = await response.json()
     const device = data.device
 
     const result: DeviceInfo = {
@@ -1397,9 +1846,12 @@ export async function getDeviceInfo(): Promise<DeviceInfo> {
     }
     if (isCurrent()) {
       setCache(cacheKey, result)
+      if (captureGen === getAuthSessionGeneration()) {
+        lastKnownDeviceInfo = { generation: captureGen, info: result }
+      }
     }
     return result
-  })
+  }, { signal })
 }
 
 export interface UpdateSettingsParams {
@@ -1421,10 +1873,36 @@ export async function updateDeviceSettings(deviceId: number, settings: UpdateSet
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to update settings', response.status)
   }
 
-  await response.json()
+  if (response.status === 204) {
+    discardResponse(response)
+  } else if (isExplicitNonJsonResponse(response)) {
+    discardResponse(response)
+    throw new ApiError('Unexpected non-JSON settings response', 502, true)
+  } else if (typeof response.text === 'function') {
+    const rawText = await readResponseText(response)
+    const trimmed = rawText.trim()
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed === null || typeof parsed !== 'object') {
+          throw new ApiError('Invalid settings update response', 502)
+        }
+      } catch (err) {
+        if (err instanceof ApiError) throw err
+        throw new ApiError('Invalid settings update response', 502)
+      }
+    }
+  } else if (typeof response.json === 'function') {
+    await readResponseJson(response)
+  } else {
+    discardResponse(response)
+  }
+
+  lastKnownDeviceInfo = null
   invalidateCache('device:info')
   invalidateCache('media-links:')
   invalidateCache('tv')
@@ -1458,6 +1936,7 @@ export async function registerDevice(): Promise<void> {
     if (!response.ok && import.meta.env.DEV) {
       console.warn('Failed to register device:', response.status)
     }
+    discardResponse(response)
   })
 }
 
@@ -1468,8 +1947,10 @@ export async function unlinkDevice(): Promise<void> {
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to unlink device', response.status)
   }
+  discardResponse(response)
 }
 
 export interface UserSubscription {
@@ -1485,14 +1966,18 @@ export interface User {
 }
 
 export async function getUser(): Promise<User> {
+  const { response, data } = await authFetchJson<{
+    user: {
+      username?: string
+      avatar?: string
+      subscription?: { active?: boolean; end_time?: number; days?: number }
+    }
+  }>(`/v1/user`)
 
-  const response = await authFetch(`/v1/user`)
-
-  if (!response.ok) {
+  if (!response.ok || !data) {
     throw new ApiError('Failed to fetch user', response.status)
   }
 
-  const data = await response.json()
   const user = data.user
 
   const result: User = {
@@ -1556,34 +2041,26 @@ export interface MediaLinks {
 
 /** Full files + subtitles for a media/video id (Kinopub media-links). */
 export async function getMediaLinks(mediaId: number | string, options?: { refresh?: boolean; signal?: AbortSignal }): Promise<MediaLinks> {
-  const signal = options?.signal
-  if (signal?.aborted) {
-    throw createAbortError()
-  }
   const cacheKey = createCacheKey('media-links', mediaId)
-  const fetchLinks = async (): Promise<MediaLinks> => {
-    const response = await authFetch(`/v1/items/media-links?mid=${mediaId}`)
-    if (!response.ok) {
+  const fetchLinks = async (transportSignal?: AbortSignal): Promise<MediaLinks> => {
+    const { response, data } = await authFetchJson<{
+      files?: Record<string, unknown>[]
+      subtitles?: unknown
+    }>(`/v1/items/media-links?mid=${mediaId}`, {
+      ...(transportSignal ? { signal: transportSignal } : {})
+    })
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch media links', response.status)
     }
-    const data = await response.json()
     return {
       files: Array.isArray(data.files) ? data.files.map((f: Record<string, unknown>) => normalizeVideoFile(f)) : [],
       subtitles: normalizeSubtitles(data.subtitles)
     }
   }
-  const sharedPromise = options?.refresh
-    ? withInflight(`${cacheKey}:refresh`, async (isCurrent) => {
-        // Refresh only this video's links after a connection failure. Keep the
-        // catalogue and progress caches warm, and share concurrent refreshes.
-        const result = await fetchLinks()
-        if (isCurrent()) {
-          setCache(cacheKey, result)
-        }
-        return result
-      })
-    : cachedFetch(cacheKey, fetchLinks)
-  return raceWithAbortSignal(sharedPromise, signal)
+  return fetchWithRefresh(cacheKey, fetchLinks, {
+    refresh: options?.refresh,
+    signal: options?.signal
+  })
 }
 
 export async function getItem(id: number): Promise<ItemDetails> {
@@ -1592,13 +2069,12 @@ export async function getItem(id: number): Promise<ItemDetails> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`/v1/items/${id}?nolinks=1`)
+    const { response, data } = await authFetchJson<{ item: Record<string, unknown> }>(`/v1/items/${id}?nolinks=1`)
 
-    if (!response.ok) {
+    if (!response.ok || !data || !data.item || typeof data.item !== 'object') {
       throw new ApiError('Failed to fetch item', response.status)
     }
 
-    const data = await response.json()
     const item = data.item
 
     const parsePersonsFromString = (str: unknown): Person[] => {
@@ -1643,32 +2119,32 @@ export async function getItem(id: number): Promise<ItemDetails> {
       : parsePersonsFromArray(item.actors)
 
     const result: ItemDetails = {
-      id: item.id,
+      id: item.id as number,
       ...(typeof item.sid === 'string' && item.sid.trim() ? { sid: item.sid.trim() } : {}),
       ...(item.imdb !== undefined ? { imdb: item.imdb as number | string | null } : {}),
-      title: item.title,
-      type: item.type,
+      title: (item.title || '') as string,
+      type: (item.type || '') as string,
       ...(typeof item.subtype === 'string' && item.subtype ? { subtype: item.subtype } : {}),
-      year: item.year,
-      plot: item.plot,
-      posters: item.posters,
-      rating: item.rating,
-      imdbRating: item.imdb_rating,
-      kinopoiskRating: item.kinopoisk_rating,
-      ratingPercentage: item.rating_percentage || 0,
+      year: (item.year || 0) as number,
+      plot: (item.plot || '') as string,
+      posters: (item.posters || { small: '', medium: '', big: '' }) as Poster,
+      rating: (item.rating || 0) as number,
+      imdbRating: (item.imdb_rating || 0) as number,
+      kinopoiskRating: (item.kinopoisk_rating || 0) as number,
+      ratingPercentage: (item.rating_percentage as number) || 0,
       quality: Number(item.quality) || 0,
-      views: item.views,
+      views: (item.views || 0) as number,
       directors,
       actors,
       countries: parseCountries(item.countries),
       genres: parseGenres(item.genres),
       videos: Array.isArray(item.videos)
         ? (item.videos as Record<string, unknown>[]).map(normalizeVideoEntry)
-        : item.videos,
+        : (item.videos as Video[] | undefined),
       seasons: Array.isArray(item.seasons)
         ? (item.seasons as Record<string, unknown>[]).map(normalizeSeasonEntry)
-        : item.seasons,
-      duration: item.duration,
+        : (item.seasons as Season[] | undefined),
+      duration: item.duration as ItemDetails['duration'],
       trailer: item.trailer ? (extractTrailerFromRecord({ trailer: item.trailer }) || undefined) : undefined
     }
 
@@ -1747,19 +2223,43 @@ function patchCachedPlaybackProgress(params: MarkTimeParams): void {
 }
 
 /** Refresh user-specific lists once when playback closes, not on every progress ping. */
-export function invalidatePlaybackLists(): void {
+export function invalidatePlaybackLists(itemId?: number): void {
   invalidateCache('watching')
+  invalidateCache('watching_v2')
+  invalidateCache('watching_serials')
   invalidateCache('history')
+  if (typeof itemId === 'number' && itemId > 0) {
+    invalidateCache(createCacheKey('item', 'nolinks', itemId))
+    invalidateCache(createCacheKey('item-meta', itemId))
+  }
+}
+
+function hashOwnerFingerprint(secret: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < secret.length; i++) {
+    hash ^= secret.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+export function getCurrentAuthOwnerTag(): string {
+  const tokens = getTokens()
+  if (!tokens?.refresh) return ''
+  return hashOwnerFingerprint(tokens.refresh)
 }
 
 interface PendingMarkTimeEntry {
   params: MarkTimeParams
   generation: number
+  revision: number
   resolvers: Array<{ resolve: () => void; reject: (err: unknown) => void }>
 }
 
 interface ActiveMarkTimeOp {
   generation: number
+  params: MarkTimeParams
+  revision: number
   controller: AbortController | null
   settleWaiters: () => void
 }
@@ -1767,6 +2267,42 @@ interface ActiveMarkTimeOp {
 const pendingMarkTime = new Map<string, PendingMarkTimeEntry>()
 const activeMarkTimeOps = new Set<ActiveMarkTimeOp>()
 let activeMarkTimeDrainGeneration: number | null = null
+let markTimeRevisionCounter = 0
+let flushPendingInFlight: { generation: number; promise: Promise<void> } | null = null
+
+function markTimeMatchesScope(
+  params: MarkTimeParams,
+  scope: { itemId: number; season?: number; video?: number }
+): boolean {
+  if (params.id !== scope.itemId) return false
+  if (scope.season !== undefined && params.season !== scope.season) return false
+  if (scope.video !== undefined) {
+    const paramVideo = params.video ?? 1
+    if (paramVideo !== scope.video) return false
+  }
+  return true
+}
+
+export function cancelPendingMarkTimeForTarget(scope: {
+  itemId: number
+  season?: number
+  video?: number
+}): void {
+  clearDurablePendingMarkTimeByScope(scope)
+  for (const op of Array.from(activeMarkTimeOps)) {
+    if (!markTimeMatchesScope(op.params, scope)) continue
+    activeMarkTimeOps.delete(op)
+    try { op.controller?.abort() } catch { /* ignore */ }
+    op.settleWaiters()
+  }
+  for (const [key, entry] of Array.from(pendingMarkTime.entries())) {
+    if (!markTimeMatchesScope(entry.params, scope)) continue
+    pendingMarkTime.delete(key)
+    for (const waiter of entry.resolvers) {
+      waiter.resolve()
+    }
+  }
+}
 
 /**
  * Invalidate pending and in-flight markTime operations on logout/account switch.
@@ -1775,7 +2311,10 @@ let activeMarkTimeDrainGeneration: number | null = null
  */
 export function cancelPendingMarkTime(): void {
   bumpAuthSessionGeneration()
+  lastKnownDeviceInfo = null
   activeMarkTimeDrainGeneration = null
+  flushPendingInFlight = null
+  clearAllDurablePendingMarkTimes()
   for (const op of Array.from(activeMarkTimeOps)) {
     activeMarkTimeOps.delete(op)
     try { op.controller?.abort() } catch { /* ignore */ }
@@ -1795,8 +2334,8 @@ async function sendMarkTime(
   params: MarkTimeParams,
   generation: number,
   controller: AbortController | null
-): Promise<void> {
-  if (generation !== getAuthSessionGeneration()) return
+): Promise<boolean> {
+  if (generation !== getAuthSessionGeneration()) return false
   const searchParams = new URLSearchParams()
   searchParams.set('id', params.id.toString())
   searchParams.set('time', params.time.toString())
@@ -1813,10 +2352,16 @@ async function sendMarkTime(
     false,
     generation
   )
-  if (generation !== getAuthSessionGeneration()) return
+  if (generation !== getAuthSessionGeneration()) {
+    discardResponse(response)
+    return false
+  }
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to mark playback time', response.status)
   }
+  discardResponse(response)
+  return true
 }
 
 function nextPendingMarkTimeForGeneration(generation: number): [string, PendingMarkTimeEntry] | null {
@@ -1857,17 +2402,23 @@ async function drainMarkTimeQueue(drainGeneration: number): Promise<void> {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
       const op: ActiveMarkTimeOp = {
         generation: drainGeneration,
+        params: entry.params,
+        revision: entry.revision,
         controller,
         settleWaiters: resolveAll
       }
       activeMarkTimeOps.add(op)
       try {
-        await sendMarkTime(entry.params, entry.generation, controller)
+        const confirmed = await sendMarkTime(entry.params, entry.generation, controller)
+        if (confirmed && entry.generation === getAuthSessionGeneration()) {
+          clearDurablePendingMarkTime(entry.params, entry.revision)
+        }
         resolveAll()
       } catch (err) {
         if (entry.generation !== getAuthSessionGeneration()) {
           resolveAll()
         } else {
+          // Leave durable pending record in storage for retry on resume/next boot.
           rejectAll(err)
         }
       } finally {
@@ -1892,6 +2443,20 @@ export function markTime(params: MarkTimeParams): Promise<void> {
   // Survive a TV power-off: localStorage is sync, the API call may never finish.
   saveLocalPlaybackProgress(params.id, params.time, params.video, params.season)
 
+  const revision = ++markTimeRevisionCounter
+  const ownerTag = getCurrentAuthOwnerTag()
+  if (ownerTag) {
+    saveDurablePendingMarkTime({
+      id: params.id,
+      time: params.time,
+      video: params.video,
+      season: params.season,
+      revision,
+      updatedAt: Date.now(),
+      ownerTag
+    })
+  }
+
   // Serialize and coalesce per (generation, id, season, video) so rapid seeks
   // dispatch only the latest timestamp and sessions never cross-contaminate.
   const key = `${generation}:${params.id}:${params.season ?? ''}:${params.video ?? ''}`
@@ -1899,52 +2464,161 @@ export function markTime(params: MarkTimeParams): Promise<void> {
     const existing = pendingMarkTime.get(key)
     if (existing) {
       existing.params = params
+      existing.revision = revision
       existing.resolvers.push({ resolve, reject })
     } else {
-      pendingMarkTime.set(key, { params, generation, resolvers: [{ resolve, reject }] })
+      pendingMarkTime.set(key, { params, generation, revision, resolvers: [{ resolve, reject }] })
     }
     void drainMarkTimeQueue(generation)
   })
 }
 
+/**
+ * Retry any unconfirmed durable markTime records from a previous interrupted flush
+ * or app hide/close, guarded by auth session ownership and fresher-server comparison.
+ */
+export async function flushPendingMarkTime(): Promise<void> {
+  const generation = getAuthSessionGeneration()
+  const ownerTag = getCurrentAuthOwnerTag()
+  if (!ownerTag) return
+
+  if (flushPendingInFlight && flushPendingInFlight.generation === generation) {
+    return flushPendingInFlight.promise
+  }
+
+  const run = (async () => {
+    const pendingList = getDurablePendingMarkTimes(ownerTag)
+    if (pendingList.length === 0) return
+
+    let deliveredAny = false
+    for (const entry of pendingList) {
+      if (generation !== getAuthSessionGeneration()) return
+      // Skip if this target already has an active/queued markTime in the current drain.
+      const queueKey = `${generation}:${entry.id}:${entry.season ?? ''}:${entry.video ?? ''}`
+      if (pendingMarkTime.has(queueKey)) continue
+      const isActive = Array.from(activeMarkTimeOps).some(op =>
+        op.generation === generation &&
+        op.params.id === entry.id &&
+        op.params.season === entry.season &&
+        (op.params.video ?? 1) === (entry.video ?? 1)
+      )
+      if (isActive) continue
+
+      try {
+        const serverProgress = await getWatchingProgress(
+          entry.id,
+          entry.video,
+          entry.season,
+          { timeoutMs: 4000 }
+        ).catch(() => null)
+        if (generation !== getAuthSessionGeneration()) return
+        if (
+          serverProgress &&
+          (serverProgress.status === 1 || (typeof serverProgress.time === 'number' && serverProgress.time >= entry.time))
+        ) {
+          clearDurablePendingMarkTime(entry, entry.revision)
+          continue
+        }
+
+        const confirmed = await sendMarkTime(
+          {
+            id: entry.id,
+            time: entry.time,
+            video: entry.video,
+            season: entry.season,
+            authGeneration: generation
+          },
+          generation,
+          null
+        )
+        if (confirmed && generation === getAuthSessionGeneration()) {
+          clearDurablePendingMarkTime(entry, entry.revision)
+          deliveredAny = true
+          invalidatePlaybackLists(entry.id)
+        }
+      } catch {
+        // Keep durable record in storage for the next retry opportunity.
+      }
+    }
+
+    if (deliveredAny && generation === getAuthSessionGeneration()) {
+      invalidatePlaybackLists()
+    }
+  })()
+
+  const tracked = { generation, promise: run }
+  flushPendingInFlight = tracked
+  try {
+    await run
+  } finally {
+    if (flushPendingInFlight === tracked) {
+      flushPendingInFlight = null
+    }
+  }
+}
+
+function hasNumericMatch(raw: unknown, expected: number): boolean {
+  if (raw === undefined || raw === null || raw === '') return false
+  const num = Number(raw)
+  return Number.isFinite(num) && num === expected
+}
+
 export async function getWatchingProgress(
   id: number,
   video?: number,
-  season?: number
+  season?: number,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<WatchingProgress | null> {
   const searchParams = new URLSearchParams()
   searchParams.set('id', id.toString())
   if (video !== undefined) searchParams.set('video', video.toString())
   if (season !== undefined) searchParams.set('season', season.toString())
 
-  const response = await authFetch(`/v1/watching?${searchParams}`)
-  if (!response.ok) return null
+  const { response, data } = await authFetchJson<Record<string, unknown>>(
+    `/v1/watching?${searchParams}`,
+    { ...(options?.signal ? { signal: options.signal } : {}) },
+    options?.timeoutMs ?? 20000
+  )
+  if (!response.ok || !data) return null
 
-  const data = await response.json()
-  const item = data?.item ?? data
+  const item = (data.item ?? data) as Record<string, unknown> | null | undefined
   if (!item || typeof item !== 'object') return null
-  const record = item as Record<string, unknown>
+  const record = item
 
-  if (season !== undefined && Array.isArray(record.seasons)) {
-    const seasons = record.seasons as Record<string, unknown>[]
-    const matchedSeason = seasons.find(s => Number(s.number) === season) || seasons[0]
-    if (matchedSeason && Array.isArray(matchedSeason.episodes)) {
-      const episodes = matchedSeason.episodes as Record<string, unknown>[]
-      const matchedEpisode = video !== undefined
-        ? episodes.find(e => Number(e.number) === video)
-        : episodes[0]
-      const fromEpisode = normalizeWatchingProgress(matchedEpisode)
-      if (fromEpisode) return fromEpisode
+  if (Array.isArray(record.seasons)) {
+    if (season === undefined) {
+      return normalizeWatchingProgress(record) || null
     }
+    const seasons = record.seasons as Record<string, unknown>[]
+    const matchedSeason = seasons.find(s => hasNumericMatch(s.number, season))
+    if (!matchedSeason || !Array.isArray(matchedSeason.episodes)) {
+      return null
+    }
+    const episodes = matchedSeason.episodes as Record<string, unknown>[]
+    const matchedEpisode = video !== undefined
+      ? episodes.find(e => hasNumericMatch(e.number, video))
+      : episodes[0]
+    if (!matchedEpisode) return null
+    return normalizeWatchingProgress(matchedEpisode) || null
+  }
+
+  if (season !== undefined) {
+    if (Array.isArray(record.videos)) {
+      return null
+    }
+    const topLevel = normalizeWatchingProgress(record)
+    return topLevel || null
   }
 
   if (Array.isArray(record.videos)) {
     const videos = record.videos as Record<string, unknown>[]
-    const matchedVideo = video !== undefined
-      ? videos.find(v => Number(v.number) === video)
-      : videos[0]
-    const fromVideo = normalizeWatchingProgress(matchedVideo || videos[0])
-    if (fromVideo) return fromVideo
+    if (video !== undefined) {
+      const matchedVideo = videos.find(v => hasNumericMatch(v.number, video))
+      if (!matchedVideo) return null
+      return normalizeWatchingProgress(matchedVideo) || null
+    }
+    const firstVideo = videos[0]
+    return (firstVideo ? normalizeWatchingProgress(firstVideo) : undefined) || null
   }
 
   const topLevel = normalizeWatchingProgress(record)
@@ -1955,6 +2629,7 @@ export interface ToggleWatchedParams {
   id: number
   video?: number
   season?: number
+  status?: number
 }
 
 export async function toggleWatched(params: ToggleWatchedParams): Promise<void> {
@@ -1962,11 +2637,31 @@ export async function toggleWatched(params: ToggleWatchedParams): Promise<void> 
   searchParams.set('id', params.id.toString())
   if (params.video !== undefined) searchParams.set('video', params.video.toString())
   if (params.season !== undefined) searchParams.set('season', params.season.toString())
+  if (params.status !== undefined) searchParams.set('status', params.status.toString())
+
+  // Cancel any queued stale markTime for this target before resetting/toggling status.
+  cancelPendingMarkTimeForTarget({
+    itemId: params.id,
+    season: params.season,
+    video: params.video
+  })
 
   const response = await authFetch(`/v1/watching/toggle?${searchParams}`, { allowFailoverRetry: false })
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to toggle watched status', response.status)
   }
+  discardResponse(response)
+
+  // Clear local progress snapshot so old progress cannot resurrect after resetting watch status.
+  if (params.video !== undefined) {
+    clearPlaybackProgressForVideo(params.id, params.video, params.season)
+  } else if (params.season !== undefined) {
+    clearPlaybackProgressForSeason(params.id, params.season)
+  } else {
+    clearPlaybackProgressForItem(params.id)
+  }
+
   invalidateCache('watching'); invalidateCache('watching_v2')
   invalidateCache('watching_serials')
   invalidateCache('history')
@@ -1989,14 +2684,13 @@ export async function getBookmarkFolders(): Promise<BookmarkFolder[]> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`/v1/bookmarks`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/bookmarks`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       if (import.meta.env.DEV) console.error('Bookmarks API error:', response.status)
       throw new ApiError('Failed to fetch bookmarks', response.status)
     }
 
-    const data = await response.json()
     if (import.meta.env.DEV) console.log('Bookmarks API response:', data)
 
     const items = data.items || []
@@ -2028,13 +2722,15 @@ export async function getBookmarkItems(
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
 
-    const response = await authFetch(`/v1/bookmarks/${folderId}?${searchParams}`)
+    const { response, data } = await authFetchJson<{
+      items?: Record<string, unknown>[]
+      pagination?: { current?: number; total?: number; total_items?: number; perpage?: number }
+    }>(`/v1/bookmarks/${folderId}?${searchParams}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch bookmark items', response.status)
     }
 
-    const data = await response.json()
     const items: MovieItem[] = (data.items || []).map(mapToMovieItem)
     const parsed: ItemsResponse = {
       items,
@@ -2055,22 +2751,24 @@ export async function getBookmarkItems(
 }
 
 export async function createBookmarkFolder(title: string): Promise<BookmarkFolder> {
-  const response = await authFetch(`/v1/bookmarks/create`, {
+  const { response, data } = await authFetchJson<{
+    folder?: { id?: number; title?: string }
+    id?: number
+  }>(`/v1/bookmarks/create`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title }),
     allowFailoverRetry: false
   })
 
-  if (!response.ok) {
+  if (!response.ok || !data) {
     throw new ApiError('Failed to create bookmark folder', response.status)
   }
 
-  const data = await response.json()
   invalidateCache('bookmarks')
 
   return {
-    id: data.folder?.id ?? data.id,
+    id: (data.folder?.id ?? data.id) as number,
     title: data.folder?.title ?? title,
     count: 0,
     created: Date.now() / 1000,
@@ -2079,13 +2777,14 @@ export async function createBookmarkFolder(title: string): Promise<BookmarkFolde
 }
 
 export async function getItemFolders(itemId: number): Promise<BookmarkFolder[]> {
-  const response = await authFetch(`/v1/bookmarks/get-item-folders?item=${itemId}`)
+  const { response, data } = await authFetchJson<{ folders?: Record<string, unknown>[] }>(
+    `/v1/bookmarks/get-item-folders?item=${itemId}`
+  )
 
-  if (!response.ok) {
+  if (!response.ok || !data) {
     throw new ApiError('Failed to fetch item folders', response.status)
   }
 
-  const data = await response.json()
   const folders = data.folders || []
   if (!Array.isArray(folders)) {
     return []
@@ -2103,8 +2802,10 @@ export async function addToBookmark(itemId: number, folderId: number): Promise<v
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to add to bookmark', response.status)
   }
+  discardResponse(response)
 
   invalidateCache('bookmarks')
   invalidateCache(createCacheKey('bookmark', folderId))
@@ -2119,8 +2820,10 @@ export async function removeFromBookmark(itemId: number, folderId: number): Prom
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to remove from bookmark', response.status)
   }
+  discardResponse(response)
 
   invalidateCache('bookmarks')
   invalidateCache(createCacheKey('bookmark', folderId))
@@ -2135,8 +2838,10 @@ export async function deleteBookmarkFolder(folderId: number): Promise<void> {
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to delete bookmark folder', response.status)
   }
+  discardResponse(response)
 
   invalidateCache('bookmarks')
   invalidateCache(createCacheKey('bookmark', folderId))
@@ -2148,13 +2853,11 @@ export async function getSimilarItems(id: number): Promise<MovieItem[]> {
   if (cached) return filterHiddenAnime(cached)
 
   const result = await withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`/v1/items/similar?id=${id}`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/items/similar?id=${id}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch similar items', response.status)
     }
-
-    const data = await response.json()
 
     const parsed: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
@@ -2189,13 +2892,14 @@ export async function getCollections(page = 1, perpage = 40): Promise<Collection
     searchParams.set('page', page.toString())
     searchParams.set('perpage', perpage.toString())
 
-    const response = await authFetch(`/v1/collections?${searchParams}`)
+    const { response, data } = await authFetchJson<{
+      items?: Record<string, unknown>[]
+      pagination?: { current?: number; total?: number; total_items?: number; perpage?: number }
+    }>(`/v1/collections?${searchParams}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch collections', response.status)
     }
-
-    const data = await response.json()
 
     const result: CollectionsResponse = {
       items: (data.items || []).map((item: Record<string, unknown>) => ({
@@ -2225,13 +2929,11 @@ export async function getCollectionItems(id: number): Promise<MovieItem[]> {
   if (cached) return filterHiddenAnime(cached)
 
   const result = await withInflight(cacheKey, async (isCurrent) => {
-    const response = await authFetch(`/v1/collections/view?id=${id}`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/collections/view?id=${id}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch collection items', response.status)
     }
-
-    const data = await response.json()
 
     const parsed: MovieItem[] = (data.items || []).map(mapToMovieItem)
 
@@ -2271,14 +2973,17 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
     searchParams.set('page', page.toString())
     searchParams.set('perpage', Math.min(50, Math.max(1, perpage)).toString())
 
-    const response = await authFetch(`/v1/history?${searchParams}`)
+    const { response, data } = await authFetchJson<{
+      items?: Record<string, unknown>[]
+      history?: Record<string, unknown>[]
+      pagination?: { current?: number; total?: number; total_items?: number; perpage?: number }
+    }>(`/v1/history?${searchParams}`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       if (import.meta.env.DEV) console.error('History API error:', response.status)
       throw new ApiError('Failed to fetch history', response.status)
     }
 
-    const data = await response.json()
     if (import.meta.env.DEV) console.log('History API response:', data)
 
     const items = data.items || data.history || []
@@ -2333,7 +3038,32 @@ export async function getHistory(page = 1, perpage = 50): Promise<HistoryRespons
   })
 }
 
+function findCachedSeasonScopeById(seasonId: number): { itemId: number; season: number } | null {
+  for (const [, item] of getCachedEntriesByPrefix<ItemDetails>('item:nolinks:')) {
+    const matched = item.seasons?.find(s => s.id === seasonId)
+    if (matched) return { itemId: item.id, season: matched.number }
+  }
+  return null
+}
+
+function findCachedMediaScopeById(mediaId: number): { itemId: number; video?: number; season?: number } | null {
+  for (const [, item] of getCachedEntriesByPrefix<ItemDetails>('item:nolinks:')) {
+    if (item.seasons) {
+      for (const s of item.seasons) {
+        const ep = s.episodes.find(e => e.id === mediaId)
+        if (ep) return { itemId: item.id, season: s.number, video: ep.number }
+      }
+    }
+    if (item.videos) {
+      const vid = item.videos.find(v => Number(v.id) === mediaId)
+      if (vid) return { itemId: item.id, video: vid.number || 1 }
+    }
+  }
+  return null
+}
+
 export async function clearHistoryForItem(itemId: number): Promise<void> {
+  cancelPendingMarkTimeForTarget({ itemId })
   const response = await authFetch(`/v1/history/clear-for-item`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2342,44 +3072,81 @@ export async function clearHistoryForItem(itemId: number): Promise<void> {
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to clear history for item', response.status)
   }
+  discardResponse(response)
 
+  clearPlaybackProgressForItem(itemId)
   invalidateCache('history')
+  invalidateCache('watching')
+  invalidateCache('watching_v2')
+  invalidateCache('watching_serials')
+  invalidateCache(createCacheKey('item', 'nolinks', itemId))
+  invalidateCache(createCacheKey('item-meta', itemId))
+  invalidateCache(createCacheKey('item', itemId))
 }
 
-export async function clearHistoryForSeason(seasonId: number): Promise<void> {
+export async function clearHistoryForSeason(
+  seasonId: number,
+  target?: { itemId: number; season: number }
+): Promise<void> {
+  const scope = target ?? findCachedSeasonScopeById(seasonId)
+  if (scope) {
+    cancelPendingMarkTimeForTarget({ itemId: scope.itemId, season: scope.season })
+  }
+
   const response = await authFetch(`/v1/history/clear-for-season?id=${encodeURIComponent(String(seasonId))}`, {
     method: 'POST',
     allowFailoverRetry: false
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to clear history for season', response.status)
   }
+  discardResponse(response)
 
+  if (scope) {
+    clearPlaybackProgressForSeason(scope.itemId, scope.season)
+  }
   invalidateCache('history')
   invalidateCache('watching')
   invalidateCache('watching_v2')
   invalidateCache('watching_serials')
   invalidateCache('item:')
+  invalidateCache('item-meta:')
 }
 
-export async function clearHistoryForMedia(mediaId: number): Promise<void> {
+export async function clearHistoryForMedia(
+  mediaId: number,
+  target?: { itemId: number; video?: number; season?: number }
+): Promise<void> {
+  const scope = target ?? findCachedMediaScopeById(mediaId)
+  if (scope) {
+    cancelPendingMarkTimeForTarget({ itemId: scope.itemId, season: scope.season, video: scope.video })
+  }
+
   const response = await authFetch(`/v1/history/clear-for-media?id=${encodeURIComponent(String(mediaId))}`, {
     method: 'POST',
     allowFailoverRetry: false
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to clear history for media', response.status)
   }
+  discardResponse(response)
 
+  if (scope) {
+    clearPlaybackProgressForVideo(scope.itemId, scope.video, scope.season)
+  }
   invalidateCache('history')
   invalidateCache('watching')
   invalidateCache('watching_v2')
   invalidateCache('watching_serials')
   invalidateCache('item:')
+  invalidateCache('item-meta:')
 }
 
 export async function toggleWatchlist(itemId: number): Promise<void> {
@@ -2389,8 +3156,10 @@ export async function toggleWatchlist(itemId: number): Promise<void> {
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to toggle watchlist', response.status)
   }
+  discardResponse(response)
 
   invalidateCache('watching'); invalidateCache('watching_v2')
   invalidateCache('watching_serials')
@@ -2409,13 +3178,11 @@ export async function isItemInWatchlist(itemId: number): Promise<boolean> {
 
 export async function getGenres(): Promise<Genre[]> {
   return cachedFetch('genres', async () => {
-    const response = await authFetch(`/v1/genres`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/genres`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch genres', response.status)
     }
-
-    const data = await response.json()
 
     return (data.items || []).map((item: Record<string, unknown>) => ({
       id: item.id as number,
@@ -2427,13 +3194,11 @@ export async function getGenres(): Promise<Genre[]> {
 
 export async function getCountries(): Promise<Country[]> {
   return cachedFetch('countries', async () => {
-    const response = await authFetch(`/v1/countries`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/countries`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch countries', response.status)
     }
-
-    const data = await response.json()
 
     return (data.items || []).map((item: Record<string, unknown>) => ({
       id: item.id as number,
@@ -2449,13 +3214,11 @@ export interface ContentType {
 
 export async function getContentTypes(): Promise<ContentType[]> {
   return cachedFetch('types', async () => {
-    const response = await authFetch(`/v1/types`)
+    const { response, data } = await authFetchJson<{ items?: Record<string, unknown>[] }>(`/v1/types`)
 
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch content types', response.status)
     }
-
-    const data = await response.json()
 
     return (data.items || []).map((item: Record<string, unknown>) => ({
       id: (item.id || '') as string,
@@ -2511,19 +3274,17 @@ function extractCurrentTitle(raw: unknown): string | undefined {
 }
 
 export async function getTVChannels(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<TVChannel[]> {
-  const signal = options?.signal
-  if (signal?.aborted) {
-    throw createAbortError()
-  }
+  const fetchChannels = async (transportSignal?: AbortSignal): Promise<TVChannel[]> => {
+    const { response, data } = await authFetchJson<{
+      items?: Record<string, unknown>[]
+      channels?: Record<string, unknown>[]
+    }>(`/v1/tv`, {
+      ...(transportSignal ? { signal: transportSignal } : {})
+    })
 
-  const fetchChannels = async (): Promise<TVChannel[]> => {
-    const response = await authFetch(`/v1/tv`)
-
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch TV channels', response.status)
     }
-
-    const data = await response.json()
 
     return (data.items || data.channels || []).map((item: Record<string, unknown>) => {
       const logos = item.logos as Record<string, unknown> | undefined
@@ -2542,17 +3303,10 @@ export async function getTVChannels(options?: { refresh?: boolean; signal?: Abor
     })
   }
 
-  const sharedPromise = options?.refresh
-    ? withInflight('tv:refresh', async (isCurrent) => {
-        const result = await fetchChannels()
-        if (isCurrent()) {
-          setCache('tv', result)
-        }
-        return result
-      })
-    : cachedFetch('tv', fetchChannels)
-
-  return raceWithAbortSignal(sharedPromise, signal)
+  return fetchWithRefresh('tv', fetchChannels, {
+    refresh: options?.refresh,
+    signal: options?.signal
+  })
 }
 
 export async function refreshTVChannelUrl(channelId: number, signal?: AbortSignal): Promise<string | null> {
@@ -2593,17 +3347,19 @@ function sanitizeCommentText(raw: unknown): string {
 export async function getItemComments(itemId: number): Promise<ItemComment[]> {
   const cacheKey = createCacheKey('comments', itemId)
   return cachedFetch(cacheKey, async () => {
-    const response = await authFetch(`/v1/items/comments?id=${itemId}`)
-    if (!response.ok) {
+    const { response, data } = await authFetchJson<Record<string, unknown> | unknown[]>(
+      `/v1/items/comments?id=${itemId}`
+    )
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch comments', response.status)
     }
-    const data = await response.json()
+    const record = !Array.isArray(data) ? data : null
     const rawList = Array.isArray(data)
       ? data
-      : Array.isArray(data?.comments)
-        ? data.comments
-        : Array.isArray(data?.items)
-          ? data.items
+      : Array.isArray(record?.comments)
+        ? record.comments
+        : Array.isArray(record?.items)
+          ? record.items
           : []
 
     return (rawList as Record<string, unknown>[]).reduce<ItemComment[]>((acc, entry, index) => {
@@ -2647,12 +3403,13 @@ export async function voteItem(itemId: number, like: boolean): Promise<VoteResul
   })
 
   if (!response.ok) {
+    discardResponse(response)
     throw new ApiError('Failed to vote', response.status)
   }
 
   let data: Record<string, unknown> = {}
   try {
-    data = (await response.json()) as Record<string, unknown>
+    data = await readResponseJson<Record<string, unknown>>(response)
   } catch {
     data = {}
   }
@@ -2780,12 +3537,11 @@ export async function getItemTrailer(itemId: number, sid?: string): Promise<Item
   const cacheKey = createCacheKey('trailer', itemId, cleanSid)
   return cachedFetch(cacheKey, async () => {
     const query = cleanSid ? `sid=${encodeURIComponent(cleanSid)}` : `id=${itemId}`
-    const response = await authFetch(`/v1/items/trailer?${query}`)
+    const { response, data } = await authFetchJson<unknown>(`/v1/items/trailer?${query}`)
     if (response.status === 404) return null
-    if (!response.ok) {
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch trailer', response.status)
     }
-    const data = await response.json()
     if (Array.isArray(data)) {
       for (const entry of data) {
         const parsed = extractTrailerFromRecord(entry)
@@ -2804,17 +3560,17 @@ export interface SubtitleLanguageOption {
 
 export async function getSubtitleLanguages(): Promise<SubtitleLanguageOption[]> {
   return cachedFetch('subtitles', async () => {
-    const response = await authFetch('/v1/subtitles')
-    if (!response.ok) {
+    const { response, data } = await authFetchJson<Record<string, unknown> | unknown[]>('/v1/subtitles')
+    if (!response.ok || !data) {
       throw new ApiError('Failed to fetch subtitle languages', response.status)
     }
-    const data = await response.json()
+    const record = !Array.isArray(data) ? data : null
     const rawList = Array.isArray(data)
       ? data
-      : Array.isArray(data?.items)
-        ? data.items
-        : Array.isArray(data?.subtitles)
-          ? data.subtitles
+      : Array.isArray(record?.items)
+        ? record.items
+        : Array.isArray(record?.subtitles)
+          ? record.subtitles
           : []
     return (rawList as Record<string, unknown>[]).reduce<SubtitleLanguageOption[]>((acc, entry) => {
       if (!entry || typeof entry !== 'object') return acc

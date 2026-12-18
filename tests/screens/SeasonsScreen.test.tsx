@@ -10,6 +10,7 @@ vi.mock('../../src/api/kinopub', () => ({
   getItem: vi.fn(),
   toggleWatched: vi.fn(),
   clearHistoryForSeason: vi.fn(),
+  cancelPendingMarkTimeForTarget: vi.fn(),
 }))
 
 vi.mock('../../src/api/tvmaze', async () => {

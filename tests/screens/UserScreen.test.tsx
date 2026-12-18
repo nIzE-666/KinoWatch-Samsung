@@ -240,10 +240,20 @@ describe('UserScreen', () => {
         expect(mockProps.onLogout).toHaveBeenCalledTimes(1)
       })
 
-      // Best-effort behavior: rejection still calls onLogout.
+      // Honest unlink failure (#36): shows Retry unlink + Sign out locally only without silent logout.
       vi.mocked(kinopub.unlinkDevice).mockRejectedValueOnce(new Error('Network offline'))
       fireEvent.keyDown(document, { keyCode: 13 })
       fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 39 })
+      fireEvent.keyDown(document, { keyCode: 13 })
+      await waitFor(() => {
+        expect(screen.getByRole('alert')).toBeDefined()
+        expect(screen.getByText('Retry unlink')).toBeDefined()
+        expect(screen.getByText('Sign out locally only')).toBeDefined()
+      })
+      expect(mockProps.onLogout).toHaveBeenCalledTimes(1)
+
+      // Choosing "Sign out locally only" (index 1) lets the user sign out locally.
       fireEvent.keyDown(document, { keyCode: 39 })
       fireEvent.keyDown(document, { keyCode: 13 })
       await waitFor(() => {

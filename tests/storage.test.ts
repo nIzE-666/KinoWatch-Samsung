@@ -125,8 +125,16 @@ describe('storage', () => {
   })
 
   describe('safe localStorage helpers', () => {
-    it('does not throw when localStorage is unavailable', async () => {
-      const { readStorage, writeStorage, removeStorage, getTokens, saveTokens } = await import('../src/storage')
+    it('does not throw when localStorage is unavailable and uses explicit in-memory token fallback', async () => {
+      const {
+        readStorage,
+        writeStorage,
+        removeStorage,
+        getTokens,
+        saveTokens,
+        clearTokens,
+        isTokenStorageFallbackActive
+      } = await import('../src/storage')
       const original = globalThis.localStorage
       Object.defineProperty(globalThis, 'localStorage', {
         configurable: true,
@@ -137,17 +145,24 @@ describe('storage', () => {
         }
       })
 
-      expect(() => readStorage('kpuppy_tokens')).not.toThrow()
-      expect(readStorage('kpuppy_tokens')).toBeNull()
-      expect(() => writeStorage('kpuppy_tokens', '{}')).not.toThrow()
-      expect(() => removeStorage('kpuppy_tokens')).not.toThrow()
-      expect(() => saveTokens({ access: 'a', refresh: 'r', expiresAt: 1 })).not.toThrow()
-      expect(getTokens()).toBeNull()
-
-      Object.defineProperty(globalThis, 'localStorage', {
-        configurable: true,
-        value: original
-      })
+      try {
+        expect(() => readStorage('kpuppy_tokens')).not.toThrow()
+        expect(readStorage('kpuppy_tokens')).toBeNull()
+        expect(() => writeStorage('kpuppy_tokens', '{}')).not.toThrow()
+        expect(writeStorage('kpuppy_tokens', '{}')).toBe(false)
+        expect(() => removeStorage('kpuppy_tokens')).not.toThrow()
+        expect(saveTokens({ access: 'a', refresh: 'r', expiresAt: 1 })).toBe(false)
+        expect(isTokenStorageFallbackActive()).toBe(true)
+        expect(getTokens()).toEqual({ access: 'a', refresh: 'r', expiresAt: 1 })
+        clearTokens()
+        expect(isTokenStorageFallbackActive()).toBe(false)
+        expect(getTokens()).toBeNull()
+      } finally {
+        Object.defineProperty(globalThis, 'localStorage', {
+          configurable: true,
+          value: original
+        })
+      }
     })
   })
 

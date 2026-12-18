@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
-import { getHistory, clearHistoryForItem, clearHistoryForMedia, HistoryItem, MovieItem } from '../api/kinopub'
+import { getHistory, clearHistoryForItem, clearHistoryForMedia, cancelPendingMarkTimeForTarget, HistoryItem, MovieItem } from '../api/kinopub'
+import { clearPlaybackProgressForVideo, clearPlaybackProgressForItem } from '../storage'
 import { MovieCard } from '../components/MovieCard'
 import { VirtualGrid } from '../components/VirtualGrid'
 import { LoadingState } from '../components/LoadingSpinner'
@@ -245,6 +246,16 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     try {
       if (mode === 'media' && target.mediaId && typeof clearHistoryForMedia === 'function') {
         await clearHistoryForMedia(target.mediaId)
+        if (typeof clearPlaybackProgressForVideo === 'function') {
+          clearPlaybackProgressForVideo(target.id, target.episodeInfo?.episode, target.episodeInfo?.season)
+        }
+        if (typeof cancelPendingMarkTimeForTarget === 'function') {
+          cancelPendingMarkTimeForTarget({
+            itemId: target.id,
+            season: target.episodeInfo?.season,
+            video: target.episodeInfo?.episode
+          })
+        }
         setHubItems(prev => {
           const next = prev.filter(i => i.mediaId !== target.mediaId)
           if (!next.some(i => i.id === target.id)) {
@@ -261,6 +272,12 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         })
       } else {
         await clearHistoryForItem(target.id)
+        if (typeof clearPlaybackProgressForItem === 'function') {
+          clearPlaybackProgressForItem(target.id)
+        }
+        if (typeof cancelPendingMarkTimeForTarget === 'function') {
+          cancelPendingMarkTimeForTarget({ itemId: target.id })
+        }
         setHubItems(prev => prev.filter(i => i.id !== target.id))
         setListItems(prev => prev.filter(i => i.id !== target.id))
         seenIdsRef.current.delete(target.id)

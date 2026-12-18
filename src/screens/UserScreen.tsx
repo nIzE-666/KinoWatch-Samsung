@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'preact/hooks'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
 import { getUser, unlinkDevice, User } from '../api/kinopub'
 import { useKeyboardNavigation } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
@@ -20,41 +20,71 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
   const [unlinking, setUnlinking] = useState(false)
+  const [unlinkFailed, setUnlinkFailed] = useState(false)
+  const unlinkingRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   useEffect(() => {
     async function loadUser() {
       try {
         const userData = await getUser()
-        setUser(userData)
+        if (mountedRef.current) setUser(userData)
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load user:', err)
       } finally {
-        setLoading(false)
+        if (mountedRef.current) setLoading(false)
       }
     }
     loadUser()
   }, [])
 
   const openLogoutConfirm = () => {
+    setUnlinkFailed(false)
     setConfirmFocusIndex(0)
     setShowLogoutConfirm(true)
   }
 
+  const closeLogoutConfirm = useCallback(() => {
+    if (unlinkingRef.current) return
+    setUnlinkFailed(false)
+    setShowLogoutConfirm(false)
+  }, [])
+
+  const handleLocalLogoutOnly = useCallback(() => {
+    if (unlinkingRef.current) return
+    setUnlinkFailed(false)
+    setShowLogoutConfirm(false)
+    onLogout()
+  }, [onLogout])
+
   const handleUnlinkAndLogout = useCallback(async () => {
-    if (unlinking) return
+    if (unlinkingRef.current) return
+    unlinkingRef.current = true
     setUnlinking(true)
     try {
       if (typeof unlinkDevice === 'function') {
         await unlinkDevice()
       }
-    } catch (err) {
-      if (import.meta.env.DEV) console.error('unlinkDevice failed:', err)
-    } finally {
+      if (!mountedRef.current) return
+      unlinkingRef.current = false
       setUnlinking(false)
+      setUnlinkFailed(false)
       setShowLogoutConfirm(false)
       onLogout()
+    } catch (err) {
+      if (import.meta.env.DEV) console.error('unlinkDevice failed:', err)
+      if (!mountedRef.current) return
+      unlinkingRef.current = false
+      setUnlinking(false)
+      setUnlinkFailed(true)
+      setConfirmFocusIndex(0)
     }
-  }, [unlinking, onLogout])
+  }, [onLogout])
 
   const handlers = useMemo(() => {
     if (loading) {
@@ -65,21 +95,36 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
     }
 
     if (showLogoutConfirm) {
+      if (unlinkFailed) {
+        return {
+          onLeft: () => { if (!unlinking) setConfirmFocusIndex(0) },
+          onUp: () => { if (!unlinking) setConfirmFocusIndex(0) },
+          onRight: () => { if (!unlinking) setConfirmFocusIndex(1) },
+          onDown: () => { if (!unlinking) setConfirmFocusIndex(1) },
+          onBack: closeLogoutConfirm,
+          onEnter: () => {
+            if (unlinking) return
+            if (confirmFocusIndex === 0) {
+              void handleUnlinkAndLogout()
+            } else {
+              handleLocalLogoutOnly()
+            }
+          }
+        }
+      }
+
       return {
-        onLeft: () => setConfirmFocusIndex(prev => Math.max(0, prev - 1)),
-        onUp: () => setConfirmFocusIndex(prev => Math.max(0, prev - 1)),
-        onRight: () => setConfirmFocusIndex(prev => Math.min(2, prev + 1)),
-        onDown: () => setConfirmFocusIndex(prev => Math.min(2, prev + 1)),
-        onBack: () => {
-          if (!unlinking) setShowLogoutConfirm(false)
-        },
+        onLeft: () => { if (!unlinking) setConfirmFocusIndex(prev => Math.max(0, prev - 1)) },
+        onUp: () => { if (!unlinking) setConfirmFocusIndex(prev => Math.max(0, prev - 1)) },
+        onRight: () => { if (!unlinking) setConfirmFocusIndex(prev => Math.min(2, prev + 1)) },
+        onDown: () => { if (!unlinking) setConfirmFocusIndex(prev => Math.min(2, prev + 1)) },
+        onBack: closeLogoutConfirm,
         onEnter: () => {
           if (unlinking) return
           if (confirmFocusIndex === 0) {
-            setShowLogoutConfirm(false)
+            closeLogoutConfirm()
           } else if (confirmFocusIndex === 1) {
-            setShowLogoutConfirm(false)
-            onLogout()
+            handleLocalLogoutOnly()
           } else {
             void handleUnlinkAndLogout()
           }
@@ -94,12 +139,24 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
       onDown: () => setFocusedIndex(0),
       onEnter: () => {
         if (focusedIndex === 0) {
+          setUnlinkFailed(false)
           setConfirmFocusIndex(0)
           setShowLogoutConfirm(true)
         }
       }
     }
-  }, [loading, showLogoutConfirm, confirmFocusIndex, unlinking, focusedIndex, onNavigateToMenu, onLogout, handleUnlinkAndLogout])
+  }, [
+    loading,
+    showLogoutConfirm,
+    unlinkFailed,
+    confirmFocusIndex,
+    unlinking,
+    focusedIndex,
+    onNavigateToMenu,
+    closeLogoutConfirm,
+    handleLocalLogoutOnly,
+    handleUnlinkAndLogout
+  ])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -171,40 +228,65 @@ export function UserScreen({ onNavigateToMenu, onLogout, isActive }: UserScreenP
       {showLogoutConfirm && (
         <div class="user-dialog-overlay" role="dialog" aria-modal="true">
           <div class="user-dialog">
-            <h2 class="user-dialog-title">{t.logout}</h2>
-            <p class="user-dialog-message">{t.confirmLogout}</p>
-            <div class="user-dialog-buttons">
-              <button
-                type="button"
-                class={`user-dialog-button ${confirmFocusIndex === 0 ? 'focused' : ''}`}
-                disabled={unlinking}
-                onMouseEnter={() => setConfirmFocusIndex(0)}
-                onClick={() => setShowLogoutConfirm(false)}
-              >
-                {t.cancel}
-              </button>
-              <button
-                type="button"
-                class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 1 ? 'focused' : ''}`}
-                disabled={unlinking}
-                onMouseEnter={() => setConfirmFocusIndex(1)}
-                onClick={() => {
-                  setShowLogoutConfirm(false)
-                  onLogout()
-                }}
-              >
-                {t.logout}
-              </button>
-              <button
-                type="button"
-                class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 2 ? 'focused' : ''}`}
-                disabled={unlinking}
-                onMouseEnter={() => setConfirmFocusIndex(2)}
-                onClick={() => { void handleUnlinkAndLogout() }}
-              >
-                {t.unlinkAndLogout}
-              </button>
-            </div>
+            <h2 class="user-dialog-title">{unlinkFailed ? t.unlinkAndLogout : t.logout}</h2>
+            {unlinkFailed ? (
+              <>
+                <p class="user-dialog-message user-dialog-error" role="alert">{t.unlinkFailedMessage}</p>
+                <div class="user-dialog-buttons">
+                  <button
+                    type="button"
+                    class={`user-dialog-button ${confirmFocusIndex === 0 ? 'focused' : ''}`}
+                    disabled={unlinking}
+                    onMouseEnter={() => { if (!unlinking) setConfirmFocusIndex(0) }}
+                    onClick={() => { void handleUnlinkAndLogout() }}
+                  >
+                    {t.retryUnlink}
+                  </button>
+                  <button
+                    type="button"
+                    class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 1 ? 'focused' : ''}`}
+                    disabled={unlinking}
+                    onMouseEnter={() => { if (!unlinking) setConfirmFocusIndex(1) }}
+                    onClick={handleLocalLogoutOnly}
+                  >
+                    {t.signOutLocallyOnly}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p class="user-dialog-message">{t.confirmLogout}</p>
+                <div class="user-dialog-buttons">
+                  <button
+                    type="button"
+                    class={`user-dialog-button ${confirmFocusIndex === 0 ? 'focused' : ''}`}
+                    disabled={unlinking}
+                    onMouseEnter={() => { if (!unlinking) setConfirmFocusIndex(0) }}
+                    onClick={closeLogoutConfirm}
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="button"
+                    class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 1 ? 'focused' : ''}`}
+                    disabled={unlinking}
+                    onMouseEnter={() => { if (!unlinking) setConfirmFocusIndex(1) }}
+                    onClick={handleLocalLogoutOnly}
+                  >
+                    {t.logout}
+                  </button>
+                  <button
+                    type="button"
+                    class={`user-dialog-button user-dialog-button-danger ${confirmFocusIndex === 2 ? 'focused' : ''}`}
+                    disabled={unlinking}
+                    onMouseEnter={() => { if (!unlinking) setConfirmFocusIndex(2) }}
+                    onClick={() => { void handleUnlinkAndLogout() }}
+                  >
+                    {t.unlinkAndLogout}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

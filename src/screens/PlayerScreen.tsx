@@ -340,11 +340,14 @@ export function PlayerScreen({
     const flushIfHidden = () => {
       if (document.visibilityState === 'hidden') flushTime()
     }
+    const flushOnPageHide = () => {
+      flushTime()
+    }
     document.addEventListener('visibilitychange', flushIfHidden)
-    window.addEventListener('pagehide', flushIfHidden)
+    window.addEventListener('pagehide', flushOnPageHide)
     return () => {
       document.removeEventListener('visibilitychange', flushIfHidden)
-      window.removeEventListener('pagehide', flushIfHidden)
+      window.removeEventListener('pagehide', flushOnPageHide)
     }
   }, [flushTime])
 

@@ -1,6 +1,7 @@
 export type WatchingInfo = {
   status?: number
   time?: number
+  updated?: number
 }
 
 /** Kinopub: -1 not started, 0 in progress, 1 finished */
@@ -28,14 +29,33 @@ export function getResumeTime(
   return time
 }
 
+export interface MergeResumeOptions {
+  localUpdatedAt?: number
+  hasPendingSync?: boolean
+}
+
 /** Prefer the later of Kinopub progress and a local snapshot (power-off safe). */
 export function mergeResumeTime(
   server?: WatchingInfo | null,
   localTime?: number,
-  durationSeconds?: number
+  durationSeconds?: number,
+  options?: MergeResumeOptions
 ): number {
   if (server?.status === WatchingStatus.Watched) return 0
   const serverTime = getResumeTime(server, durationSeconds)
+  // If server carries an explicit update timestamp newer than the local snapshot
+  // and there is no unconfirmed local write pending, trust the newer server state.
+  if (
+    !options?.hasPendingSync &&
+    typeof server?.updated === 'number' &&
+    Number.isFinite(server.updated) &&
+    server.updated > 0 &&
+    typeof options?.localUpdatedAt === 'number' &&
+    Number.isFinite(options.localUpdatedAt) &&
+    server.updated * 1000 > options.localUpdatedAt
+  ) {
+    return serverTime
+  }
   const local = Math.floor(localTime ?? 0)
   if (local <= serverTime) return serverTime
   return getResumeTime({ time: local, status: WatchingStatus.Watching }, durationSeconds)

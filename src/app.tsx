@@ -22,8 +22,8 @@ import { LoadingState } from './components/LoadingSpinner'
 import { getVisibleMenuCount, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
-import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getLocalSettings, saveLocalSettings, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
-import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
+import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getLocalSettings, saveLocalSettings, revokeTrustedCustomApiOrigin, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, flushPendingMarkTime, getCachedDeviceInfo, resetApiBaseState, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
 import { launchNativePlayer, getStreamUrl, getStreamUrlWithType, withHlsAudioIndex, getAvailableQualities } from './webos/player'
@@ -149,6 +149,58 @@ function applyReturnTo(state: AppState, saved: ReturnToState): AppState {
   }
 }
 
+const OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS = 4000
+
+function withOptionalPreflightTimeout<T>(
+  factory: (signal?: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  if (parentSignal?.aborted) return Promise.resolve(fallback)
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  let onParentAbort: (() => void) | null = null
+  if (controller && parentSignal) {
+    onParentAbort = () => controller.abort()
+    parentSignal.addEventListener('abort', onParentAbort)
+  }
+
+  let timer = 0
+  const cleanup = () => {
+    if (timer) {
+      window.clearTimeout(timer)
+      timer = 0
+    }
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener('abort', onParentAbort)
+      onParentAbort = null
+    }
+  }
+
+  const work = Promise.resolve()
+    .then(() => factory(controller ? controller.signal : parentSignal))
+    .catch(() => fallback)
+
+  const timeoutPromise = new Promise<T>(resolve => {
+    timer = window.setTimeout(() => {
+      timer = 0
+      try { controller?.abort() } catch { /* ignore */ }
+      resolve(fallback)
+    }, timeoutMs)
+  })
+
+  return Promise.race([work, timeoutPromise]).then(
+    result => {
+      cleanup()
+      return result
+    },
+    () => {
+      cleanup()
+      return fallback
+    }
+  )
+}
+
 export function App() {
   const { t } = useI18n()
   const tRef = useRef(t)
@@ -188,16 +240,20 @@ export function App() {
   })
   const [initializing, setInitializing] = useState(true)
   const [startupNetworkError, setStartupNetworkError] = useState(false)
+  const [startupErrorFocus, setStartupErrorFocus] = useState(0)
   const initializingRef = useRef(initializing)
   initializingRef.current = initializing
   const startupNetworkErrorRef = useRef(startupNetworkError)
   startupNetworkErrorRef.current = startupNetworkError
+  const startupErrorFocusRef = useRef(startupErrorFocus)
+  startupErrorFocusRef.current = startupErrorFocus
   const stateRef = useRef(state)
   stateRef.current = state
   const playInFlightRef = useRef(false)
   const playRequestIdRef = useRef(0)
   const playCancelRef = useRef<(() => void) | null>(null)
   const selectedQualityRef = useRef<string | undefined>(undefined)
+  const lastMarkTimeRef = useRef<{ promise: Promise<void>; generation: number; itemId: number } | null>(null)
 
   const checkAndRefreshToken = useCallback(async () => {
     setInitializing(true)
@@ -239,13 +295,39 @@ export function App() {
     void checkAndRefreshToken()
   }, [checkAndRefreshToken])
 
+  const handleResetMirrorOnStartupError = useCallback(() => {
+    if (typeof revokeTrustedCustomApiOrigin === 'function') revokeTrustedCustomApiOrigin()
+    saveLocalSettings({ apiBaseUrl: undefined })
+    if (typeof resetApiBaseState === 'function') resetApiBaseState()
+    invalidateCache()
+    setStartupErrorFocus(0)
+    void checkAndRefreshToken()
+  }, [checkAndRefreshToken])
+
+  useEffect(() => {
+    if (startupNetworkError) {
+      setStartupErrorFocus(0)
+    }
+  }, [startupNetworkError])
+
   useEffect(() => {
     const handleStartupErrorKey = (event: KeyboardEvent) => {
       if (!startupNetworkErrorRef.current || initializingRef.current) return
       const key = event.keyCode
-      if (key === KEY_CODES.ENTER) {
+      const hasCustomMirror = Boolean(getLocalSettings().apiBaseUrl)
+      if (hasCustomMirror && (key === KEY_CODES.UP || key === KEY_CODES.LEFT)) {
         event.preventDefault()
-        void checkAndRefreshToken()
+        setStartupErrorFocus(0)
+      } else if (hasCustomMirror && (key === KEY_CODES.DOWN || key === KEY_CODES.RIGHT)) {
+        event.preventDefault()
+        setStartupErrorFocus(1)
+      } else if (key === KEY_CODES.ENTER) {
+        event.preventDefault()
+        if (hasCustomMirror && startupErrorFocusRef.current === 1) {
+          handleResetMirrorOnStartupError()
+        } else {
+          void checkAndRefreshToken()
+        }
       } else if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
         event.preventDefault()
         platformBack()
@@ -253,10 +335,14 @@ export function App() {
     }
     document.addEventListener('keydown', handleStartupErrorKey)
     return () => document.removeEventListener('keydown', handleStartupErrorKey)
-  }, [checkAndRefreshToken])
+  }, [checkAndRefreshToken, handleResetMirrorOnStartupError])
 
   useEffect(() => {
     if (!state.authenticated) return
+
+    if (typeof flushPendingMarkTime === 'function') {
+      void flushPendingMarkTime().catch(() => {})
+    }
 
     registerDevice()
       .catch(err => {
@@ -493,15 +579,29 @@ export function App() {
     if (player?.authGeneration !== undefined && player.authGeneration !== currentGen) return
     const itemId = target ? target.itemId : player?.itemId
     if (!itemId) return
-    markTime({
+    const authGen = player?.authGeneration ?? currentGen
+    const markPromise = markTime({
       id: itemId,
       time: floored,
       video: target ? target.video : (player?.video ?? 1),
       season: target ? target.season : player?.season,
-      authGeneration: player?.authGeneration ?? currentGen
-    }).catch(err => {
-      if (import.meta.env.DEV) console.error('markTime failed:', err)
+      authGeneration: authGen
     })
+    const tracked = { promise: markPromise, generation: authGen, itemId }
+    lastMarkTimeRef.current = tracked
+    void markPromise.then(
+      () => {
+        if (lastMarkTimeRef.current === tracked) {
+          lastMarkTimeRef.current = null
+        }
+      },
+      err => {
+        if (lastMarkTimeRef.current === tracked) {
+          lastMarkTimeRef.current = null
+        }
+        if (import.meta.env.DEV) console.error('markTime failed:', err)
+      }
+    )
   }, [])
 
   const handlePlayerQualityChange = useCallback((quality: string) => {
@@ -514,7 +614,26 @@ export function App() {
 
   const handleClosePlayer = useCallback(() => {
     selectedQualityRef.current = undefined
-    if (stateRef.current.player?.itemId) invalidatePlaybackLists()
+    const closedItemId = stateRef.current.player?.itemId
+    const pendingMark = lastMarkTimeRef.current
+    const currentGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+    if (closedItemId) {
+      if (pendingMark && pendingMark.itemId === closedItemId && pendingMark.generation === currentGen) {
+        // Invalidate affected watching/history/item caches only after final markTime confirms on the server.
+        void pendingMark.promise.then(
+          () => {
+            if (typeof getAuthSessionGeneration !== 'function' || getAuthSessionGeneration() === currentGen) {
+              invalidatePlaybackLists(closedItemId)
+            }
+          },
+          () => {
+            // Keep durable pending record queued for retry without overwriting warm cache with stale server data.
+          }
+        )
+      } else {
+        invalidatePlaybackLists(closedItemId)
+      }
+    }
     setState(prev => ({ ...prev, player: null, playerPreparing: false }))
   }, [])
 
@@ -626,7 +745,11 @@ export function App() {
       }
       resolveOutcome(started)
     }
-    const cancel = () => settle(false)
+    const playAbort = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const cancel = () => {
+      try { playAbort?.abort() } catch { /* ignore */ }
+      settle(false)
+    }
     playCancelRef.current = cancel
 
     if (localSettings.playerType === 'native' && !isTizen()) {
@@ -668,14 +791,14 @@ export function App() {
               ?.id
           : undefined
 
-        let files = item.videos?.[0]?.files
-        let audios = item.videos?.[0]?.audios || []
-        let subtitles = item.videos?.[0]?.subtitles || []
+        let files = !isSeries ? item.videos?.[0]?.files : undefined
+        let audios = !isSeries ? (item.videos?.[0]?.audios || []) : []
+        let subtitles = !isSeries ? (item.videos?.[0]?.subtitles || []) : []
         let title = item.title
-        let videoNumber = item.videos?.[0]?.number || 1
-        let mediaId = item.videos?.[0]?.id
-        let serverWatching = item.videos?.[0]?.watching
-        let durationForResume = item.videos?.[0]?.duration
+        let videoNumber = !isSeries ? (item.videos?.[0]?.number || 1) : (episode ?? 1)
+        let mediaId = !isSeries ? item.videos?.[0]?.id : undefined
+        let serverWatching = !isSeries ? item.videos?.[0]?.watching : undefined
+        let durationForResume = !isSeries ? item.videos?.[0]?.duration : undefined
 
         if (isSeries && season !== undefined && episode !== undefined) {
           const seasonData = item.seasons?.find(s => s.number === season)
@@ -700,22 +823,43 @@ export function App() {
             subtitles = video.subtitles || []
             videoNumber = video.number || 1
             mediaId = video.id
-            serverWatching = video.watching
+            serverWatching = requestedVideo === undefined || video.number === requestedVideo
+              ? video.watching
+              : undefined
             durationForResume = video.duration
             const versionName = (video.title || '').trim()
             if (versionName) title = `${item.title} — ${versionName}`
           }
         }
 
+        const cachedDeviceFallback = typeof getCachedDeviceInfo === 'function'
+          ? getCachedDeviceInfo()
+          : null
+
         const [linksResult, progressResult, deviceResult] = await Promise.all([
           mediaId
-            ? getMediaLinks(mediaId).catch(err => {
+            ? getMediaLinks(mediaId, playAbort ? { signal: playAbort.signal } : undefined).catch(err => {
                 if (import.meta.env.DEV) console.error('getMediaLinks failed:', err)
                 return null
               })
             : Promise.resolve(null),
-          getWatchingProgress(itemId, videoNumber, isSeries ? season : undefined).catch(() => null),
-          getDeviceInfo().catch(() => null)
+          withOptionalPreflightTimeout(
+            signal => getWatchingProgress(
+              itemId,
+              videoNumber,
+              isSeries ? season : undefined,
+              { timeoutMs: OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS, signal }
+            ),
+            OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS,
+            null,
+            playAbort ? playAbort.signal : undefined
+          ),
+          withOptionalPreflightTimeout(
+            signal => getDeviceInfo({ timeoutMs: OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS, signal }),
+            OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS,
+            cachedDeviceFallback,
+            playAbort ? playAbort.signal : undefined
+          )
         ])
         if (!isStillCurrent()) { settle(false); return }
 
@@ -885,6 +1029,9 @@ export function App() {
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
+        if (stateRef.current.authenticated && typeof flushPendingMarkTime === 'function') {
+          void flushPendingMarkTime().catch(() => {})
+        }
         const savedReturnTo = getReturnTo()
         if (savedReturnTo) {
           clearReturnTo()
@@ -1011,17 +1158,31 @@ export function App() {
   }
 
   if (startupNetworkError) {
+    const hasCustomMirror = Boolean(getLocalSettings().apiBaseUrl)
     return (
       <div class="startup-error-screen" role="alert">
         <div class="startup-error-message">{t.startupNetworkError}</div>
         <div class="startup-error-hint">{t.playerRetryOrBack}</div>
-        <button
-          type="button"
-          class="startup-error-retry"
-          onClick={() => { void checkAndRefreshToken() }}
-        >
-          {t.retry}
-        </button>
+        <div class="startup-error-actions">
+          <button
+            type="button"
+            class={`startup-error-retry${startupErrorFocus === 0 ? ' focused' : ''}`}
+            onMouseEnter={() => setStartupErrorFocus(0)}
+            onClick={() => { void checkAndRefreshToken() }}
+          >
+            {t.retry}
+          </button>
+          {hasCustomMirror && (
+            <button
+              type="button"
+              class={`startup-error-reset-mirror${startupErrorFocus === 1 ? ' focused' : ''}`}
+              onMouseEnter={() => setStartupErrorFocus(1)}
+              onClick={handleResetMirrorOnStartupError}
+            >
+              {t.apiMirrorReset}
+            </button>
+          )}
+        </div>
       </div>
     )
   }

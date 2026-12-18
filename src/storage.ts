@@ -5,6 +5,9 @@ const SETTINGS_KEY = 'kpuppy_settings'
 const TRUSTED_API_ORIGIN_KEY = 'kpuppy_trusted_api_origin'
 const RETURN_TO_KEY = 'kpuppy_return_to'
 const CONTENT_TYPES_KEY = 'kpuppy_content_types'
+const PENDING_MARKTIME_KEY = 'kpuppy_pending_marktime'
+const TVMAZE_CACHE_KEY = 'kpuppy_tvmaze_cache'
+const INTRODB_CACHE_KEY = 'kpuppy_introdb_cache'
 
 export interface Tokens {
   access: string
@@ -173,11 +176,13 @@ export function readStorage(key: string): string | null {
   }
 }
 
-export function writeStorage(key: string, value: string): void {
+export function writeStorage(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value)
+    return true
   } catch (err) {
     if (import.meta.env.DEV) console.warn('localStorage write failed:', err)
+    return false
   }
 }
 
@@ -189,13 +194,83 @@ export function removeStorage(key: string): void {
   }
 }
 
+/**
+ * Evict ONLY recoverable non-auth caches on localStorage quota exhaustion.
+ * Never touches auth tokens, settings, trusted custom API origin, or language.
+ */
+function evictRecoverableStorageCaches(excludeKey?: string): boolean {
+  let evicted = false
+  const recoverableKeys = [TVMAZE_CACHE_KEY, INTRODB_CACHE_KEY, CONTENT_TYPES_KEY]
+  for (const key of recoverableKeys) {
+    if (key === excludeKey) continue
+    if (readStorage(key) !== null) {
+      removeStorage(key)
+      evicted = true
+    }
+  }
+
+  // Trim oldest half of local playback progress entries to reclaim quota without wiping all progress.
+  const rawProgress = readStorage(PLAYBACK_PROGRESS_KEY)
+  if (rawProgress) {
+    try {
+      const parsed = JSON.parse(rawProgress) as LocalPlaybackMap
+      if (parsed && typeof parsed === 'object') {
+        const entries = Object.entries(parsed)
+        if (entries.length > 0) {
+          entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+          const keepCount = excludeKey === PLAYBACK_PROGRESS_KEY
+            ? Math.floor(entries.length / 2)
+            : Math.min(10, Math.floor(entries.length / 2))
+          if (keepCount <= 0) {
+            removeStorage(PLAYBACK_PROGRESS_KEY)
+          } else {
+            const trimmed: LocalPlaybackMap = {}
+            for (const [k, v] of entries.slice(0, keepCount)) {
+              trimmed[k] = v
+            }
+            if (!writeStorage(PLAYBACK_PROGRESS_KEY, JSON.stringify(trimmed))) {
+              removeStorage(PLAYBACK_PROGRESS_KEY)
+            }
+          }
+          evicted = true
+        }
+      }
+    } catch {
+      removeStorage(PLAYBACK_PROGRESS_KEY)
+      evicted = true
+    }
+  }
+
+  return evicted
+}
+
+function writeStorageWithRecovery(key: string, value: string, verifyReadBack = false): boolean {
+  const attempt = (): boolean => {
+    if (!writeStorage(key, value)) return false
+    if (!verifyReadBack) return true
+    return readStorage(key) === value
+  }
+  if (attempt()) return true
+  evictRecoverableStorageCaches(key)
+  return attempt()
+}
+
 let cachedSettingsRaw: string | null | undefined = undefined
 let cachedSettingsTizen: boolean | undefined = undefined
 let cachedSettingsValue: LocalSettings | null = null
+let memoryFallbackSettings: LocalSettings | null = null
+let fallbackObservedSettingsRaw: string | null | undefined = undefined
 
 let cachedTokensRaw: string | null | undefined = undefined
 let cachedTokensValue: Tokens | null = null
+let memoryFallbackTokens: Tokens | null = null
+let fallbackObservedTokensRaw: string | null | undefined = undefined
+let tokenStorageFallbackActive = false
 let authSessionGeneration = 0
+
+export function isTokenStorageFallbackActive(): boolean {
+  return tokenStorageFallbackActive
+}
 
 export function getAuthSessionGeneration(): number {
   return authSessionGeneration
@@ -209,6 +284,15 @@ export function bumpAuthSessionGeneration(): number {
 export function getLocalSettings(): LocalSettings {
   const data = readStorage(SETTINGS_KEY)
   const tizen = isTizen()
+  if (memoryFallbackSettings) {
+    const clearedExternally = fallbackObservedSettingsRaw !== null && data === null
+    const updatedExternally = data !== null && data !== fallbackObservedSettingsRaw
+    if (!clearedExternally && !updatedExternally) {
+      return { ...memoryFallbackSettings }
+    }
+    memoryFallbackSettings = null
+    fallbackObservedSettingsRaw = undefined
+  }
   if (data === cachedSettingsRaw && tizen === cachedSettingsTizen && cachedSettingsValue) {
     return { ...cachedSettingsValue }
   }
@@ -230,8 +314,11 @@ export function getLocalSettings(): LocalSettings {
             const cleaned: Record<string, unknown> = { ...parsed }
             delete cleaned.apiBaseUrl
             const cleanedRaw = JSON.stringify(cleaned)
-            writeStorage(SETTINGS_KEY, cleanedRaw)
-            cachedSettingsRaw = cleanedRaw
+            if (writeStorageWithRecovery(SETTINGS_KEY, cleanedRaw)) {
+              cachedSettingsRaw = cleanedRaw
+            } else {
+              cachedSettingsRaw = data
+            }
             cachedSettingsTizen = tizen
             cachedSettingsValue = resolved
             return { ...resolved }
@@ -248,7 +335,7 @@ export function getLocalSettings(): LocalSettings {
   return { ...resolved }
 }
 
-export function saveLocalSettings(settings: Partial<LocalSettings>): void {
+export function saveLocalSettings(settings: Partial<LocalSettings>): boolean {
   const current = getLocalSettings()
   const next: LocalSettings = { ...current, ...settings }
   if ('apiBaseUrl' in settings) {
@@ -273,27 +360,62 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): void {
     }
   }
   const raw = JSON.stringify(next)
-  writeStorage(SETTINGS_KEY, raw)
-  cachedSettingsRaw = raw
-  cachedSettingsTizen = isTizen()
-  cachedSettingsValue = next
+  const persisted = writeStorageWithRecovery(SETTINGS_KEY, raw, true)
+  if (persisted) {
+    memoryFallbackSettings = null
+    fallbackObservedSettingsRaw = undefined
+    cachedSettingsRaw = raw
+    cachedSettingsTizen = isTizen()
+    cachedSettingsValue = next
+  } else {
+    memoryFallbackSettings = { ...next }
+    fallbackObservedSettingsRaw = readStorage(SETTINGS_KEY)
+    cachedSettingsRaw = undefined
+    cachedSettingsValue = null
+  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('kpuppy-settings-changed'))
   }
+  return persisted
 }
 
-export function saveTokens(tokens: Tokens, options?: { newSession?: boolean }): void {
+export function saveTokens(tokens: Tokens, options?: { newSession?: boolean }): boolean {
   if (options?.newSession) {
     bumpAuthSessionGeneration()
   }
   const raw = JSON.stringify(tokens)
-  writeStorage(STORAGE_KEY, raw)
-  cachedTokensRaw = raw
-  cachedTokensValue = { ...tokens }
+  const persisted = writeStorageWithRecovery(STORAGE_KEY, raw, true)
+  if (persisted) {
+    memoryFallbackTokens = null
+    fallbackObservedTokensRaw = undefined
+    tokenStorageFallbackActive = false
+    cachedTokensRaw = raw
+    cachedTokensValue = { ...tokens }
+    return true
+  }
+
+  // Keep an explicit in-memory session fallback when storage remains unwritable
+  // so subsequent getTokens() calls never silently read stale tokens.
+  memoryFallbackTokens = { ...tokens }
+  fallbackObservedTokensRaw = readStorage(STORAGE_KEY)
+  tokenStorageFallbackActive = true
+  cachedTokensRaw = undefined
+  cachedTokensValue = null
+  return false
 }
 
 export function getTokens(): Tokens | null {
   const data = readStorage(STORAGE_KEY)
+  if (tokenStorageFallbackActive && memoryFallbackTokens) {
+    const clearedExternally = fallbackObservedTokensRaw !== null && data === null
+    const updatedExternally = data !== null && data !== fallbackObservedTokensRaw
+    if (!clearedExternally && !updatedExternally) {
+      return { ...memoryFallbackTokens }
+    }
+    memoryFallbackTokens = null
+    fallbackObservedTokensRaw = undefined
+    tokenStorageFallbackActive = false
+  }
   if (data === cachedTokensRaw) {
     return cachedTokensValue ? { ...cachedTokensValue } : null
   }
@@ -318,8 +440,12 @@ export function getTokens(): Tokens | null {
 export function clearTokens(): void {
   bumpAuthSessionGeneration()
   removeStorage(STORAGE_KEY)
+  clearAllDurablePendingMarkTimes()
   cachedTokensRaw = null
   cachedTokensValue = null
+  memoryFallbackTokens = null
+  fallbackObservedTokensRaw = undefined
+  tokenStorageFallbackActive = false
 }
 
 export function isAuthenticated(): boolean {
@@ -468,27 +594,60 @@ export function getSavedAudioPreference(itemId: number): SavedAudioPreference | 
   }
 }
 
+function saveIndexedPreference(
+  prefix: string,
+  indexKey: string,
+  limit: number,
+  readIndex: () => number[],
+  itemId: number,
+  payload: string
+): boolean {
+  const prevIndex = readIndex()
+  const existed = prevIndex.includes(itemId)
+  const nextIndex = prevIndex.filter(id => id !== itemId)
+  nextIndex.push(itemId)
+
+  // Evict oldest entries BEFORE writing the new entry to free quota headroom first.
+  if (nextIndex.length > limit) {
+    const evicted = nextIndex.splice(0, nextIndex.length - limit)
+    for (const oldId of evicted) {
+      removeStorage(`${prefix}${oldId}`)
+    }
+  }
+
+  const itemKey = `${prefix}${itemId}`
+  if (!writeStorageWithRecovery(itemKey, payload)) {
+    return false
+  }
+  if (!writeStorageWithRecovery(indexKey, JSON.stringify(nextIndex))) {
+    // Roll back newly added key if the index update fails so no orphaned key leaks.
+    if (!existed) {
+      removeStorage(itemKey)
+    }
+    return false
+  }
+  return true
+}
+
 export function saveAudioPreference(itemId: number, audio: {
   id: number
   lang?: string
   codec?: string | null
   type?: { title?: string } | null
   author?: { title?: string } | null
-}): void {
+}): boolean {
   const pref: SavedAudioPreference = {
     id: audio.id,
     name: getAudioTrackName(audio)
   }
-  writeStorage(`${AUDIO_PREF_PREFIX}${itemId}`, JSON.stringify(pref))
-  const index = readAudioPrefIndex().filter(id => id !== itemId)
-  index.push(itemId)
-  if (index.length > AUDIO_PREF_LIMIT) {
-    const evicted = index.splice(0, index.length - AUDIO_PREF_LIMIT)
-    for (const oldId of evicted) {
-      removeStorage(`${AUDIO_PREF_PREFIX}${oldId}`)
-    }
-  }
-  writeStorage(AUDIO_PREF_INDEX_KEY, JSON.stringify(index))
+  return saveIndexedPreference(
+    AUDIO_PREF_PREFIX,
+    AUDIO_PREF_INDEX_KEY,
+    AUDIO_PREF_LIMIT,
+    readAudioPrefIndex,
+    itemId,
+    JSON.stringify(pref)
+  )
 }
 
 const PLAYBACK_PROGRESS_KEY = 'kpuppy_playback_progress'
@@ -511,18 +670,21 @@ function readPlaybackProgressMap(): LocalPlaybackMap {
   }
 }
 
-function writePlaybackProgressMap(map: LocalPlaybackMap): void {
+function writePlaybackProgressMap(map: LocalPlaybackMap): boolean {
   const entries = Object.entries(map)
+  if (entries.length === 0) {
+    removeStorage(PLAYBACK_PROGRESS_KEY)
+    return true
+  }
   if (entries.length <= PLAYBACK_PROGRESS_LIMIT) {
-    writeStorage(PLAYBACK_PROGRESS_KEY, JSON.stringify(map))
-    return
+    return writeStorageWithRecovery(PLAYBACK_PROGRESS_KEY, JSON.stringify(map))
   }
   entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt)
   const trimmed: LocalPlaybackMap = {}
   for (const [key, value] of entries.slice(0, PLAYBACK_PROGRESS_LIMIT)) {
     trimmed[key] = value
   }
-  writeStorage(PLAYBACK_PROGRESS_KEY, JSON.stringify(trimmed))
+  return writeStorageWithRecovery(PLAYBACK_PROGRESS_KEY, JSON.stringify(trimmed))
 }
 
 /** Sync snapshot so a power-off still has the last known position. */
@@ -531,12 +693,22 @@ export function saveLocalPlaybackProgress(
   time: number,
   video?: number,
   season?: number
-): void {
+): boolean {
   const seconds = Math.floor(time)
-  if (itemId <= 0 || seconds <= 0) return
+  if (itemId <= 0 || seconds <= 0) return false
   const map = readPlaybackProgressMap()
   map[playbackProgressKey(itemId, video, season)] = { time: seconds, updatedAt: Date.now() }
-  writePlaybackProgressMap(map)
+  return writePlaybackProgressMap(map)
+}
+
+export function getLocalPlaybackProgressEntry(
+  itemId: number,
+  video?: number,
+  season?: number
+): { time: number; updatedAt: number } | null {
+  const entry = readPlaybackProgressMap()[playbackProgressKey(itemId, video, season)]
+  if (!entry || typeof entry.time !== 'number') return null
+  return { time: entry.time, updatedAt: Number(entry.updatedAt) || 0 }
 }
 
 export function getLocalPlaybackProgress(
@@ -544,12 +716,179 @@ export function getLocalPlaybackProgress(
   video?: number,
   season?: number
 ): number {
-  const entry = readPlaybackProgressMap()[playbackProgressKey(itemId, video, season)]
+  const entry = getLocalPlaybackProgressEntry(itemId, video, season)
   return entry?.time ?? 0
+}
+
+export function clearPlaybackProgressForVideo(
+  itemId: number,
+  video?: number,
+  season?: number
+): void {
+  if (itemId <= 0) return
+  const map = readPlaybackProgressMap()
+  const key = playbackProgressKey(itemId, video, season)
+  if (!(key in map)) return
+  delete map[key]
+  writePlaybackProgressMap(map)
+}
+
+export function clearPlaybackProgressForSeason(itemId: number, season: number): void {
+  if (itemId <= 0) return
+  const map = readPlaybackProgressMap()
+  const prefix = `${itemId}:${season}:`
+  let changed = false
+  for (const key of Object.keys(map)) {
+    if (key.startsWith(prefix)) {
+      delete map[key]
+      changed = true
+    }
+  }
+  if (changed) writePlaybackProgressMap(map)
+}
+
+export function clearPlaybackProgressForItem(itemId: number): void {
+  if (itemId <= 0) return
+  const map = readPlaybackProgressMap()
+  const prefix = `${itemId}:`
+  let changed = false
+  for (const key of Object.keys(map)) {
+    if (key.startsWith(prefix)) {
+      delete map[key]
+      changed = true
+    }
+  }
+  if (changed) writePlaybackProgressMap(map)
 }
 
 export function clearAllPlaybackProgress(): void {
   removeStorage(PLAYBACK_PROGRESS_KEY)
+}
+
+const PENDING_MARKTIME_LIMIT = 20
+
+export interface DurablePendingMarkTime {
+  id: number
+  time: number
+  video?: number
+  season?: number
+  revision: number
+  updatedAt: number
+  ownerTag: string
+}
+
+type DurablePendingMarkTimeMap = Record<string, DurablePendingMarkTime>
+
+function readDurablePendingMarkTimeMap(): DurablePendingMarkTimeMap {
+  const data = readStorage(PENDING_MARKTIME_KEY)
+  if (!data) return {}
+  try {
+    const parsed = JSON.parse(data) as DurablePendingMarkTimeMap
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeDurablePendingMarkTimeMap(map: DurablePendingMarkTimeMap): boolean {
+  const entries = Object.entries(map)
+  if (entries.length === 0) {
+    removeStorage(PENDING_MARKTIME_KEY)
+    return true
+  }
+  if (entries.length <= PENDING_MARKTIME_LIMIT) {
+    return writeStorageWithRecovery(PENDING_MARKTIME_KEY, JSON.stringify(map))
+  }
+  entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+  const trimmed: DurablePendingMarkTimeMap = {}
+  for (const [k, v] of entries.slice(0, PENDING_MARKTIME_LIMIT)) {
+    trimmed[k] = v
+  }
+  return writeStorageWithRecovery(PENDING_MARKTIME_KEY, JSON.stringify(trimmed))
+}
+
+export function saveDurablePendingMarkTime(entry: DurablePendingMarkTime): boolean {
+  if (entry.id <= 0 || entry.time <= 0 || !entry.ownerTag) return false
+  const map = readDurablePendingMarkTimeMap()
+  const key = playbackProgressKey(entry.id, entry.video, entry.season)
+  map[key] = entry
+  return writeDurablePendingMarkTimeMap(map)
+}
+
+export function getDurablePendingMarkTimes(ownerTag?: string): DurablePendingMarkTime[] {
+  const map = readDurablePendingMarkTimeMap()
+  const result: DurablePendingMarkTime[] = []
+  for (const entry of Object.values(map)) {
+    if (!entry || typeof entry.id !== 'number' || typeof entry.time !== 'number') continue
+    if (ownerTag !== undefined && entry.ownerTag !== ownerTag) continue
+    result.push(entry)
+  }
+  return result.sort((a, b) => a.updatedAt - b.updatedAt)
+}
+
+export function hasDurablePendingMarkTime(
+  itemId: number,
+  video?: number,
+  season?: number,
+  ownerTag?: string
+): boolean {
+  const map = readDurablePendingMarkTimeMap()
+  const entry = map[playbackProgressKey(itemId, video, season)]
+  if (!entry) return false
+  if (ownerTag !== undefined && entry.ownerTag !== ownerTag) return false
+  return true
+}
+
+export function clearDurablePendingMarkTime(
+  target: { id: number; video?: number; season?: number },
+  confirmedRevision?: number
+): void {
+  const map = readDurablePendingMarkTimeMap()
+  const key = playbackProgressKey(target.id, target.video, target.season)
+  const existing = map[key]
+  if (!existing) return
+  if (confirmedRevision !== undefined && existing.revision > confirmedRevision) {
+    return
+  }
+  delete map[key]
+  writeDurablePendingMarkTimeMap(map)
+}
+
+export function clearDurablePendingMarkTimeByScope(scope: {
+  itemId: number
+  season?: number
+  video?: number
+}): void {
+  const map = readDurablePendingMarkTimeMap()
+  let changed = false
+  if (scope.video !== undefined) {
+    const key = playbackProgressKey(scope.itemId, scope.video, scope.season)
+    if (key in map) {
+      delete map[key]
+      changed = true
+    }
+  } else if (scope.season !== undefined) {
+    const prefix = `${scope.itemId}:${scope.season}:`
+    for (const key of Object.keys(map)) {
+      if (key.startsWith(prefix)) {
+        delete map[key]
+        changed = true
+      }
+    }
+  } else {
+    const prefix = `${scope.itemId}:`
+    for (const key of Object.keys(map)) {
+      if (key.startsWith(prefix)) {
+        delete map[key]
+        changed = true
+      }
+    }
+  }
+  if (changed) writeDurablePendingMarkTimeMap(map)
+}
+
+export function clearAllDurablePendingMarkTimes(): void {
+  removeStorage(PENDING_MARKTIME_KEY)
 }
 
 export function findAudioIndex(
@@ -613,18 +952,16 @@ export function getSavedSubtitlePreference(itemId: number): SavedSubtitlePrefere
   }
 }
 
-export function saveSubtitlePreference(itemId: number, pref: SavedSubtitlePreference): void {
-  if (itemId <= 0) return
-  writeStorage(`${SUBTITLE_PREF_PREFIX}${itemId}`, JSON.stringify(pref))
-  const index = readSubtitlePrefIndex().filter(id => id !== itemId)
-  index.push(itemId)
-  if (index.length > SUBTITLE_PREF_LIMIT) {
-    const evicted = index.splice(0, index.length - SUBTITLE_PREF_LIMIT)
-    for (const oldId of evicted) {
-      removeStorage(`${SUBTITLE_PREF_PREFIX}${oldId}`)
-    }
-  }
-  writeStorage(SUBTITLE_PREF_INDEX_KEY, JSON.stringify(index))
+export function saveSubtitlePreference(itemId: number, pref: SavedSubtitlePreference): boolean {
+  if (itemId <= 0) return false
+  return saveIndexedPreference(
+    SUBTITLE_PREF_PREFIX,
+    SUBTITLE_PREF_INDEX_KEY,
+    SUBTITLE_PREF_LIMIT,
+    readSubtitlePrefIndex,
+    itemId,
+    JSON.stringify(pref)
+  )
 }
 
 function normalizeSubtitleLang(lang?: string): string {
@@ -707,16 +1044,14 @@ export function getSavedDisplayModePreference(itemId: number): DisplayMode | nul
   }
 }
 
-export function saveDisplayModePreference(itemId: number, mode: DisplayMode): void {
-  if (itemId <= 0 || !isDisplayMode(mode)) return
-  writeStorage(`${DISPLAY_MODE_PREF_PREFIX}${itemId}`, JSON.stringify(mode))
-  const index = readDisplayModePrefIndex().filter(id => id !== itemId)
-  index.push(itemId)
-  if (index.length > DISPLAY_MODE_PREF_LIMIT) {
-    const evicted = index.splice(0, index.length - DISPLAY_MODE_PREF_LIMIT)
-    for (const oldId of evicted) {
-      removeStorage(`${DISPLAY_MODE_PREF_PREFIX}${oldId}`)
-    }
-  }
-  writeStorage(DISPLAY_MODE_PREF_INDEX_KEY, JSON.stringify(index))
+export function saveDisplayModePreference(itemId: number, mode: DisplayMode): boolean {
+  if (itemId <= 0 || !isDisplayMode(mode)) return false
+  return saveIndexedPreference(
+    DISPLAY_MODE_PREF_PREFIX,
+    DISPLAY_MODE_PREF_INDEX_KEY,
+    DISPLAY_MODE_PREF_LIMIT,
+    readDisplayModePrefIndex,
+    itemId,
+    JSON.stringify(mode)
+  )
 }

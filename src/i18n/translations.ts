@@ -370,6 +370,11 @@ export interface Translations {
   playerResumeRequired: string
   playerResumeBookmarkPreserved: string
   playerSubtitleTimeout: string
+  settingsSaveFailed: string
+  unlinkFailedMessage: string
+  retryUnlink: string
+  signOutLocallyOnly: string
+  storageQuotaWarning: string
 }
 
 const en: Translations = {
@@ -702,6 +707,11 @@ const en: Translations = {
   playerResumeRequired: 'Playback paused in background. Press OK to resume.',
   playerResumeBookmarkPreserved: 'Saved position ({time}) preserved.',
   playerSubtitleTimeout: 'Subtitle loading timed out. Try again.',
+  settingsSaveFailed: 'Failed to save setting. Please try again.',
+  unlinkFailedMessage: 'Could not confirm device unlink on the server. The device may remain linked.',
+  retryUnlink: 'Retry unlink',
+  signOutLocallyOnly: 'Sign out locally only',
+  storageQuotaWarning: 'Storage is full — session will remain active until restart.',
 }
 
 const ru: Translations = {
@@ -1034,6 +1044,11 @@ const ru: Translations = {
   playerResumeRequired: 'Воспроизведение остановлено в фоне. Нажмите OK для продолжения.',
   playerResumeBookmarkPreserved: 'Сохранённая позиция ({time}) не перезаписана.',
   playerSubtitleTimeout: 'Истекло время загрузки субтитров. Попробуйте снова.',
+  settingsSaveFailed: 'Не удалось сохранить настройку. Попробуйте ещё раз.',
+  unlinkFailedMessage: 'Не удалось подтвердить отвязку устройства на сервере. Устройство может остаться привязанным.',
+  retryUnlink: 'Повторить отвязку',
+  signOutLocallyOnly: 'Выйти только локально',
+  storageQuotaWarning: 'Хранилище заполнено — сессия сохранится только до перезапуска.',
 }
 
 const de: Translations = {
@@ -1366,6 +1381,11 @@ const de: Translations = {
   playerResumeRequired: 'Wiedergabe im Hintergrund pausiert. OK zum Fortsetzen drücken.',
   playerResumeBookmarkPreserved: 'Gespeicherte Position ({time}) bleibt erhalten.',
   playerSubtitleTimeout: 'Zeitüberschreitung beim Laden der Untertitel. Erneut versuchen.',
+  settingsSaveFailed: 'Einstellung konnte nicht gespeichert werden. Bitte erneut versuchen.',
+  unlinkFailedMessage: 'Das Trennen des Geräts konnte auf dem Server nicht bestätigt werden. Das Gerät bleibt möglicherweise verknüpft.',
+  retryUnlink: 'Erneut trennen',
+  signOutLocallyOnly: 'Nur lokal abmelden',
+  storageQuotaWarning: 'Speicher voll — Sitzung bleibt nur bis zum Neustart aktiv.',
 }
 
 const uk: Translations = {
@@ -1698,6 +1718,11 @@ const uk: Translations = {
   playerResumeRequired: 'Відтворення зупинено у фоні. Натисніть OK для продовження.',
   playerResumeBookmarkPreserved: 'Збережену позицію ({time}) не перезаписано.',
   playerSubtitleTimeout: 'Час завантаження субтитрів вичерпано. Спробуйте ще раз.',
+  settingsSaveFailed: 'Не вдалося зберегти налаштування. Спробуйте ще раз.',
+  unlinkFailedMessage: 'Не вдалося підтвердити відвʼязку пристрою на сервері. Пристрій може залишитися привʼязаним.',
+  retryUnlink: 'Повторити відвʼязку',
+  signOutLocallyOnly: 'Вийти лише локально',
+  storageQuotaWarning: 'Сховище заповнено — сесія збережеться лише до перезапуску.',
 }
 
 export const translations: Record<Language, Translations> = { en, ru, uk, de }

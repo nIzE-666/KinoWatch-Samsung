@@ -158,15 +158,37 @@ html, body {
   color: var(--color-text-secondary);
 }
 
-.startup-error-retry {
+.startup-error-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.startup-error-retry,
+.startup-error-reset-mirror {
+  min-width: 280px;
   padding: 16px 36px;
-  border: 2px solid var(--color-primary);
+  border: 2px solid transparent;
   border-radius: var(--radius-sm);
-  background: var(--color-primary);
+  background: #333333;
   color: var(--color-text);
   font-size: 22px;
   font-weight: 600;
   cursor: pointer;
+  margin-bottom: 14px;
+}
+
+.startup-error-retry:last-child,
+.startup-error-reset-mirror:last-child {
+  margin-bottom: 0;
+}
+
+.startup-error-retry.focused,
+.startup-error-reset-mirror.focused,
+.startup-error-retry:hover,
+.startup-error-reset-mirror:hover {
+  border-color: #ffffff;
+  background: var(--color-primary);
 }
 
 .hide-scrollbar {
