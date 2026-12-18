@@ -1,4 +1,33 @@
-export interface SubtitleCue { start: number; end: number; text: string }
+import { readBoundedResponseBytes, ResponseTooLargeError } from '../utils/boundedResponse'
+
+export interface SubtitleCue {
+  start: number
+  end: number
+  text: string
+}
+
+export const MAX_SUBTITLE_BYTES = 4 * 1024 * 1024
+export const MAX_SUBTITLE_CUES = 10000
+
+/** Compact per-array prefix maximum of cue `end` times (avoids extra properties per cue object). */
+const prefixMaxEndCache = new WeakMap<SubtitleCue[], Float64Array>()
+
+function computePrefixMaxEnd(cues: SubtitleCue[]): Float64Array {
+  const prefix = new Float64Array(cues.length)
+  let maxEnd = -Infinity
+  for (let i = 0; i < cues.length; i++) {
+    if (cues[i].end > maxEnd) maxEnd = cues[i].end
+    prefix[i] = maxEnd
+  }
+  prefixMaxEndCache.set(cues, prefix)
+  return prefix
+}
+
+function getPrefixMaxEnd(cues: SubtitleCue[]): Float64Array {
+  const cached = prefixMaxEndCache.get(cues)
+  if (cached && cached.length === cues.length) return cached
+  return computePrefixMaxEnd(cues)
+}
 
 function timestamp(value: string): number {
   const parts = value.replace(',', '.').split(':').map(Number)
@@ -11,6 +40,7 @@ function timestamp(value: string): number {
 export function parseSubtitleCues(text: string): SubtitleCue[] {
   const cues: SubtitleCue[] = []
   for (const block of text.replace(/^\uFEFF/, '').replace(/\r/g, '').split(/\n\s*\n/)) {
+    if (cues.length >= MAX_SUBTITLE_CUES) break
     const lines = block.split('\n')
     const timing = lines.findIndex(line => line.includes('-->'))
     if (timing < 0) continue
@@ -30,11 +60,15 @@ export function parseSubtitleCues(text: string): SubtitleCue[] {
       .join('\n')
     if (Number.isFinite(start) && end > start && body) cues.push({ start, end, text: body })
   }
-  return cues.sort((a, b) => a.start - b.start)
+  cues.sort((a, b) => a.start - b.start)
+  computePrefixMaxEnd(cues)
+  return cues
 }
 
 export function subtitleAt(cues: SubtitleCue[], seconds: number): string {
-  // Binary search to the latest started cue; scan only overlapping nearby cues.
+  if (cues.length === 0) return ''
+  // Binary search to the latest started cue; walk back while any earlier cue
+  // can still overlap `seconds` (bounded by precomputed `prefixMaxEnd`).
   let low = 0
   let high = cues.length
   while (low < high) {
@@ -42,8 +76,10 @@ export function subtitleAt(cues: SubtitleCue[], seconds: number): string {
     if (cues[mid].start <= seconds) low = mid + 1
     else high = mid
   }
+  const prefixMaxEnd = getPrefixMaxEnd(cues)
   const active: string[] = []
-  for (let i = low - 1; i >= 0 && i >= low - 8; i--) {
+  for (let i = low - 1; i >= 0; i--) {
+    if (prefixMaxEnd[i] <= seconds) break
     if (cues[i].end > seconds) active.unshift(cues[i].text)
   }
   return active.join('\n')
@@ -52,21 +88,19 @@ export function subtitleAt(cues: SubtitleCue[], seconds: number): string {
 export async function loadSubtitleCues(url: string, signal: AbortSignal): Promise<SubtitleCue[]> {
   const response = await fetch(url, { signal })
   if (!response.ok) throw new Error('Субтитры недоступны')
-  const contentLength = Number(response.headers?.get?.('content-length'))
-  if (Number.isFinite(contentLength) && contentLength > 4 * 1024 * 1024) {
-    try {
-      if (response.body && typeof response.body.cancel === 'function') {
-        void response.body.cancel().catch(() => {})
-      }
-    } catch { /* ignore */ }
-    throw new Error('Слишком большой файл субтитров')
+  let bytes: Uint8Array
+  try {
+    bytes = await readBoundedResponseBytes(response, MAX_SUBTITLE_BYTES, signal)
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new Error('Слишком большой файл субтитров')
+    }
+    throw err
   }
-  const buffer = await response.arrayBuffer()
-  if (buffer.byteLength > 4 * 1024 * 1024) throw new Error('Слишком большой файл субтитров')
-  let text = new TextDecoder('utf-8').decode(buffer)
+  let text = new TextDecoder('utf-8').decode(bytes)
   if (text.includes('\uFFFD')) {
     try {
-      text = new TextDecoder('windows-1251').decode(buffer)
+      text = new TextDecoder('windows-1251').decode(bytes)
     } catch {
       // Keep UTF-8 decoded text when windows-1251 decoder is unavailable
     }

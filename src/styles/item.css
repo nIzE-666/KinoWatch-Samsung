@@ -819,6 +819,7 @@
 }
 
 .item-folder-dialog {
+  position: relative;
   background: #1a1a1a;
   border-radius: var(--radius-lg);
   padding: 32px;

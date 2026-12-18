@@ -35,6 +35,9 @@ function languageFromNavigator(): Language | null {
 
 /** Sync best-effort: PalmSystem → navigator → English. */
 export function detectSystemLanguage(): Language {
+  if (__KINOWATCH_TIZEN_BUILD__) {
+    return languageFromNavigator() || 'en'
+  }
   return languageFromPalmSystem() || languageFromNavigator() || 'en'
 }
 
@@ -53,7 +56,7 @@ interface LocaleSettingsResponse {
 
 /** Async webOS TV UI language from Settings Service. */
 export async function fetchWebOSUiLanguage(): Promise<Language | null> {
-  if (!isWebOS()) return null
+  if (__KINOWATCH_TIZEN_BUILD__ || !isWebOS()) return null
   try {
     const response = await lunaRequest<LocaleSettingsResponse>(
       'luna://com.webos.settingsservice',

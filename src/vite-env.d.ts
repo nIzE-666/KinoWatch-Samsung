@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 
 declare const __APP_VERSION__: string
+declare const __TV_DIAGNOSTICS_URL__: string
+declare const __KINOWATCH_TIZEN_BUILD__: boolean
 
 interface ImportMetaEnv {
   readonly VITE_CLIENT_SECRET: string

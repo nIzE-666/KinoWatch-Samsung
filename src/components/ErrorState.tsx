@@ -5,6 +5,7 @@ import '../styles/loading.css'
 
 export interface ErrorStateProps {
   message?: string
+  errorCode?: string
   onRetry?: () => void
   retryLabel?: string
   onBack?: () => void
@@ -14,6 +15,7 @@ export interface ErrorStateProps {
 
 export function ErrorState({
   message,
+  errorCode,
   onRetry,
   retryLabel,
   onBack,
@@ -29,8 +31,9 @@ export function ErrorState({
   }, isActive)
 
   return (
-    <div class="error-state">
+    <div class="error-state" role="alert">
       <span class="error-message">{message || t.errorLoading}</span>
+      {errorCode && <span class="error-code">{errorCode}</span>}
       {onRetry && (
         <button
           type="button"

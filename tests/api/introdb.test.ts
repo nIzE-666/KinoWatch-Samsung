@@ -4,7 +4,8 @@ import {
   INTRODB_TIMEOUT_MS,
   clearIntroDbCache,
   fetchIntroDbSegments,
-  findActiveSkipSegment
+  findActiveSkipSegment,
+  flushIntroDbCache
 } from '../../src/api/introdb'
 
 describe('IntroDB direct client', () => {
@@ -134,6 +135,7 @@ describe('IntroDB direct client', () => {
     for (let i = 1; i <= INTRODB_CACHE_MAX_ENTRIES + 5; i++) {
       await fetchIntroDbSegments({ imdbId: 1000000 + i, isMovie: true })
     }
+    flushIntroDbCache()
     const stored = JSON.parse(localStorage.getItem('kpuppy_introdb_cache') || '{}')
     expect(Object.keys(stored)).toHaveLength(INTRODB_CACHE_MAX_ENTRIES)
   })

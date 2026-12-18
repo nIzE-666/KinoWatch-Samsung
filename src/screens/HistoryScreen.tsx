@@ -21,6 +21,7 @@ type HubFocus = 'series' | 'series-all' | 'movies' | 'movies-all'
 
 const HISTORY_PER_PAGE = 50
 const HUB_MAX_PAGES = 4
+const MAX_EMPTY_FILTER_PAGES = 5
 const PREVIEW_ROWS = 2
 /** Wide enough for TV layouts so hub fetch does not restart after measure. */
 const HUB_FETCH_TARGET = PREVIEW_ROWS * 8
@@ -38,6 +39,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const [hubError, setHubError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
+  const [loadMorePaused, setLoadMorePaused] = useState(false)
   const [loadMoreRetryFocused, setLoadMoreRetryFocused] = useState(false)
   const [hubRetryToken, setHubRetryToken] = useState(0)
   const [hubFocus, setHubFocus] = useState<HubFocus>('series')
@@ -175,6 +177,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setLoading(true)
     setListError(null)
     setLoadMoreError(null)
+    setLoadMorePaused(false)
     setLoadMoreRetryFocused(false)
     setListItems([])
     setListPage(0)
@@ -188,6 +191,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
 
     try {
       let page = 1
+      let lastSuccessfulPage = 0
+      let consecutiveEmptyPages = 0
+      let paused = false
       const rawFetched: HistoryItem[] = []
       const collected: HistoryItem[] = []
       let hasMore = true
@@ -196,13 +202,25 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       while (hasMore && collected.length < target) {
         const response = await getHistory(page, HISTORY_PER_PAGE)
         if (listRequestIdRef.current !== requestId) return
+        lastSuccessfulPage = page
         hasMore = page < response.pagination.total
         rawFetched.push(...response.items)
+        let matchedOnPage = 0
         for (const item of response.items) {
           if (mode === 'series' ? !isHistorySeriesType(item.type) : isHistorySeriesType(item.type)) continue
           if (seenIdsRef.current.has(item.id)) continue
           seenIdsRef.current.add(item.id)
           collected.push(item)
+          matchedOnPage += 1
+        }
+        if (matchedOnPage === 0) {
+          consecutiveEmptyPages += 1
+          if (hasMore && consecutiveEmptyPages >= MAX_EMPTY_FILTER_PAGES) {
+            paused = true
+            break
+          }
+        } else {
+          consecutiveEmptyPages = 0
         }
         page += 1
         if (!hasMore) break
@@ -211,8 +229,10 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       if (listRequestIdRef.current !== requestId) return
       listRawItemsRef.current = rawFetched
       setListItems(collected)
-      setListPage(page - 1)
+      setListPage(lastSuccessfulPage)
       setListHasMore(hasMore)
+      setLoadMorePaused(paused)
+      setLoadMoreRetryFocused(collected.length === 0 && hasMore && paused)
       setListError(null)
     } catch (err) {
       if (listRequestIdRef.current !== requestId) return
@@ -301,22 +321,38 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     loadingMoreRef.current = true
     setLoadingMore(true)
     setLoadMoreError(null)
+    setLoadMorePaused(false)
     setLoadMoreRetryFocused(false)
+    let page = listPage + 1
+    let lastSuccessfulPage = listPage
+    let consecutiveEmptyPages = 0
+    let paused = false
+    const appendedRaw: HistoryItem[] = []
+    const appended: HistoryItem[] = []
+    let hasMore = true
     try {
-      let page = listPage + 1
-      const appendedRaw: HistoryItem[] = []
-      const appended: HistoryItem[] = []
-      let hasMore = true
       while (hasMore && appended.length === 0) {
         const response = await getHistory(page, HISTORY_PER_PAGE)
         if (listRequestIdRef.current !== requestId) return
+        lastSuccessfulPage = page
         hasMore = page < response.pagination.total
         appendedRaw.push(...response.items)
+        let matchedOnPage = 0
         for (const item of response.items) {
           if (viewMode === 'series' ? !isHistorySeriesType(item.type) : isHistorySeriesType(item.type)) continue
           if (seenIdsRef.current.has(item.id)) continue
           seenIdsRef.current.add(item.id)
           appended.push(item)
+          matchedOnPage += 1
+        }
+        if (matchedOnPage === 0) {
+          consecutiveEmptyPages += 1
+          if (hasMore && consecutiveEmptyPages >= MAX_EMPTY_FILTER_PAGES) {
+            paused = true
+            break
+          }
+        } else {
+          consecutiveEmptyPages = 0
         }
         page += 1
         if (!hasMore) break
@@ -328,12 +364,20 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       if (appended.length > 0) {
         setListItems(prev => [...prev, ...appended])
       }
-      setListPage(page - 1)
+      setListPage(lastSuccessfulPage)
       setListHasMore(hasMore)
+      setLoadMorePaused(paused)
+      setLoadMoreRetryFocused(listItemsRef.current.length + appended.length === 0 && hasMore && paused)
       setLoadMoreError(null)
     } catch (err) {
       if (listRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load more history:', err)
+      if (lastSuccessfulPage > listPage) {
+        if (appendedRaw.length > 0) {
+          listRawItemsRef.current = [...listRawItemsRef.current, ...appendedRaw]
+        }
+        setListPage(lastSuccessfulPage)
+      }
       setLoadMoreError(t.errorLoading)
     } finally {
       if (listRequestIdRef.current === requestId) {
@@ -353,6 +397,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setLoadingMore(false)
     setListError(null)
     setLoadMoreError(null)
+    setLoadMorePaused(false)
     setLoadMoreRetryFocused(false)
     const returnFocus: HubFocus = viewMode === 'movies'
       ? (moviesPreview.length > 0 ? 'movies' : (moviesShowAll ? 'movies-all' : (seriesPreview.length > 0 ? 'series' : 'series-all')))
@@ -627,7 +672,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const listHandlers = useMemo(() => {
     if (loadMoreRetryFocused) {
       return {
-        onUp: () => setLoadMoreRetryFocused(false),
+        onUp: () => {
+          if (listItems.length > 0) setLoadMoreRetryFocused(false)
+        },
         onLeft: backToHub,
         onBack: backToHub,
         onEnter: () => { void loadMoreList() }
@@ -645,7 +692,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         },
         onLeftEdge: backToHub,
         onBottomEdge: () => {
-          if (loadMoreError && !loadingMore) {
+          if ((loadMoreError || (loadMorePaused && listHasMore)) && !loadingMore) {
             setLoadMoreRetryFocused(true)
           } else if (listHasMore) {
             void loadMoreList()
@@ -658,6 +705,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   }, [
     loadMoreRetryFocused,
     loadMoreError,
+    loadMorePaused,
     loadingMore,
     listItems,
     listPerRow,
@@ -707,17 +755,17 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   )
 
   useEffect(() => {
-    if (viewMode === 'hub' || !listHasMore || loadingMore || loadMoreError) return
+    if (viewMode === 'hub' || !listHasMore || loadingMore || loadMoreError || loadMorePaused) return
     if (historyRecoveringRef.current || pendingHistoryRecoveryRef.current) return
     const remaining = listItems.length - 1 - focusedIndex
     if (remaining <= listPerRow * 2) void loadMoreList()
-  }, [viewMode, listHasMore, loadingMore, loadMoreError, listItems.length, focusedIndex, listPerRow, loadMoreList])
+  }, [viewMode, listHasMore, loadingMore, loadMoreError, loadMorePaused, listItems.length, focusedIndex, listPerRow, loadMoreList])
 
   useLayoutEffect(() => {
     if (loadMoreRetryFocused && loadMoreRetryRef.current) {
       scrollElementIntoContainer(containerRef.current, loadMoreRetryRef.current, 24)
     }
-  }, [loadMoreRetryFocused, loadMoreError])
+  }, [loadMoreRetryFocused, loadMoreError, loadMorePaused])
 
   const seriesPreviewRef = useRef(seriesPreview)
   seriesPreviewRef.current = seriesPreview
@@ -876,7 +924,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           getItemKey={(item) => item.id}
           containerClass={`category-grid ${viewMode === 'series' ? 'history-series-grid' : 'history-movies-grid'}`}
           cardWidth={listCardWidth}
-          emptyMessage={t.errorNoItems}
+          emptyMessage={listHasMore && loadMorePaused ? undefined : t.errorNoItems}
           scrollContainerRef={containerRef}
           scrollToFocused={!loadMoreRetryFocused}
         />
@@ -892,6 +940,19 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
               onClick={() => { void loadMoreList() }}
             >
               {t.retry}
+            </button>
+          </div>
+        )}
+        {!loadMoreError && loadMorePaused && listHasMore && !loadingMore && (
+          <div class="category-load-more-error">
+            <button
+              ref={loadMoreRetryRef}
+              type="button"
+              class={`error-retry-button ${loadMoreRetryFocused ? 'focused' : ''}`}
+              onMouseEnter={() => setLoadMoreRetryFocused(true)}
+              onClick={() => { void loadMoreList() }}
+            >
+              {t.loadMore}
             </button>
           </div>
         )}

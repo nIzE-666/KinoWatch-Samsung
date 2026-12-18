@@ -40,7 +40,10 @@ import {
   cachedFetch,
   withInflight,
   fetchWithRefresh,
-  getCachedEntriesByPrefix
+  getCachedEntriesByPrefix,
+  getInvalidationVersion,
+  beginCacheWrite,
+  setCacheIfCurrent
 } from './cache'
 
 export const DEFAULT_API_BASE_URL = DEFAULT_API_BASES[0]
@@ -1681,10 +1684,23 @@ export interface WatchingResponse {
   items: WatchingItem[]
 }
 
-type ItemCardMeta = Pick<MovieItem, 'imdbRating' | 'kinopoiskRating' | 'ratingPercentage' | 'quality' | 'year'>
+type ItemCardMeta = Pick<
+  MovieItem,
+  'imdbRating' | 'kinopoiskRating' | 'ratingPercentage' | 'quality' | 'year'
+> & Partial<Pick<MovieItem, 'title' | 'type' | 'posters' | 'rating'>> & {
+  imdb?: number | string | null
+}
 
-function itemDetailsToMeta(item: Pick<MovieItem, 'imdbRating' | 'kinopoiskRating' | 'ratingPercentage' | 'quality' | 'year'>): ItemCardMeta {
+function itemDetailsToMeta(
+  item: Pick<MovieItem, 'imdbRating' | 'kinopoiskRating' | 'ratingPercentage' | 'quality' | 'year'> &
+    Partial<Pick<MovieItem, 'title' | 'type' | 'posters' | 'rating'>> & { imdb?: number | string | null }
+): ItemCardMeta {
   return {
+    ...(item.title ? { title: item.title } : {}),
+    ...(item.type ? { type: item.type } : {}),
+    ...(item.posters ? { posters: item.posters } : {}),
+    ...(typeof item.rating === 'number' ? { rating: item.rating } : {}),
+    ...(item.imdb !== undefined ? { imdb: item.imdb } : {}),
     imdbRating: item.imdbRating,
     kinopoiskRating: item.kinopoiskRating,
     ratingPercentage: item.ratingPercentage,
@@ -1693,7 +1709,29 @@ function itemDetailsToMeta(item: Pick<MovieItem, 'imdbRating' | 'kinopoiskRating
   }
 }
 
-export async function fetchItemCardMeta(id: number): Promise<ItemCardMeta | null> {
+function rawItemRecordToMeta(raw: Record<string, unknown>): ItemCardMeta {
+  const posters = raw.posters && typeof raw.posters === 'object'
+    ? (raw.posters as Poster)
+    : undefined
+  return {
+    ...(typeof raw.title === 'string' && raw.title ? { title: raw.title } : {}),
+    ...(typeof raw.type === 'string' && raw.type ? { type: raw.type } : {}),
+    ...(posters ? { posters } : {}),
+    ...(typeof raw.rating === 'number' ? { rating: raw.rating } : {}),
+    ...(raw.imdb !== undefined ? { imdb: raw.imdb as number | string | null } : {}),
+    imdbRating: Number(raw.imdb_rating) || 0,
+    kinopoiskRating: Number(raw.kinopoisk_rating) || 0,
+    ratingPercentage: Number(raw.rating_percentage) || 0,
+    quality: Number(raw.quality) || 0,
+    year: Number(raw.year) || 0
+  }
+}
+
+export async function fetchItemCardMeta(
+  id: number,
+  options?: { signal?: AbortSignal }
+): Promise<ItemCardMeta | null> {
+  if (options?.signal?.aborted) return null
   const metaKey = createCacheKey('item-meta', id)
   const cachedMeta = getCached<ItemCardMeta>(metaKey)
   if (cachedMeta) return cachedMeta
@@ -1706,34 +1744,70 @@ export async function fetchItemCardMeta(id: number): Promise<ItemCardMeta | null
   }
 
   try {
-    const details = await getItem(id)
-    const meta = itemDetailsToMeta(details)
-    setCache(metaKey, meta)
-    return meta
+    const startVersion = getInvalidationVersion()
+    return await withInflight<ItemCardMeta | null>(metaKey, async (isCurrent, transportSignal) => {
+      const rev = beginCacheWrite(metaKey)
+      const { response, data } = await authFetchJson<{ item: Record<string, unknown> }>(
+        `/v1/items/${id}?nolinks=1`,
+        {
+          ...(transportSignal ? { signal: transportSignal } : {}),
+          validateJson: (raw) => isPlainRecord(raw) && isPlainRecord(raw.item)
+        }
+      )
+      if (!response.ok || !data || !data.item || typeof data.item !== 'object') {
+        return null
+      }
+      // Keep only compact card metadata on the cold background path — never cache full
+      // multi-season ItemDetails trees until the user actually opens ItemScreen (#60).
+      const meta = rawItemRecordToMeta(data.item)
+      if (isCurrent() && getInvalidationVersion() === startVersion) {
+        setCacheIfCurrent(metaKey, rev, meta)
+      }
+      return meta
+    }, options?.signal ? { signal: options.signal } : undefined)
   } catch {
     return null
   }
 }
 
-export async function enrichMovieItemsMeta(items: MovieItem[], concurrency = 3): Promise<MovieItem[]> {
+export interface EnrichMetaOptions {
+  signal?: AbortSignal
+  isActive?: () => boolean
+}
+
+export async function enrichMovieItemsMeta(
+  items: MovieItem[],
+  concurrency = 3,
+  options?: EnrichMetaOptions
+): Promise<MovieItem[]> {
   const missing = items.filter(item =>
     item.quality <= 0 || item.year <= 0 || (item.imdbRating <= 0 && item.kinopoiskRating <= 0 && item.ratingPercentage <= 0)
   )
   if (missing.length === 0) return items
+
+  const shouldStop = () => Boolean(options?.signal?.aborted || (options?.isActive && !options.isActive()))
+  if (shouldStop()) return items
 
   const metas: Array<ItemCardMeta | null> = new Array(missing.length)
   const workerCount = Math.min(missing.length, Math.max(1, Math.floor(concurrency)))
   let nextIndex = 0
 
   async function worker(): Promise<void> {
-    while (nextIndex < missing.length) {
+    while (!shouldStop() && nextIndex < missing.length) {
       const index = nextIndex
       nextIndex += 1
-      metas[index] = await fetchItemCardMeta(missing[index].id)
+      const meta = await fetchItemCardMeta(
+        missing[index].id,
+        options?.signal ? { signal: options.signal } : undefined
+      )
+      if (shouldStop()) return
+      metas[index] = meta
     }
   }
 
   await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  if (shouldStop()) return items
+
   const byId = new Map<number, ItemCardMeta>()
   missing.forEach((item, index) => {
     const meta = metas[index]
@@ -1760,6 +1834,7 @@ export interface GetWatchingOptions {
   enrich?: boolean
   /** Maximum parallel item-detail requests used for missing card metadata. */
   concurrency?: number
+  signal?: AbortSignal
 }
 
 export async function getWatching(options: GetWatchingOptions = {}): Promise<MovieItem[]> {
@@ -1802,13 +1877,16 @@ export async function getWatching(options: GetWatchingOptions = {}): Promise<Mov
 
   if (options.enrich === false || baseItems.length === 0) return filterHiddenAnime(baseItems)
 
-  const enriched = await withInflight(enrichedKey, async (isCurrent) => {
-    const result = await enrichMovieItemsMeta(baseItems!, options.concurrency)
+  const enriched = await withInflight(enrichedKey, async (isCurrent, transportSignal) => {
+    const result = await enrichMovieItemsMeta(baseItems!, options.concurrency, {
+      signal: transportSignal,
+      isActive: isCurrent
+    })
     if (baseComplete && isCurrent()) {
       setCache(enrichedKey, result)
     }
     return result
-  })
+  }, options.signal ? { signal: options.signal } : undefined)
   return filterHiddenAnime(enriched)
 }
 
@@ -2438,12 +2516,13 @@ export async function getItem(
     return result
   }
 
+  const startVersion = getInvalidationVersion()
   const item = await fetchWithRefresh<ItemDetails>(cacheKey, fetchItem, {
     refresh: options?.refresh,
     bypassInflight: options?.bypassInflight,
     signal: effectiveSignal
   })
-  if (getCached<ItemDetails>(cacheKey) === item) {
+  if (getInvalidationVersion() === startVersion && getCached<ItemDetails>(cacheKey) === item) {
     setCache(createCacheKey('item-meta', id), itemDetailsToMeta(item))
   }
   return item
@@ -4245,6 +4324,8 @@ function extractTrailerFromRecord(raw: unknown): ItemTrailer | null {
   }
 }
 
+export const TRAILER_NEGATIVE_CACHE_TTL_MS = 60 * 1000
+
 export async function getItemTrailer(itemId: number, sid?: string): Promise<ItemTrailer | null> {
   const cleanSid = typeof sid === 'string' && sid.trim() ? sid.trim() : undefined
   const cacheKey = createCacheKey('trailer', itemId, cleanSid)
@@ -4263,7 +4344,7 @@ export async function getItemTrailer(itemId: number, sid?: string): Promise<Item
       return null
     }
     return extractTrailerFromRecord(data)
-  })
+  }, undefined, { negativeTtl: TRAILER_NEGATIVE_CACHE_TTL_MS })
 }
 
 export interface SubtitleLanguageOption {

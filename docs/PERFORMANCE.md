@@ -369,6 +369,84 @@ Samsung fork VOD Upgrades A/B/C + Audit 1 & Audit 2 bugfix pass
   and `0` `type="module"`). Real-TV verification on UE43TU7090UXRU pending next
   device session.
 
+Samsung fork Audit Wave 3 — P2 Memory (10 MB JS Heap), CPU, DOM Virtualization,
+Media Buffers & Bundle Hygiene (**#53–#70**, **2026-12-18**, PC-verified):
+- Player CPU & DOM windowing (#53–#58): lazy-initialized `activeEngine` in
+  `SamsungPlayerScreen`, deferred choice/toolbar list computation to open
+  panels, skipped hidden-overlay `currentTime` state churn, and windowed long
+  episode/channel lists (`±15` items around focus with spacers); added
+  horizontal card windowing with exact-width spacers in `MovieRow` /
+  `EpisodeRow` and vertical shelf windowing in `MainScreen` / `SeasonsScreen`;
+  windowed the 4-column `LiveTVScreen` channel grid using `PosterImage` shared
+  `IntersectionObserver` and per-card `(channelId, logoUrl)` failure state;
+  fixed `VirtualGrid` local-coordinate offsets, disjoint focused-row +
+  viewport bands (preventing `[0..630)` materialization on jump to index 600),
+  and single scroll-owner compensation; restored `memo` stability across D-pad
+  steps in `SeasonsScreen` and `NewEpisodesScreen`; deduplicated `playerType`
+  persistence, suppressed no-op `saveLocalSettings` writes/events, and
+  cancelled both nested `requestAnimationFrame` handles in `SideMenu`.
+- Cache, enrichment & external APIs (#59, #60, #64–#66): added explicit
+  `getCacheEntry` hit/miss lookup with 60 s negative TTL for missing trailers
+  (`404`) and a 2 MiB soft approximate-weight LRU cap (`estimateCacheWeight`,
+  no `JSON.stringify`); made `enrichMovieItemsMeta` cancellable on unmount
+  without aborting shared inflight requests and stored compact card metadata
+  guarded by `invalidationVersion`; bounded `CollectionsScreen` A–Z / shuffle
+  scans to 5 pages/batch with progress, cancellation, and `VirtualGrid`
+  virtualization, and bounded `HistoryScreen` consecutive empty-filtered pages
+  (5 pages/batch) with a focusable `Load more` continuation; stream-capped
+  TVMaze (`128 KiB` lookup / `1.5 MiB` episodes) and IntroDB (`128 KiB`)
+  responses via `readBoundedJson`, debounced/coalesced `localStorage` flushes
+  with quota-error oldest-entry eviction, and switched TVMaze `"today"` /
+  `daysUntil` / `displayDate` math to local TV calendar dates with
+  `visibilitychange` + local-midnight refreshes.
+- Media buffers, subtitles, images, dialogs, errors & bundle hygiene
+  (#61–#63, #67–#70):
+  - Recalibrated `hls.js` buffers (`src/player/mseHls.ts`) using `hls.js`'s
+    `Math.min(maxMaxBufferLength, Math.max(maxBufferLength, 8 * maxBufferSize / bitrate))`
+    forward-buffer formula so high-bitrate streams stay bounded on Tizen 5.5:
+    - **VOD (`createTizenVodHls`)**: `maxBufferLength: 10`,
+      `maxMaxBufferLength: 18`, `maxBufferSize: 10 MB`, `backBufferLength: 6`
+      (at 20 Mbps / 2.5 MB/s: `max(10, 4) = 10 s` = `25 MB` forward + `15 MB`
+      back vs previous `37.5 MB` forward + `25 MB` back = `-36%`; at 8 Mbps:
+      `10 MB` forward + `6 MB` back vs `35 MB` = `-54%`; at 4 Mbps: capped at
+      `18 s` = `9 MB` forward + `3 MB` back).
+    - **Live (`createTizenLiveHls` & `createLiveHls`)**: `maxBufferLength: 6`,
+      `maxMaxBufferLength: 12`, `maxBufferSize: 8 MB`, `backBufferLength: 4`
+      (at 20 Mbps: `max(6, 3.2) = 6 s` = `15 MB` forward + `10 MB` back vs
+      previous `37.5 MB` forward + `37.5 MB` back = `-67%`; at 6 Mbps: `8 MB`
+      forward + `3 MB` back).
+  - Enforced incremental 4 MiB streaming byte cap (`readBoundedResponseBytes`)
+    and 10,000-cue cap for SRT/VTT parsing, aborted/revoked stale & evicted
+    VTT Blob Object URLs (`MAX_VTT_CACHE_ENTRIES = 8`) in `PlayerScreen`, and
+    replaced the fixed 8-cue overlap lookback with a compact `WeakMap`
+    `Float64Array` `prefixMaxEnd` index in `subtitleCues.ts`.
+  - Unified `PosterImage` `error` and `stall` retries with a global
+    `MAX_CONCURRENT_RETRIES = 4` queue, jittered exponential backoff, zero
+    synchronous `offsetWidth` reflows, and signed-URL preservation, plus
+    right-sized HTML `<video poster>` (`medium || small || big`); all 4 canvas
+    banner stages in `useDecodedImage.ts` / `MainScreen.tsx` / `ItemScreen.tsx`
+    remain untouched.
+  - Fixed long-dialog scroll geometry (`position: relative` +
+    `getBoundingClientRect`), added TV ARIA roles/labels/states + deferred rAF
+    opener focus restore without double `OK`, added `menuNavNonce` + item/route
+    identity to `ErrorBoundary` `resetKey` with sanitized `ERR_*` display, and
+    stripped `.remote-debug` CSS/JS (`0` occurrences) and unreachable webOS
+    branches (`launchNativePlayer`, `webos/service`, `PalmSystem`,
+    `PlayerScreen` webOS MSE/HLS diag) via `__KINOWATCH_TIZEN_BUILD__` while
+    keeping single IIFE, `hls.light.mjs`, all 4 locales, and all visible
+    metadata intact.
+- Production bundle comparison vs Wave 2 base (`4ed5028`: `882 312 B` raw /
+  `259 392 B` gzip): Wave 3 (`#53–#70`) production bundle is **904 883 B**
+  (`904.88 kB`) raw / **267 230 B** (`267.23 kB`) gzip (`+22.57 kB` raw /
+  `+7.84 kB` gzip net after adding Wave 3 DOM virtualization, streaming caps,
+  and accessibility while `#70` trimmed ~14.5 kB raw / ~4.4 kB gzip of dev
+  `.remote-debug` styles and dead webOS player/service branches; `0`
+  `.remote-debug`, `0` `webos`, `0` `aspect-ratio`, `0` flexbox `gap:`,
+  `0` `:has(`, `0` `inset:`, `0` `overflow-wrap: anywhere`, ES2019 AST
+  verified `0` errors). Automated PC baseline: **1093 passing tests** across
+  **85 test files** (`tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint`
+  0 errors and 0 `flexbox-gap` warnings).
+
 ## 1. Product and platform constraints
 
 KPuppy targets LG webOS TVs and an old browser engine (`browserslist` is
@@ -553,8 +631,10 @@ based on likely TV impact.
    and remote-navigable Retry on error, with request-generation guards across
    `SearchScreen`, `CategoryScreen`, `BookmarksScreen`, `CollectionsScreen`,
    `HistoryScreen`, and `LiveTVScreen`.
-3. **All home rows and cards stay mounted.** Measure DOM count, image requests,
-   and focus-navigation cost before adding vertical/horizontal windowing.
+3. ~~**All home rows and cards stay mounted.**~~ *(Implemented 2026-12-18, Wave 3 #54)*
+   `MovieRow` and `EpisodeRow` now window horizontal cards with exact-width
+   spacers, and `MainScreen` / `SeasonsScreen` window vertical shelves around
+   focus/scroll while holding measured height placeholders for distant rows.
 4. ~~**Tokens are parsed from localStorage in API paths.**~~ *(Implemented 2026-11-25)*
    `getTokens()` and `getLocalSettings()` now cache parsed objects keyed by the
    raw storage string.

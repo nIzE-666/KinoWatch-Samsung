@@ -187,14 +187,19 @@ export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) 
     const isFocused = clampedFocusedIndex === index
     const isSelected = selectedId === item.id
     const { Icon } = item
+    const label = t[item.labelKey]
     return (
       <li
         key={item.id}
+        role="menuitem"
+        aria-label={label}
+        aria-current={isSelected ? 'page' : undefined}
+        tabIndex={isFocused ? 0 : -1}
         class={`side-menu-item ${isFocused ? 'focused' : ''} ${isSelected ? 'selected' : ''}`}
         onClick={() => onSelect(item.id)}
       >
-        <span class="side-menu-icon"><Icon size={36} /></span>
-        {isExpanded && <span class="side-menu-label">{t[item.labelKey]}</span>}
+        <span class="side-menu-icon" aria-hidden="true"><Icon size={36} /></span>
+        {isExpanded && <span class="side-menu-label">{label}</span>}
       </li>
     )
   }
@@ -202,12 +207,13 @@ export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) 
   return (
     <nav
       class={`side-menu ${isExpanded ? 'expanded' : ''} ${pointerActive ? 'pointer-active' : ''}`}
+      aria-label={t.appName}
       onMouseMove={() => setPointerActive(true)}
     >
       <div class="side-menu-logo">
         {isExpanded ? t.appName : 'K'}
       </div>
-      <ul class="side-menu-items" ref={menuItemsRef}>
+      <ul class="side-menu-items" role="menu" ref={menuItemsRef}>
         {visibleMainItems.map((item, index) => {
           const nextItem = visibleMainItems[index + 1]
           const showSeparator = Boolean(
@@ -223,7 +229,7 @@ export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) 
           )
         })}
       </ul>
-      <ul class="side-menu-bottom">
+      <ul class="side-menu-bottom" role="menu">
         {renderMenuItem(USER_MENU_CONFIG, visibleMainItems.length)}
       </ul>
     </nav>

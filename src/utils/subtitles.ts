@@ -1,4 +1,6 @@
 import type { Subtitle } from '../api/kinopub'
+import { MAX_SUBTITLE_BYTES } from '../tizen/subtitleCues'
+import { readBoundedResponseBytes } from './boundedResponse'
 
 const SUBTITLE_LANG_NAMES: Record<string, string> = {
   rus: 'Русский', ru: 'Русский',
@@ -118,11 +120,13 @@ export function summarizeSubtitleTracks(subs: Subtitle[]): string {
 
 /** Convert remote SRT (or plain text) to a blob: URL for <track src>. ValeraGin-style lazy convert. */
 export async function convertSrtUrlToVtt(src: string, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null
   try {
     const response = await fetch(src, signal ? { signal } : undefined)
-    if (!response.ok) return null
+    if (!response.ok || signal?.aborted) return null
 
-    const buffer = await response.arrayBuffer()
+    const buffer = await readBoundedResponseBytes(response, MAX_SUBTITLE_BYTES, signal)
+    if (signal?.aborted) return null
     let text = new TextDecoder('utf-8').decode(buffer)
     if (text.includes('�')) {
       try {
@@ -132,11 +136,13 @@ export async function convertSrtUrlToVtt(src: string, signal?: AbortSignal): Pro
       }
     }
 
+    if (signal?.aborted) return null
     const trimmed = text.trimStart()
     const vttBody = trimmed.startsWith('WEBVTT')
       ? text
       : srtToVtt(text)
 
+    if (signal?.aborted) return null
     const blob = new Blob([vttBody], { type: 'text/vtt' })
     return URL.createObjectURL(blob)
   } catch {

@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
 import { getItem, toggleWatched, clearHistoryForSeason, Episode, ItemDetails } from '../api/kinopub'
-import { fetchTvMazeSchedule, getUpcomingEpisodesForSeason, type TvMazeEpisode } from '../api/tvmaze'
+import { fetchTvMazeSchedule, getMsUntilNextLocalMidnight, getUpcomingEpisodesForSeason, type TvMazeEpisode } from '../api/tvmaze'
 import { EpisodeRow } from '../components/EpisodeRow'
 import { EpisodeCard } from '../components/EpisodeCard'
 import { VirtualGrid } from '../components/VirtualGrid'
@@ -51,6 +51,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
   const [clearingSeason, setClearingSeason] = useState(false)
   const [scheduleEpisodes, setScheduleEpisodes] = useState<TvMazeEpisode[]>([])
+  const [dayTick, setDayTick] = useState(0)
   const [unairedNotice, setUnairedNotice] = useState<string | null>(null)
   const noticeTimerRef = useRef(0)
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
@@ -130,6 +131,36 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       abort?.abort()
     }
   }, [loadedItemId, loadedImdbId])
+
+  useEffect(() => {
+    if (scheduleEpisodes.length === 0) return
+    let midnightTimer = 0
+    const armMidnightTimer = () => {
+      window.clearTimeout(midnightTimer)
+      midnightTimer = 0
+      if (document.hidden || document.visibilityState === 'hidden') return
+      midnightTimer = window.setTimeout(() => {
+        midnightTimer = 0
+        setDayTick(prev => prev + 1)
+        armMidnightTimer()
+      }, getMsUntilNextLocalMidnight())
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        window.clearTimeout(midnightTimer)
+        midnightTimer = 0
+        return
+      }
+      setDayTick(prev => prev + 1)
+      armMidnightTimer()
+    }
+    armMidnightTimer()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearTimeout(midnightTimer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [scheduleEpisodes.length])
 
   useEffect(() => {
     return () => {
@@ -327,13 +358,14 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   )
   const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
   const upcomingForSelectedSeason = useMemo(() => {
+    void dayTick
     if (!focusedSeason || scheduleEpisodes.length === 0) return []
     return getUpcomingEpisodesForSeason(
       scheduleEpisodes,
       focusedSeason.number,
       focusedSeason.episodes.map(ep => ep.number)
     )
-  }, [focusedSeason, scheduleEpisodes])
+  }, [focusedSeason, scheduleEpisodes, dayTick])
 
   useEffect(() => {
     if (upcomingFocusIndex === null) return
@@ -662,7 +694,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       </h3>
       <div class="seasons-upcoming-list" ref={upcomingListRef}>
         {upcomingForSelectedSeason.map((ep, idx) => {
-          const formattedDate = formatShortIsoDate(ep.airdate, language)
+          const displayAirDate = ep.displayDate || ep.airdate
+          const formattedDate = formatShortIsoDate(displayAirDate, language)
           const whenText = ep.daysUntil <= 0
             ? t.scheduleToday
             : ep.daysUntil === 1
@@ -675,7 +708,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
               data-upcoming-index={idx}
               class={`seasons-upcoming-row ${upcomingFocusIndex === idx ? 'focused' : ''}`}
               onMouseEnter={() => setUpcomingFocusIndex(idx)}
-              onClick={() => showUnairedEpisodeNotice(ep.airdate)}
+              onClick={() => showUnairedEpisodeNotice(displayAirDate)}
             >
               <span class="seasons-upcoming-code">S{ep.season}E{ep.number}</span>
               <span class="seasons-upcoming-name">{ep.name || `${t.episode} ${ep.number}`}</span>

@@ -8,6 +8,7 @@ interface ScreenManagerProps {
   isMenuFocused: boolean
   onMenuSelect: (menuId: string) => void
   onNavigateToMenu?: () => void
+  resetKey?: string | number | null
   children: ComponentChildren
 }
 
@@ -17,6 +18,7 @@ export function ScreenManager({
   isMenuFocused,
   onMenuSelect,
   onNavigateToMenu,
+  resetKey,
   children
 }: ScreenManagerProps) {
   return (
@@ -29,7 +31,7 @@ export function ScreenManager({
       <ErrorBoundary
         onNavigateToMenu={onNavigateToMenu}
         isActive={!isMenuFocused}
-        resetKey={selectedMenuId}
+        resetKey={resetKey !== undefined ? resetKey : selectedMenuId}
       >
         <div class={`app-with-menu ${isMenuFocused ? 'menu-expanded' : ''}`}>
           {children}

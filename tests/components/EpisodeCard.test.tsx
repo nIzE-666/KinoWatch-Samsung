@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest'
-import { fireEvent, render } from '@testing-library/preact'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, fireEvent, render } from '@testing-library/preact'
 import { EpisodeCard } from '../../src/components/EpisodeCard'
 import { I18nProvider } from '../../src/i18n/context'
 import { Episode } from '../../src/api/kinopub'
@@ -23,25 +23,42 @@ describe('EpisodeCard', () => {
     localStorage.setItem('kpuppy_language', 'en')
   })
 
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('falls back to the series poster when an episode thumbnail is broken', () => {
+    vi.useFakeTimers()
     const { container } = renderCard(
       <EpisodeCard episode={episode} seriesPoster="friends.jpg" focused={false} />
     )
     const img = container.querySelector('img') as HTMLImageElement
 
-    for (let attempt = 0; attempt < 4; attempt += 1) fireEvent.error(img)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      fireEvent.error(img)
+      act(() => {
+        vi.advanceTimersByTime(2500)
+      })
+    }
 
     expect(img.getAttribute('src')).toContain('friends.jpg')
     expect(container.querySelector('.episode-placeholder')).toBeNull()
   })
 
   it('shows a clean placeholder if the fallback poster also fails', () => {
+    vi.useFakeTimers()
     const { container } = renderCard(
       <EpisodeCard episode={episode} seriesPoster="friends.jpg" focused={false} />
     )
     const img = container.querySelector('img') as HTMLImageElement
 
-    for (let attempt = 0; attempt < 8; attempt += 1) fireEvent.error(img)
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      fireEvent.error(img)
+      act(() => {
+        vi.advanceTimersByTime(2500)
+      })
+    }
+    fireEvent.error(img)
 
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('.episode-placeholder-number')?.textContent).toBe('1')

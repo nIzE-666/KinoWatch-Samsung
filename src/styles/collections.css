@@ -201,6 +201,12 @@
   margin: -8px;
 }
 
+.collections-list > [data-category-index] {
+  box-sizing: border-box;
+  width: calc(50% - 16px);
+  margin: 8px;
+}
+
 .collections-item {
   box-sizing: border-box;
   width: calc(50% - 16px);
@@ -213,6 +219,17 @@
   border-radius: var(--radius-md);
   cursor: pointer;
   border: 2px solid transparent;
+}
+
+.collections-list > [data-category-index] > .collections-item {
+  width: 100%;
+  margin: 0;
+}
+
+.collections-scan-status {
+  margin-left: 12px;
+  color: #b8b8b8;
+  font-size: 20px;
 }
 
 .collections-item:hover {

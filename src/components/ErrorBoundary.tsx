@@ -2,6 +2,23 @@ import { Component, ComponentChildren } from 'preact'
 import { ErrorState } from './ErrorState'
 import { platformBack } from '../platform/service'
 
+export function formatSafeBoundaryErrorCode(error: Error | null): string {
+  if (!error) return 'ERR_RENDER'
+  const status = (error as { status?: unknown }).status
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) {
+    return `ERR_HTTP_${status}`
+  }
+  if (error.name === 'TypeError') return 'ERR_TYPE'
+  if (error.name === 'ReferenceError') return 'ERR_REF'
+  if (error.name === 'SyntaxError') return 'ERR_SYNTAX'
+  if (error.name === 'RangeError') return 'ERR_RANGE'
+  if (error.name === 'AbortError') return 'ERR_ABORT'
+  if (typeof error.message === 'string' && /network|fetch|timeout/i.test(error.message)) {
+    return 'ERR_NETWORK'
+  }
+  return 'ERR_RENDER'
+}
+
 export interface ErrorBoundaryProps {
   children: ComponentChildren
   fallback?: ComponentChildren
@@ -76,7 +93,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return (
         <div class="error-boundary">
           <ErrorState
-            message={this.state.error?.message}
+            errorCode={formatSafeBoundaryErrorCode(this.state.error)}
             onRetry={this.handleRetry}
             retryLabel={this.props.retryLabel}
             onBack={this.handleBack}

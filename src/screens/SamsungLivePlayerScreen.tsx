@@ -1092,7 +1092,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   // Scroll focused channel item into view in channels panel
   useEffect(() => {
     if (!channelsOpen) return
-    document.querySelector('.samsung-live-player .player-panel-item.focused, .samsung-live-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
+    const focusedEl = document.querySelector('.samsung-live-player .player-panel-item.focused, .samsung-live-player .player-panel-item.selected') as HTMLElement | null
+    if (focusedEl && typeof focusedEl.scrollIntoView === 'function') {
+      focusedEl.scrollIntoView({ block: 'nearest' })
+    }
   }, [channelsOpen, channelPanelIndex])
 
   const leave = useCallback(() => {

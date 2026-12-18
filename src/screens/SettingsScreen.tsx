@@ -295,6 +295,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const selectDropdownRef = useRef<HTMLDivElement | null>(null)
   const speedtestModalRef = useRef<HTMLDivElement | null>(null)
   const menuSectionsListRef = useRef<HTMLDivElement | null>(null)
+  const wasModalOpenRef = useRef(false)
 
   // CDN speedtest modal state
   const [speedtestOpen, setSpeedtestOpen] = useState(false)
@@ -714,47 +715,73 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
   }, [focusedCol, focusedRow, loading])
 
+  const scrollOptionIntoContainer = useCallback((container: HTMLElement | null, focused: HTMLElement | null) => {
+    if (!container || !focused) return
+    const containerRect = container.getBoundingClientRect()
+    const itemRect = focused.getBoundingClientRect()
+    if (containerRect.height > 0 && itemRect.height > 0) {
+      const itemTop = itemRect.top - containerRect.top + container.scrollTop
+      const itemHeight = itemRect.height
+      const viewHeight = container.clientHeight || containerRect.height
+      if (itemTop < container.scrollTop) {
+        container.scrollTop = Math.max(0, itemTop)
+      } else if (itemTop + itemHeight > container.scrollTop + viewHeight) {
+        container.scrollTop = Math.max(0, itemTop + itemHeight - viewHeight)
+      }
+      return
+    }
+    const top = focused.offsetTop
+    const height = focused.offsetHeight
+    if (top < container.scrollTop) {
+      container.scrollTop = Math.max(0, top)
+    } else if (container.clientHeight > 0 && top + height > container.scrollTop + container.clientHeight) {
+      container.scrollTop = Math.max(0, top + height - container.clientHeight)
+    }
+  }, [])
+
   useEffect(() => {
     if (!expandedSelect) return
     const dropdown = selectDropdownRef.current
     const focused = dropdown?.querySelector('.settings-select-item.focused') as HTMLElement | null
-    if (!dropdown || !focused) return
-    const top = focused.offsetTop
-    const height = focused.offsetHeight
-    if (top < dropdown.scrollTop) {
-      dropdown.scrollTop = top
-    } else if (top + height > dropdown.scrollTop + dropdown.clientHeight) {
-      dropdown.scrollTop = top + height - dropdown.clientHeight
-    }
-  }, [expandedSelect, selectFocusIndex])
+    scrollOptionIntoContainer(dropdown, focused)
+  }, [expandedSelect, selectFocusIndex, scrollOptionIntoContainer])
 
   useEffect(() => {
     if (!speedtestOpen) return
     const modal = speedtestModalRef.current
     const focused = modal?.querySelector('.settings-speedtest-row.focused, .settings-modal-button.focused') as HTMLElement | null
-    if (!modal || !focused) return
-    const top = focused.offsetTop
-    const height = focused.offsetHeight
-    if (top < modal.scrollTop) {
-      modal.scrollTop = top
-    } else if (top + height > modal.scrollTop + modal.clientHeight) {
-      modal.scrollTop = top + height - modal.clientHeight
-    }
-  }, [speedtestOpen, speedtestFocusIndex])
+    scrollOptionIntoContainer(modal, focused)
+  }, [speedtestOpen, speedtestFocusIndex, scrollOptionIntoContainer])
 
   useEffect(() => {
     if (!menuSectionsOpen) return
     const list = menuSectionsListRef.current
     const focused = list?.querySelector('.settings-menu-section-row.focused') as HTMLElement | null
-    if (!list || !focused) return
-    const top = focused.offsetTop
-    const height = focused.offsetHeight
-    if (top < list.scrollTop) {
-      list.scrollTop = top
-    } else if (top + height > list.scrollTop + list.clientHeight) {
-      list.scrollTop = top + height - list.clientHeight
+    scrollOptionIntoContainer(list, focused)
+  }, [menuSectionsOpen, menuSectionsFocusIndex, scrollOptionIntoContainer])
+
+  const anyModalOpen = Boolean(expandedSelect || speedtestOpen || mirrorOpen || hevcConfirmKey || menuSectionsOpen)
+
+  useEffect(() => {
+    const wasOpen = wasModalOpenRef.current
+    wasModalOpenRef.current = anyModalOpen
+    if (!wasOpen || anyModalOpen) return
+    let rafId = 0
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0
+      const opener = screenRef.current?.querySelector('.settings-item.focused') as HTMLElement | null
+      if (opener && opener.isConnected) {
+        try {
+          opener.focus({ preventScroll: true })
+        } catch {
+          opener.focus()
+        }
+      }
+    })
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
     }
-  }, [menuSectionsOpen, menuSectionsFocusIndex])
+  }, [anyModalOpen])
 
   const getSelectOptions = (key: string): SelectOption[] => {
     if (key === 'serverLocation') return servers
@@ -1139,10 +1166,26 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
 
   const renderSettingItem = (item: SettingItem, col: number, row: number) => {
     const isFocused = focusedCol === col && focusedRow === row
+    const toggleChecked = item.type === 'toggle'
+      ? (item.id === 'preferAc3' ? preferAc3
+        : item.id === 'showContinueWatching' ? showContinueWatching
+        : item.id === 'hideAnime' ? hideAnime
+        : item.id === 'showActorPortraits' ? showActorPortraits
+        : item.id === 'enableIntroSkip' ? enableIntroSkip
+        : item.id === 'autoSkipIntro' ? autoSkipIntro
+        : item.id === 'showEpisodeSchedule' ? showEpisodeSchedule
+        : item.id === 'pinSideMenu' ? pinSideMenu
+        : (settings && item.key ? Boolean(settings[item.key]) : false))
+      : undefined
 
     return (
       <div
         key={item.id}
+        role={item.type === 'toggle' ? 'switch' : 'button'}
+        aria-label={t[item.labelKey]}
+        aria-checked={toggleChecked !== undefined ? (toggleChecked ? 'true' : 'false') : undefined}
+        aria-haspopup={item.type === 'select' || item.type === 'language' ? 'listbox' : undefined}
+        tabIndex={isFocused ? 0 : -1}
         class={`settings-item ${isFocused ? 'focused' : ''}`}
         onMouseEnter={() => {
           setFocusedCol(col)
@@ -1320,18 +1363,23 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           <div
             class="settings-select-dropdown"
             ref={selectDropdownRef}
+            role="dialog"
+            aria-modal="true"
             onClick={(e) => e.stopPropagation()}
           >
-            <div class="settings-select-list">
+            <div class="settings-select-list" role="listbox">
               {getSelectOptions(expandedSelect).map((option, index) => (
                 <div
                   key={option.id}
+                  role="option"
+                  aria-selected={selectFocusIndex === index ? 'true' : 'false'}
+                  tabIndex={selectFocusIndex === index ? 0 : -1}
                   class={`settings-select-item ${selectFocusIndex === index ? 'focused' : ''} ${option.selected ? 'selected' : ''}`}
                   onMouseEnter={() => setSelectFocusIndex(index)}
                   onClick={() => handleSelectOption(index)}
                 >
                   {option.label}
-                  {option.selected === 1 && <span class="settings-select-check">✓</span>}
+                  {option.selected === 1 && <span class="settings-select-check" aria-hidden="true">✓</span>}
                 </div>
               ))}
             </div>
@@ -1514,13 +1562,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             onClick={(e) => e.stopPropagation()}
           >
             <h3 class="settings-modal-title">{t.menuSections}</h3>
-            <div class="settings-menu-sections-list" ref={menuSectionsListRef}>
+            <div class="settings-menu-sections-list" role="listbox" aria-label={t.menuSections} ref={menuSectionsListRef}>
               {OPTIONAL_MENU_CONFIGS.map((entry, index) => {
                 const isVisible = !hiddenMenuItems.includes(entry.id)
                 const isFocused = menuSectionsFocusIndex === index
                 return (
                   <div
                     key={entry.id}
+                    role="option"
+                    aria-selected={isFocused ? 'true' : 'false'}
+                    aria-checked={isVisible ? 'true' : 'false'}
+                    tabIndex={isFocused ? 0 : -1}
                     class={`settings-menu-section-row ${isFocused ? 'focused' : ''}`}
                     onMouseEnter={() => setMenuSectionsFocusIndex(index)}
                     onClick={() => {

@@ -2,7 +2,8 @@ import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } fr
 import { getCollections, getCollectionItems, Collection, MovieItem } from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
 import { GridScreen, scrollElementIntoContainer } from '../components/GridScreen'
-import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers, useScrollToFocused } from '../hooks'
+import { VirtualGrid } from '../components/VirtualGrid'
+import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
@@ -12,8 +13,17 @@ import '../styles/collections.css'
 
 const COLLECTIONS_PER_PAGE = 40
 const COLLECTIONS_COLUMNS = 2
+/** Cap multi-page A–Z / shuffle scans per invocation so large catalogs stay responsive and bounded. */
+const MAX_SCAN_PAGES_PER_BATCH = 5
 /** Fallback when row height is not measurable yet (~13 visible rows). */
 const DEFAULT_VISIBLE_ROWS = 13
+
+interface ScanBatchResult {
+  items: Collection[]
+  complete: boolean
+  cancelled: boolean
+  failed: boolean
+}
 
 interface CollectionsScreenProps {
   onSelectItem: (itemId: number, preview?: MovieItem) => void
@@ -55,6 +65,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [itemsError, setItemsError] = useState<string | null>(null)
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [loadMoreRetryFocused, setLoadMoreRetryFocused] = useState(false)
+  const [scanProgress, setScanProgress] = useState<{ fetched: number; total: number } | null>(null)
   const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const [viewMode, setViewMode] = useState<ViewMode>('collections')
@@ -68,7 +79,9 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const mountedRef = useRef(true)
   const loadingMoreRef = useRef(false)
   const itemsRequestIdRef = useRef(0)
-  const ensureAllInflightRef = useRef<Promise<Collection[]> | null>(null)
+  const scanSeqRef = useRef(0)
+  const scanActiveRef = useRef(false)
+  const ensureAllInflightRef = useRef<Promise<ScanBatchResult> | null>(null)
   const viewModeRef = useRef<ViewMode>(viewMode)
   viewModeRef.current = viewMode
   const collectionsRef = useRef(collections)
@@ -126,70 +139,118 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     }
   }, [t.errorLoading])
 
+  const cancelScan = useCallback(() => {
+    scanSeqRef.current += 1
+    scanActiveRef.current = false
+    ensureAllInflightRef.current = null
+    setScanProgress(null)
+    if (!loadingMoreRef.current) {
+      setLoadingMore(false)
+    }
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
     void loadCollectionsPage(1, false)
     return () => {
       mountedRef.current = false
       itemsRequestIdRef.current += 1
+      scanSeqRef.current += 1
+      scanActiveRef.current = false
+      ensureAllInflightRef.current = null
     }
   }, [loadCollectionsPage])
 
   const loadMore = useCallback(() => {
-    if (!loadingMore && !loadingMoreRef.current && hasMoreRef.current) {
+    if (!loadingMore && !loadingMoreRef.current && !scanActiveRef.current && hasMoreRef.current) {
       void loadCollectionsPage(currentPageRef.current + 1, true)
     }
   }, [loadingMore, loadCollectionsPage])
 
-  /** Fetch every remaining page so shuffle / A–Z operate on the full catalog. */
-  const ensureAllLoaded = useCallback(async (): Promise<Collection[]> => {
+  /**
+   * Fetch remaining collection pages in bounded batches (up to MAX_SCAN_PAGES_PER_BATCH)
+   * with live progress and cancellation. Advances `currentPage` strictly on successful
+   * responses and never marks an errored or capped scan as complete.
+   */
+  const ensureAllLoaded = useCallback(async (): Promise<ScanBatchResult> => {
     if (ensureAllInflightRef.current) return ensureAllInflightRef.current
     const all = collectionsRef.current.slice()
-    if (!hasMoreRef.current) return all
+    if (!hasMoreRef.current) {
+      return { items: all, complete: true, cancelled: false, failed: false }
+    }
 
-    const promise = (async (): Promise<Collection[]> => {
+    const seq = ++scanSeqRef.current
+    scanActiveRef.current = true
+
+    const promise = (async (): Promise<ScanBatchResult> => {
       setLoadingMore(true)
+      setLoadMoreError(null)
+      setLoadMoreRetryFocused(false)
+      let lastSuccessfulPage = currentPageRef.current
+      let totalPages = lastSuccessfulPage + 1
+      let more = hasMoreRef.current
+      let pagesFetchedInBatch = 0
+      const seen = new Set(all.map(c => c.id))
+
       try {
-        let page = currentPageRef.current
-        let more = true
-        const seen = new Set(all.map(c => c.id))
-        while (more) {
-          if (!mountedRef.current || viewModeRef.current !== 'collections') {
-            return all
+        while (more && pagesFetchedInBatch < MAX_SCAN_PAGES_PER_BATCH) {
+          if (!mountedRef.current || viewModeRef.current !== 'collections' || scanSeqRef.current !== seq) {
+            return { items: all, complete: false, cancelled: true, failed: false }
           }
-          page += 1
-          const response = await getCollections(page, COLLECTIONS_PER_PAGE)
-          if (!mountedRef.current || viewModeRef.current !== 'collections') {
-            return all
+          const nextPage = lastSuccessfulPage + 1
+          setScanProgress({ fetched: lastSuccessfulPage, total: Math.max(totalPages, nextPage) })
+          const response = await getCollections(nextPage, COLLECTIONS_PER_PAGE)
+          if (!mountedRef.current || viewModeRef.current !== 'collections' || scanSeqRef.current !== seq) {
+            return { items: all, complete: false, cancelled: true, failed: false }
           }
+          lastSuccessfulPage = nextPage
+          pagesFetchedInBatch += 1
+          totalPages = Math.max(nextPage, response.pagination.total)
           for (const item of response.items) {
             if (!seen.has(item.id)) {
               seen.add(item.id)
               all.push(item)
             }
           }
-          more = page < response.pagination.total
+          more = nextPage < response.pagination.total
+          setScanProgress({ fetched: lastSuccessfulPage, total: totalPages })
         }
-        if (mountedRef.current) {
-          setCollections(all)
-          setCurrentPage(page)
-          setHasMore(false)
+
+        if (!mountedRef.current || viewModeRef.current !== 'collections' || scanSeqRef.current !== seq) {
+          return { items: all, complete: false, cancelled: true, failed: false }
         }
-        return all
+        setCollections(all)
+        setCurrentPage(lastSuccessfulPage)
+        setHasMore(more)
+        setLoadMoreError(null)
+        return { items: all, complete: !more, cancelled: false, failed: false }
       } catch (err) {
-        if (import.meta.env.DEV) console.error('Failed to load all collections:', err)
-        return all
+        if (import.meta.env.DEV) console.error('Failed to load collections batch:', err)
+        if (!mountedRef.current || scanSeqRef.current !== seq) {
+          return { items: all, complete: false, cancelled: true, failed: false }
+        }
+        if (pagesFetchedInBatch > 0) {
+          setCollections(all)
+          setCurrentPage(lastSuccessfulPage)
+          setHasMore(true)
+        }
+        setLoadMoreError(t.errorLoading)
+        return { items: all, complete: false, cancelled: false, failed: true }
       } finally {
-        ensureAllInflightRef.current = null
-        if (mountedRef.current) {
-          setLoadingMore(false)
+        if (scanSeqRef.current === seq) {
+          ensureAllInflightRef.current = null
+          scanActiveRef.current = false
+          if (mountedRef.current) {
+            setScanProgress(null)
+            setLoadingMore(false)
+          }
         }
       }
     })()
 
     ensureAllInflightRef.current = promise
     return promise
-  }, [])
+  }, [t.errorLoading])
 
   const getPageJumpSize = useCallback(() => {
     const container = containerRef.current
@@ -197,15 +258,20 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     if (!container || !item) {
       return COLLECTIONS_COLUMNS * DEFAULT_VISIBLE_ROWS
     }
-    const style = window.getComputedStyle(item)
+    const wrapper = item.parentElement?.hasAttribute('data-category-index') ? item.parentElement : item
+    const style = window.getComputedStyle(wrapper)
     const marginY = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0)
-    const rowHeight = item.offsetHeight + marginY
+    const rowHeight = wrapper.offsetHeight + marginY
+    if (rowHeight <= 0) {
+      return COLLECTIONS_COLUMNS * DEFAULT_VISIBLE_ROWS
+    }
     const available = Math.max(rowHeight, container.clientHeight - 16)
     const rows = Math.max(1, Math.floor(available / rowHeight))
     return rows * COLLECTIONS_COLUMNS
   }, [])
 
   const loadCollectionItems = useCallback(async (collection: Collection, collectionIndex: number) => {
+    cancelScan()
     const requestId = ++itemsRequestIdRef.current
     // Flip to items view immediately so large collections show a spinner instead of a dead list.
     setSavedCollectionIndex(collectionIndex)
@@ -231,7 +297,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
         setLoading(false)
       }
     }
-  }, [t.errorLoading])
+  }, [t.errorLoading, cancelScan])
 
   const goBackToCollections = useCallback(() => {
     itemsRequestIdRef.current += 1
@@ -272,18 +338,18 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   }, [])
 
   const shuffleCollections = useCallback(async () => {
-    const all = await ensureAllLoaded()
-    if (!mountedRef.current || viewModeRef.current !== 'collections') return
-    setCollections(shuffleInPlace(all))
+    const result = await ensureAllLoaded()
+    if (result.cancelled || result.failed || !mountedRef.current || viewModeRef.current !== 'collections') return
+    setCollections(shuffleInPlace(result.items))
     setFocusedIndex(0)
   }, [ensureAllLoaded])
 
   const sortCollectionsAz = useCallback(async () => {
-    const all = await ensureAllLoaded()
-    if (!mountedRef.current || viewModeRef.current !== 'collections') return
+    const result = await ensureAllLoaded()
+    if (result.cancelled || result.failed || !mountedRef.current || viewModeRef.current !== 'collections') return
     const locale = language === 'en' ? 'en' : language
     setCollections(
-      [...all].sort((a, b) => a.title.localeCompare(b.title, locale, { sensitivity: 'base' }))
+      [...result.items].sort((a, b) => a.title.localeCompare(b.title, locale, { sensitivity: 'base' }))
     )
     setFocusedIndex(0)
   }, [ensureAllLoaded, language])
@@ -328,7 +394,13 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       onGreen: () => { void shuffleCollections() },
       onYellow: jumpByPage,
       onBlue: jumpToTop,
-      onBack: onNavigateToMenu
+      onBack: () => {
+        if (scanActiveRef.current) {
+          cancelScan()
+          return
+        }
+        onNavigateToMenu()
+      }
     }
   }, [
     loadMoreRetryFocused,
@@ -337,6 +409,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     collections,
     focusedIndex,
     onNavigateToMenu,
+    cancelScan,
     loadCollectionItems,
     hasMore,
     loadMore,
@@ -382,15 +455,27 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     isActive && !showCollectionsError && !showItemsError
   )
 
-  useScrollToFocused({
-    containerRef,
-    focusedIndex,
-    itemSelector: '.collections-item',
-    direction: 'vertical',
-    center: false,
-    itemCount: collections.length,
-    enabled: isActive && !loading && viewMode === 'collections'
-  })
+  const renderCollectionItem = useCallback((collection: Collection, index: number, focused: boolean) => (
+    <div
+      class={`collections-item ${focused ? 'focused' : ''}`}
+      role="button"
+      aria-label={collection.title}
+      aria-current={focused ? 'true' : undefined}
+      tabIndex={focused ? 0 : -1}
+      onClick={() => { void loadCollectionItems(collection, index) }}
+      onMouseEnter={() => {
+        setLoadMoreRetryFocused(false)
+        setFocusedIndex(index)
+      }}
+    >
+      <div class="collections-item-title">{collection.title}</div>
+      {collection.count > 0 && (
+        <div class="collections-item-count">{collection.count}</div>
+      )}
+    </div>
+  ), [loadCollectionItems])
+
+  const getCollectionKey = useCallback((collection: Collection) => collection.id, [])
 
   const handleHoverItem = useCallback((index: number) => {
     setScrollWithFocus(false)
@@ -539,27 +624,28 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
         )}
       </div>
       <div class="collections-scroll" ref={containerRef}>
-        <div class="collections-list">
-          {collections.map((collection, index) => (
-            <div
-              key={collection.id}
-              class={`collections-item ${!loadMoreRetryFocused && focusedIndex === index ? 'focused' : ''}`}
-              onClick={() => { void loadCollectionItems(collection, index) }}
-              onMouseEnter={() => {
-                setLoadMoreRetryFocused(false)
-                setFocusedIndex(index)
-              }}
-            >
-              <div class="collections-item-title">{collection.title}</div>
-              {collection.count > 0 && (
-                <div class="collections-item-count">{collection.count}</div>
-              )}
-            </div>
-          ))}
-        </div>
+        {collections.length > 0 && (
+          <VirtualGrid
+            items={collections}
+            focusedIndex={loadMoreRetryFocused ? -1 : focusedIndex}
+            itemsPerRow={COLLECTIONS_COLUMNS}
+            itemHeight={104}
+            renderBuffer={12}
+            renderItem={renderCollectionItem}
+            getItemKey={getCollectionKey}
+            containerClass="collections-list"
+            scrollContainerRef={containerRef}
+            scrollToFocused={isActive && !loading && !loadMoreRetryFocused}
+          />
+        )}
         {loadingMore && (
-          <div class="category-loading-more">
+          <div class="category-loading-more" role="status">
             <LoadingState />
+            {scanProgress && (
+              <span class="collections-scan-status">
+                {t.loadingMore} ({scanProgress.fetched}/{scanProgress.total})
+              </span>
+            )}
           </div>
         )}
         {loadMoreError && !loadingMore && (

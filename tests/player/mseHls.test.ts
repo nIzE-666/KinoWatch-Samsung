@@ -61,7 +61,10 @@ describe('mseHls', () => {
       lowLatencyMode: false,
       startLevel: 0,
       liveDurationInfinity: true,
-      backBufferLength: 30
+      backBufferLength: 4,
+      maxBufferLength: 6,
+      maxMaxBufferLength: 12,
+      maxBufferSize: 8 * 1000 * 1000
     }))
   })
 
@@ -73,10 +76,10 @@ describe('mseHls', () => {
       startLevel: 0,
       testBandwidth: false,
       liveDurationInfinity: true,
-      backBufferLength: 15,
-      maxBufferLength: 15,
-      maxMaxBufferLength: 30,
-      maxBufferSize: 20 * 1000 * 1000,
+      backBufferLength: 4,
+      maxBufferLength: 6,
+      maxMaxBufferLength: 12,
+      maxBufferSize: 8 * 1000 * 1000,
       liveSyncDurationCount: 3,
       liveMaxLatencyDurationCount: 8,
       manifestLoadingTimeOut: 12000,

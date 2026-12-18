@@ -3094,7 +3094,10 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
 
   useEffect(() => {
     if (!panel) return
-    document.querySelector('.samsung-player .player-panel-item.focused, .samsung-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
+    const focusedEl = document.querySelector('.samsung-player .player-panel-item.focused, .samsung-player .player-panel-item.selected') as HTMLElement | null
+    if (focusedEl && typeof focusedEl.scrollIntoView === 'function') {
+      focusedEl.scrollIntoView({ block: 'nearest' })
+    }
   }, [panel, choiceIndex])
 
   const nowDate = overlayVisible ? new Date(clockNow) : null

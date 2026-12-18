@@ -32,7 +32,7 @@ import { FolderDialog } from '../components/FolderDialog'
 import { countPlayableEpisodes, getContinueAction, pickRandomEpisode, type EpisodeNavigationTarget } from '../utils/episodes'
 import { formatShortIsoDate, formatUnixDate } from '../utils/formatDate'
 import { formatImdbId } from '../utils/imdb'
-import { fetchTvMazeSchedule, findNextUpcomingEpisode, type UpcomingEpisodeInfo } from '../api/tvmaze'
+import { fetchTvMazeSchedule, findNextUpcomingEpisode, getMsUntilNextLocalMidnight, type TvMazeEpisode } from '../api/tvmaze'
 import { findVideoByNumber, hasVideoVersions, pickDefaultVideo, videoVersionLabel } from '../utils/videoVersions'
 import { getAvailableQualities } from '../webos/player'
 import thumbUpIcon from '../assets/thumb-up.svg'
@@ -389,7 +389,12 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
   const [loadRetryToken, setLoadRetryToken] = useState(0)
   const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
   const [showEpisodeSchedule, setShowEpisodeSchedule] = useState<boolean>(() => getLocalSettings().showEpisodeSchedule !== false)
-  const [nextUpcomingEpisode, setNextUpcomingEpisode] = useState<UpcomingEpisodeInfo | null>(null)
+  const [scheduleEpisodes, setScheduleEpisodes] = useState<TvMazeEpisode[]>([])
+  const [scheduleDayTick, setScheduleDayTick] = useState(0)
+  const nextUpcomingEpisode = useMemo(() => {
+    void scheduleDayTick
+    return scheduleEpisodes.length > 0 ? findNextUpcomingEpisode(scheduleEpisodes) : null
+  }, [scheduleEpisodes, scheduleDayTick])
   const [fallbackTrailer, setFallbackTrailer] = useState<ItemTrailer | null>(null)
   const [showCommentsModal, setShowCommentsModal] = useState(false)
   const [comments, setComments] = useState<ItemComment[]>([])
@@ -410,6 +415,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
   const lastAppliedRefreshNonceRef = useRef(0)
   const actionGenRef = useRef(0)
   const folderDialogOpenGenRef = useRef(0)
+  const wasFolderDialogOpenRef = useRef(false)
   const activeItemIdRef = useRef(itemId)
   activeItemIdRef.current = itemId
   const mountedRef = useRef(true)
@@ -713,6 +719,27 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
     dispatch({ type: 'SET_WATCHLIST_LOADING', value: false })
   }, [])
 
+  useEffect(() => {
+    const wasOpen = wasFolderDialogOpenRef.current
+    wasFolderDialogOpenRef.current = showFolderDialog
+    if (!wasOpen || showFolderDialog) return
+    let rafId = 0
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0
+      const opener = document.querySelector('.item-screen .item-button.focused') as HTMLElement | null
+      if (opener && opener.isConnected) {
+        try {
+          opener.focus({ preventScroll: true })
+        } catch {
+          opener.focus()
+        }
+      }
+    })
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+    }
+  }, [showFolderDialog])
+
   const handleOpenFolderDialog = useCallback(async () => {
     if (watchlistLoading) return
     const capturedItemId = itemId
@@ -878,7 +905,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
     setVoteLoading(false)
     setUserVote(null)
     setFeedbackNotice(null)
-    setNextUpcomingEpisode(null)
+    setScheduleEpisodes([])
   }, [itemId])
 
   const loadedItemId = item?.id ?? null
@@ -886,7 +913,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
   const itemImdbId = formatImdbId(item?.imdb)
 
   useEffect(() => {
-    setNextUpcomingEpisode(null)
+    setScheduleEpisodes([])
     if (!loadedItemId || !itemHasSeasons || !itemImdbId || !showEpisodeSchedule) return
 
     let cancelled = false
@@ -894,7 +921,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
 
     void fetchTvMazeSchedule(itemImdbId, { signal: abort ? abort.signal : undefined }).then(schedule => {
       if (cancelled || !schedule) return
-      setNextUpcomingEpisode(findNextUpcomingEpisode(schedule.episodes))
+      setScheduleEpisodes(schedule.episodes)
     }).catch(() => {})
 
     return () => {
@@ -902,6 +929,36 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
       abort?.abort()
     }
   }, [loadedItemId, itemHasSeasons, itemImdbId, showEpisodeSchedule])
+
+  useEffect(() => {
+    if (scheduleEpisodes.length === 0) return
+    let midnightTimer = 0
+    const armMidnightTimer = () => {
+      window.clearTimeout(midnightTimer)
+      midnightTimer = 0
+      if (document.hidden || document.visibilityState === 'hidden') return
+      midnightTimer = window.setTimeout(() => {
+        midnightTimer = 0
+        setScheduleDayTick(prev => prev + 1)
+        armMidnightTimer()
+      }, getMsUntilNextLocalMidnight())
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        window.clearTimeout(midnightTimer)
+        midnightTimer = 0
+        return
+      }
+      setScheduleDayTick(prev => prev + 1)
+      armMidnightTimer()
+    }
+    armMidnightTimer()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearTimeout(midnightTimer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [scheduleEpisodes.length])
 
   const resolvedTrailer = item?.trailer?.url ? item.trailer : fallbackTrailer
   const resolvedTrailerUrl = resolvedTrailer?.url || null
@@ -1566,7 +1623,7 @@ export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBac
                 {t.nextEpisodeSchedule
                   .replace('{season}', String(nextUpcomingEpisode.season))
                   .replace('{episode}', String(nextUpcomingEpisode.number))
-                  .replace('{date}', formatShortIsoDate(nextUpcomingEpisode.airdate, language))
+                  .replace('{date}', formatShortIsoDate(nextUpcomingEpisode.displayDate || nextUpcomingEpisode.airdate, language))
                   .replace(
                     '{when}',
                     nextUpcomingEpisode.daysUntil <= 0

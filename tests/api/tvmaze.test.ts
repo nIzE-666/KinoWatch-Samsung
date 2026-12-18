@@ -4,6 +4,7 @@ import {
   clearTvMazeCache,
   fetchTvMazeSchedule,
   findNextUpcomingEpisode,
+  flushTvMazeCache,
   getUpcomingEpisodesForSeason,
   type TvMazeEpisode
 } from '../../src/api/tvmaze'
@@ -79,6 +80,7 @@ describe('TVMaze direct episode schedule client', () => {
     })
 
     await fetchTvMazeSchedule('tt8888888')
+    flushTvMazeCache()
     const raw = JSON.parse(localStorage.getItem('kpuppy_tvmaze_cache') || '{}')
     // Ended show with no future episodes gets ~7 days TTL (> 6 days from now).
     expect(raw.tt8888888.expiresAt - now).toBeGreaterThan(6 * 24 * 60 * 60 * 1000)
@@ -106,17 +108,20 @@ describe('TVMaze direct episode schedule client', () => {
   })
 
   it('finds next upcoming episode and filters upcoming episodes for a specific season', () => {
-    const now = Date.parse('2026-12-07T12:00:00Z')
+    const now = new Date(2026, 11, 7, 12, 0, 0).getTime()
+    const earlierToday = new Date(2026, 11, 7, 2, 0, 0).toISOString()
+    const tonight = new Date(2026, 11, 7, 20, 0, 0).toISOString()
+    const nextWeek = new Date(2026, 11, 14, 20, 0, 0).toISOString()
     const episodes: TvMazeEpisode[] = [
-      { id: 1, season: 2, number: 3, name: 'Aired Earlier Today', airdate: '2026-12-07', airstamp: '2026-12-07T02:00:00Z' },
-      { id: 2, season: 2, number: 4, name: 'Airs Tonight', airdate: '2026-12-07', airstamp: '2026-12-07T20:00:00Z' },
-      { id: 3, season: 2, number: 5, name: 'Next Week', airdate: '2026-12-14', airstamp: '2026-12-14T20:00:00Z' },
+      { id: 1, season: 2, number: 3, name: 'Aired Earlier Today', airdate: '2026-12-07', airstamp: earlierToday },
+      { id: 2, season: 2, number: 4, name: 'Airs Tonight', airdate: '2026-12-07', airstamp: tonight },
+      { id: 3, season: 2, number: 5, name: 'Next Week', airdate: '2026-12-14', airstamp: nextWeek },
       { id: 4, season: 2, number: 6, name: 'Date Only Future', airdate: '2026-12-21', airstamp: null },
       { id: 5, season: 3, number: 1, name: 'Season 3 Premiere', airdate: '2027-01-10', airstamp: null }
     ]
 
     const next = findNextUpcomingEpisode(episodes, now)
-    expect(next).toMatchObject({ season: 2, number: 4, name: 'Airs Tonight', daysUntil: 0 })
+    expect(next).toMatchObject({ season: 2, number: 4, name: 'Airs Tonight', daysUntil: 0, displayDate: '2026-12-07' })
 
     // Exclude already-available episode 4 in KinoPub -> should return episodes 5 and 6 for Season 2.
     const season2Upcoming = getUpcomingEpisodesForSeason(episodes, 2, [1, 2, 3, 4], now)
@@ -163,6 +168,7 @@ describe('TVMaze direct episode schedule client', () => {
     expect(schedule?.episodes[0].number).toBe(1)
     expect(schedule?.episodes[39].number).toBe(40)
 
+    flushTvMazeCache()
     const raw = JSON.parse(localStorage.getItem('kpuppy_tvmaze_cache') || '{}')
     expect(raw.tt0700700.data.episodes).toHaveLength(40)
   })

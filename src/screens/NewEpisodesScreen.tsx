@@ -49,6 +49,7 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   useEffect(() => {
     let cancelled = false
+    const enrichAbort = typeof AbortController !== 'undefined' ? new AbortController() : null
     async function loadWatching() {
       setLoading(true)
       setLoadError(null)
@@ -58,7 +59,10 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
         const list = data.filter(item => item.new > 0)
         setItems(list)
         setLoadError(null)
-        void enrichMovieItemsMeta(list.map(watchingToMovieItem), 3)
+        void enrichMovieItemsMeta(list.map(watchingToMovieItem), 3, {
+          signal: enrichAbort ? enrichAbort.signal : undefined,
+          isActive: () => !cancelled
+        })
           .then(enriched => {
             if (!cancelled) setCardMeta(new Map(enriched.map(item => [item.id, item])))
           })
@@ -78,6 +82,7 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     loadWatching()
     return () => {
       cancelled = true
+      enrichAbort?.abort()
     }
   }, [retryToken, t.errorLoading])
 

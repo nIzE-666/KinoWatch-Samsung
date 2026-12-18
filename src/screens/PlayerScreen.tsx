@@ -63,6 +63,7 @@ function RemoteKeyDots({ count }: { count: 1 | 2 | 3 | 4 }) {
 }
 
 export const PROGRESS_SAVE_INTERVAL_MS = 10000
+const MAX_VTT_CACHE_ENTRIES = 8
 
 function isDocumentHidden(): boolean {
   return typeof document !== 'undefined' && (Boolean(document.hidden) || document.visibilityState === 'hidden')
@@ -202,7 +203,7 @@ export function PlayerScreen({
   const reloadListenerCleanupRef = useRef<(() => void) | null>(null)
 
   const availableQualities = useMemo(() => getAvailableQualities(files), [files])
-  const canUseMseHls = isHlsPlaylistUrl(url) && Hls.isSupported()
+  const canUseMseHls = !__KINOWATCH_TIZEN_BUILD__ && isHlsPlaylistUrl(url) && Hls.isSupported()
   const [useMseHls, setUseMseHls] = useState(false)
 
   const [isPlaying, setIsPlaying] = useState(false)
@@ -212,6 +213,8 @@ export function PlayerScreen({
   const [subtitleLoading, setSubtitleLoading] = useState(false)
   const vttCacheRef = useRef<Map<string, string>>(new Map())
   const subtitleRequestRef = useRef(0)
+  const subtitleAbortRef = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
   const audioApplyTimerRef = useRef<number>(0)
   const pendingAudioIndexRef = useRef<number | null>(null)
   const subtitleApplyTimerRef = useRef<number>(0)
@@ -246,6 +249,16 @@ export function PlayerScreen({
     [subtitles]
   )
   const hasSubtitles = selectableSubs.length > 0
+
+  const abortSubtitleRequest = useCallback(() => {
+    subtitleAbortRef.current?.abort()
+    subtitleAbortRef.current = null
+  }, [])
+
+  const clearVttCache = useCallback(() => {
+    vttCacheRef.current.forEach(blobUrl => URL.revokeObjectURL(blobUrl))
+    vttCacheRef.current.clear()
+  }, [])
 
   const clearVideoTracks = useCallback((video: HTMLVideoElement) => {
     while (video.firstChild) {
@@ -286,8 +299,8 @@ export function PlayerScreen({
     reloadListenerCleanupRef.current?.()
     reloadListenerCleanupRef.current = null
     // Drop previous episode <track> nodes and Blob URLs — same <video> is reused across auto-next.
-    vttCacheRef.current.forEach(blobUrl => URL.revokeObjectURL(blobUrl))
-    vttCacheRef.current.clear()
+    abortSubtitleRequest()
+    clearVttCache()
     subtitleRequestRef.current += 1
     pendingSubtitleIndexRef.current = null
     if (subtitleApplyTimerRef.current) {
@@ -316,7 +329,7 @@ export function PlayerScreen({
     setPrimaryControlsActive(false)
     setPrimaryControlFocus('play')
     setEpisodesFocus(resolveEpisodesFocus(seasonsSummary, season, episode))
-  }, [url, initialAudioIndex, audios.length, initialQuality, initialPaused, availableQualities[0], seasonsSummary, season, episode, clearVideoTracks])
+  }, [url, initialAudioIndex, audios.length, initialQuality, initialPaused, availableQualities[0], seasonsSummary, season, episode, clearVideoTracks, abortSubtitleRequest, clearVttCache])
 
   const flushTime = useCallback((time?: number) => {
     const video = videoRef.current
@@ -400,6 +413,7 @@ export function PlayerScreen({
   }, [flushTime])
 
   useEffect(() => {
+    if (__KINOWATCH_TIZEN_BUILD__) return
     const video = videoRef.current
     if (!video || !useMseHls) {
       hlsRef.current?.destroy()
@@ -544,12 +558,14 @@ export function PlayerScreen({
   }, [])
 
   useEffect(() => {
-    const cache = vttCacheRef.current
+    mountedRef.current = true
     return () => {
-      cache.forEach(url => URL.revokeObjectURL(url))
-      cache.clear()
+      mountedRef.current = false
+      subtitleRequestRef.current += 1
+      abortSubtitleRequest()
+      clearVttCache()
     }
-  }, [])
+  }, [abortSubtitleRequest, clearVttCache])
 
   const formatTime = (seconds: number): string => {
     if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
@@ -829,6 +845,7 @@ export function PlayerScreen({
     const video = videoRef.current
     if (!video) return
 
+    abortSubtitleRequest()
     clearVideoTracks(video)
 
     if (index < 0) {
@@ -846,21 +863,43 @@ export function PlayerScreen({
       if (isSrtUrl(sub.url, sub.file)) {
         const cached = vttCacheRef.current.get(sub.url)
         if (cached) {
+          vttCacheRef.current.delete(sub.url)
+          vttCacheRef.current.set(sub.url, cached)
           src = cached
         } else {
           setSubtitleLoading(true)
-          const converted = await convertSrtUrlToVtt(sub.url)
-          if (requestId !== subtitleRequestRef.current) return
+          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+          subtitleAbortRef.current = controller
+          const converted = await convertSrtUrlToVtt(sub.url, controller?.signal)
+          if (subtitleAbortRef.current === controller) {
+            subtitleAbortRef.current = null
+          }
+          if (!mountedRef.current || requestId !== subtitleRequestRef.current || !videoRef.current) {
+            if (converted) URL.revokeObjectURL(converted)
+            return
+          }
           if (!converted) {
             if (import.meta.env.DEV) console.error('Subtitle convert failed:', sub.lang)
             return
           }
+          const existing = vttCacheRef.current.get(sub.url)
+          if (existing && existing !== converted) {
+            URL.revokeObjectURL(existing)
+            vttCacheRef.current.delete(sub.url)
+          }
           vttCacheRef.current.set(sub.url, converted)
+          while (vttCacheRef.current.size > MAX_VTT_CACHE_ENTRIES) {
+            const oldestKey = vttCacheRef.current.keys().next().value as string | undefined
+            if (oldestKey === undefined) break
+            const oldestUrl = vttCacheRef.current.get(oldestKey)
+            vttCacheRef.current.delete(oldestKey)
+            if (oldestUrl) URL.revokeObjectURL(oldestUrl)
+          }
           src = converted
         }
       }
 
-      if (requestId !== subtitleRequestRef.current) return
+      if (!mountedRef.current || requestId !== subtitleRequestRef.current || !videoRef.current) return
 
       const track = document.createElement('track')
       track.kind = 'subtitles'
@@ -876,11 +915,11 @@ export function PlayerScreen({
       track.addEventListener('load', applyShowing)
       applyShowing()
     } finally {
-      if (requestId === subtitleRequestRef.current) {
+      if (mountedRef.current && requestId === subtitleRequestRef.current) {
         setSubtitleLoading(false)
       }
     }
-  }, [selectableSubs, clearVideoTracks])
+  }, [selectableSubs, clearVideoTracks, abortSubtitleRequest])
 
   const flushSubtitleSelection = useCallback(() => {
     clearSubtitleApplyTimer()
@@ -896,6 +935,7 @@ export function PlayerScreen({
     showControls()
     pendingSubtitleIndexRef.current = index
     subtitleRequestRef.current += 1
+    abortSubtitleRequest()
     setSubtitleLoading(false)
 
     if (!options?.debounce) {
@@ -912,7 +952,7 @@ export function PlayerScreen({
       pendingSubtitleIndexRef.current = null
       if (pending != null) void applySubtitleTrack(pending)
     }, SUBTITLE_SELECT_DEBOUNCE_MS)
-  }, [applySubtitleTrack, clearSubtitleApplyTimer, showControls])
+  }, [applySubtitleTrack, clearSubtitleApplyTimer, showControls, abortSubtitleRequest])
 
   useEffect(() => () => clearSubtitleApplyTimer(), [clearSubtitleApplyTimer])
 
@@ -1107,6 +1147,7 @@ export function PlayerScreen({
       const error = video.error
       // Native HLS rejected the live playlist — retry once via MSE (desktop-like path).
       if (
+        !__KINOWATCH_TIZEN_BUILD__ &&
         error?.code === 4 &&
         canUseMseHls &&
         !mseFallbackTriedRef.current &&
@@ -1529,7 +1570,7 @@ export function PlayerScreen({
         </div>
       )}
 
-      {!errorMessage && liveDiagLines && (
+      {!__KINOWATCH_TIZEN_BUILD__ && !errorMessage && liveDiagLines && (
         <div class="player-diag" role="status">
           <div class="player-diag-title">Live stream diagnostics</div>
           <ul class="player-diag-list">

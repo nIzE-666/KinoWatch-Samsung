@@ -1,9 +1,51 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 
 const MAX_RETRIES = 3
 const STALL_MS = 5000
+const RETRY_BASE_DELAY_MS = 400
+const RETRY_MAX_JITTER_MS = 200
+export const MAX_CONCURRENT_RETRIES = 4
 const OBSERVER_ROOT_MARGIN = '300px 400px'
 let retryRequestId = 0
+
+let activeRetryCount = 0
+const retryWaitQueue: Array<() => void> = []
+
+function acquireRetrySlot(run: () => void): () => void {
+  let released = false
+  let started = false
+  const wrapped = () => {
+    if (released) return
+    started = true
+    activeRetryCount += 1
+    run()
+  }
+  if (activeRetryCount < MAX_CONCURRENT_RETRIES) {
+    wrapped()
+  } else {
+    retryWaitQueue.push(wrapped)
+  }
+  return () => {
+    if (released) return
+    released = true
+    if (started) {
+      activeRetryCount = Math.max(0, activeRetryCount - 1)
+      const next = retryWaitQueue.shift()
+      if (next) next()
+    } else {
+      const idx = retryWaitQueue.indexOf(wrapped)
+      if (idx >= 0) retryWaitQueue.splice(idx, 1)
+    }
+  }
+}
+
+const SIGNED_PARAM_RE = /(?:^|[?&])(token|sig|signature|expires|x-amz-signature|x-amz-credential|policy|key-pair-id|hdnts|hash|auth)=/i
+
+export function isSignedImageUrl(src: string): boolean {
+  const qIndex = src.indexOf('?')
+  if (qIndex < 0) return false
+  return SIGNED_PARAM_RE.test(src.slice(qIndex))
+}
 
 let sharedObserver: IntersectionObserver | null = null
 let sharedObserverCtor: typeof IntersectionObserver | undefined
@@ -45,6 +87,7 @@ interface PosterImageProps {
 }
 
 function retrySource(src: string): string {
+  if (isSignedImageUrl(src)) return src
   retryRequestId += 1
   const hashIndex = src.indexOf('#')
   const hash = hashIndex >= 0 ? src.slice(hashIndex) : ''
@@ -54,15 +97,10 @@ function retrySource(src: string): string {
   return `${cleanUrl}${separator}_kpuppy_retry=${retryRequestId}${hash}`
 }
 
-function reloadImage(img: HTMLImageElement, src: string): void {
-  img.removeAttribute('src')
-  void img.offsetWidth
-  img.src = retrySource(src)
-}
-
 /**
  * Poster image with Chromium 69-safe IntersectionObserver lazy loading and
- * bounded retries for aborted / stalled loads.
+ * unified, concurrency-limited backoff retries (no synchronous reflows and
+ * no query mutation on signed URLs).
  */
 export function PosterImage({ src, fallbackSrc, alt, class: className, loading = 'lazy', maxRetries = MAX_RETRIES, onFailure }: PosterImageProps) {
   const baseSrc = (src || '').trim()
@@ -74,13 +112,19 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
   const retriesRef = useRef(0)
   const activeSrcRef = useRef(baseSrc)
   const failureNotifiedRef = useRef(false)
+  const loadedRef = useRef(false)
+  const pendingRetryRef = useRef(false)
   const onFailureRef = useRef(onFailure)
   onFailureRef.current = onFailure
+  const handleFailureEventRef = useRef<() => void>(() => {})
+  const handleLoadSuccessRef = useRef<() => void>(() => {})
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     retriesRef.current = 0
     activeSrcRef.current = baseSrc
     failureNotifiedRef.current = false
+    loadedRef.current = false
+    pendingRetryRef.current = false
   }, [baseSrc, fallbackBaseSrc])
 
   useEffect(() => {
@@ -103,54 +147,150 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
     }
   }, [baseSrc, loading, shouldLoad])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!baseSrc || !shouldLoad) return
 
     let disposed = false
-    let timeoutId = 0
+    let stallTimerId = 0
+    let backoffTimerId = 0
+    let signedReloadTimerId = 0
+    let releaseSlot: (() => void) | null = null
+
+    const releaseCurrentSlot = () => {
+      if (releaseSlot) {
+        releaseSlot()
+        releaseSlot = null
+      }
+    }
+
+    const clearAllTimers = () => {
+      window.clearTimeout(stallTimerId)
+      stallTimerId = 0
+      window.clearTimeout(backoffTimerId)
+      backoffTimerId = 0
+      window.clearTimeout(signedReloadTimerId)
+      signedReloadTimerId = 0
+      pendingRetryRef.current = false
+    }
 
     const notifyFailure = () => {
+      clearAllTimers()
+      releaseCurrentSlot()
       if (failureNotifiedRef.current) return
       failureNotifiedRef.current = true
       onFailureRef.current?.()
     }
 
-    const switchToFallback = (img: HTMLImageElement) => {
-      if (!fallbackBaseSrc || activeSrcRef.current === fallbackBaseSrc) return false
-      activeSrcRef.current = fallbackBaseSrc
-      retriesRef.current = 0
-      reloadImage(img, fallbackBaseSrc)
-      return true
+    const applyReload = (img: HTMLImageElement, targetSrc: string, onApplied: () => void) => {
+      const nextSrc = retrySource(targetSrc)
+      img.removeAttribute('src')
+      if (nextSrc === targetSrc) {
+        signedReloadTimerId = window.setTimeout(() => {
+          signedReloadTimerId = 0
+          if (disposed || loadedRef.current) {
+            releaseCurrentSlot()
+            return
+          }
+          img.src = nextSrc
+          onApplied()
+        }, 0)
+        return
+      }
+      img.src = nextSrc
+      onApplied()
     }
 
     const scheduleStallCheck = () => {
-      timeoutId = window.setTimeout(() => {
-        if (disposed) return
-
+      window.clearTimeout(stallTimerId)
+      stallTimerId = window.setTimeout(() => {
+        stallTimerId = 0
+        if (disposed || loadedRef.current) return
         const img = imgRef.current
         if (!img) return
-        // Loaded fine — nothing to do.
-        if (img.complete && img.naturalWidth > 0) return
-        if (retriesRef.current >= retryLimit) {
-          if (switchToFallback(img)) {
+        if (img.complete && img.naturalWidth > 0) {
+          loadedRef.current = true
+          releaseCurrentSlot()
+          return
+        }
+        handleFailureEvent()
+      }, STALL_MS)
+    }
+
+    const scheduleQueuedReload = (targetSrc: string, attemptNumber: number) => {
+      if (disposed) return
+      pendingRetryRef.current = true
+      const jitter = Math.floor(Math.random() * RETRY_MAX_JITTER_MS)
+      const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, Math.max(0, attemptNumber - 1)) + jitter
+      backoffTimerId = window.setTimeout(() => {
+        backoffTimerId = 0
+        if (disposed || loadedRef.current) {
+          pendingRetryRef.current = false
+          return
+        }
+        releaseCurrentSlot()
+        releaseSlot = acquireRetrySlot(() => {
+          pendingRetryRef.current = false
+          if (disposed || loadedRef.current) {
+            releaseCurrentSlot()
+            return
+          }
+          const img = imgRef.current
+          if (!img) {
+            releaseCurrentSlot()
+            return
+          }
+          applyReload(img, targetSrc, () => {
             scheduleStallCheck()
+          })
+        })
+      }, delayMs)
+    }
+
+    const handleFailureEvent = () => {
+      if (disposed || loadedRef.current || pendingRetryRef.current) return
+      const img = imgRef.current
+      if (!img) return
+      window.clearTimeout(stallTimerId)
+      stallTimerId = 0
+      releaseCurrentSlot()
+
+      if (retriesRef.current >= retryLimit) {
+        if (activeSrcRef.current === baseSrc && fallbackBaseSrc && fallbackBaseSrc !== baseSrc) {
+          activeSrcRef.current = fallbackBaseSrc
+          retriesRef.current = 0
+          loadedRef.current = false
+          if (retryLimit === 0) {
+            applyReload(img, fallbackBaseSrc, () => {
+              scheduleStallCheck()
+            })
           } else {
-            notifyFailure()
+            scheduleQueuedReload(fallbackBaseSrc, 1)
           }
           return
         }
+        notifyFailure()
+        return
+      }
 
-        retriesRef.current += 1
-        reloadImage(img, activeSrcRef.current)
-        scheduleStallCheck()
-      }, STALL_MS)
+      retriesRef.current += 1
+      scheduleQueuedReload(activeSrcRef.current, retriesRef.current)
+    }
+
+    handleFailureEventRef.current = handleFailureEvent
+    handleLoadSuccessRef.current = () => {
+      loadedRef.current = true
+      clearAllTimers()
+      releaseCurrentSlot()
     }
 
     scheduleStallCheck()
 
     return () => {
       disposed = true
-      window.clearTimeout(timeoutId)
+      handleFailureEventRef.current = () => {}
+      handleLoadSuccessRef.current = () => {}
+      clearAllTimers()
+      releaseCurrentSlot()
     }
   }, [baseSrc, fallbackBaseSrc, retryLimit, shouldLoad])
 
@@ -164,26 +304,13 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       class={className}
       loading={loading}
       decoding="async"
-      onError={(event) => {
+      onLoad={() => {
         if (!shouldLoad) return
-        const img = event.currentTarget
-        if (retriesRef.current >= retryLimit) {
-          // Preserve transient-error recovery for the episode image before
-          // replacing a genuinely broken URL with the series poster.
-          if (activeSrcRef.current === baseSrc && fallbackBaseSrc && fallbackBaseSrc !== baseSrc) {
-            activeSrcRef.current = fallbackBaseSrc
-            retriesRef.current = 0
-            reloadImage(img, fallbackBaseSrc)
-            return
-          }
-          if (!failureNotifiedRef.current) {
-            failureNotifiedRef.current = true
-            onFailureRef.current?.()
-          }
-          return
-        }
-        retriesRef.current += 1
-        reloadImage(img, activeSrcRef.current)
+        handleLoadSuccessRef.current()
+      }}
+      onError={() => {
+        if (!shouldLoad) return
+        handleFailureEventRef.current()
       }}
     />
   )

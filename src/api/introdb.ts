@@ -1,4 +1,5 @@
 import { readStorage, removeStorage, writeStorage } from '../storage'
+import { readBoundedJson } from '../utils/boundedResponse'
 import { formatImdbId } from '../utils/imdb'
 
 export const INTRODB_API_BASE = 'https://api.introdb.app'
@@ -6,8 +7,10 @@ export const INTRODB_TIMEOUT_MS = 5000
 export const INTRODB_CACHE_MAX_ENTRIES = 100
 export const INTRODB_HIT_TTL_MS = 14 * 24 * 60 * 60 * 1000
 export const INTRODB_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const INTRODB_MAX_RESPONSE_BYTES = 128 * 1024
 
 const INTRODB_CACHE_STORAGE_KEY = 'kpuppy_introdb_cache'
+const PERSIST_DEBOUNCE_MS = 250
 
 export type IntroDbSegmentKind = 'intro' | 'recap' | 'outro'
 
@@ -54,6 +57,9 @@ interface IntroDbCacheEntry {
 }
 
 let memoryCache: Map<string, IntroDbCacheEntry> | null = null
+let persistTimer = 0
+let persistDirty = false
+let lifecycleBound = false
 
 function parseSegmentRange(raw: unknown): IntroDbSegmentRange | null {
   if (!raw || typeof raw !== 'object') return null
@@ -109,6 +115,14 @@ function loadCache(): Map<string, IntroDbCacheEntry> {
   return map
 }
 
+function serializeCacheMap(map: Map<string, IntroDbCacheEntry>): string {
+  const serialized: Record<string, IntroDbCacheEntry> = {}
+  for (const [key, entry] of map.entries()) {
+    serialized[key] = entry
+  }
+  return JSON.stringify(serialized)
+}
+
 function persistCache(map: Map<string, IntroDbCacheEntry>): void {
   const now = Date.now()
   for (const [key, entry] of map.entries()) {
@@ -119,11 +133,57 @@ function persistCache(map: Map<string, IntroDbCacheEntry>): void {
     if (oldestKey === undefined) break
     map.delete(oldestKey)
   }
-  const serialized: Record<string, IntroDbCacheEntry> = {}
-  for (const [key, entry] of map.entries()) {
-    serialized[key] = entry
+  if (map.size === 0) {
+    removeStorage(INTRODB_CACHE_STORAGE_KEY)
+    return
   }
-  writeStorage(INTRODB_CACHE_STORAGE_KEY, JSON.stringify(serialized))
+  while (map.size > 0) {
+    if (writeStorage(INTRODB_CACHE_STORAGE_KEY, serializeCacheMap(map))) {
+      return
+    }
+    const evictCount = Math.max(1, Math.ceil(map.size / 4))
+    for (let i = 0; i < evictCount; i += 1) {
+      const oldestKey = map.keys().next().value
+      if (oldestKey === undefined) break
+      map.delete(oldestKey)
+    }
+  }
+  removeStorage(INTRODB_CACHE_STORAGE_KEY)
+}
+
+function bindLifecycleFlush(): void {
+  if (lifecycleBound || typeof window === 'undefined') return
+  lifecycleBound = true
+  window.addEventListener('pagehide', () => { flushIntroDbCache() })
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        flushIntroDbCache()
+      }
+    })
+  }
+}
+
+export function flushIntroDbCache(): void {
+  if (persistTimer) {
+    window.clearTimeout(persistTimer)
+    persistTimer = 0
+  }
+  if (!persistDirty || !memoryCache) return
+  persistDirty = false
+  persistCache(memoryCache)
+}
+
+function schedulePersist(): void {
+  persistDirty = true
+  bindLifecycleFlush()
+  if (persistTimer) return
+  persistTimer = window.setTimeout(() => {
+    persistTimer = 0
+    if (!persistDirty || !memoryCache) return
+    persistDirty = false
+    persistCache(memoryCache)
+  }, PERSIST_DEBOUNCE_MS)
 }
 
 function getCachedEntry(key: string): { hit: boolean; value: IntroDbSegments | null } {
@@ -150,10 +210,20 @@ function setCachedEntry(key: string, value: IntroDbSegments | null, ttlMs: numbe
     expiresAt: now + ttlMs,
     updatedAt: now
   })
-  persistCache(cache)
+  while (cache.size > INTRODB_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+  schedulePersist()
 }
 
 export function clearIntroDbCache(): void {
+  if (persistTimer) {
+    window.clearTimeout(persistTimer)
+    persistTimer = 0
+  }
+  persistDirty = false
   memoryCache = null
   removeStorage(INTRODB_CACHE_STORAGE_KEY)
 }
@@ -201,11 +271,13 @@ export async function fetchIntroDbSegments(params: FetchIntroDbParams): Promise<
     timer = window.setTimeout(() => controller.abort(), timeoutMs)
   }
 
+  const fetchSignal = controller ? controller.signal : params.signal
+
   try {
     const url = buildIntroDbUrl(imdbId, isMovie, params.season, params.episode)
     const response = await fetch(url, {
       method: 'GET',
-      signal: controller ? controller.signal : params.signal
+      signal: fetchSignal
     })
 
     if (response.status === 404) {
@@ -217,7 +289,7 @@ export async function fetchIntroDbSegments(params: FetchIntroDbParams): Promise<
       return null
     }
 
-    const raw = (await response.json()) as Record<string, unknown>
+    const raw = await readBoundedJson<Record<string, unknown>>(response, INTRODB_MAX_RESPONSE_BYTES, fetchSignal)
     if (!raw || typeof raw !== 'object') return null
 
     const segments: IntroDbSegments = {

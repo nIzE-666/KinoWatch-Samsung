@@ -86,6 +86,7 @@ interface NavHistoryEntry {
 interface AppState {
   authenticated: boolean
   selectedMenuId: string
+  menuNavNonce: number
   itemId: number | null
   itemPreview: MovieItem | null
   refreshedItem: {
@@ -226,6 +227,7 @@ export function App() {
     const initial: AppState = {
       authenticated: isAuthenticated(),
       selectedMenuId: 'home',
+      menuNavNonce: 0,
       itemId: null,
       itemPreview: null,
       refreshedItem: null,
@@ -401,6 +403,7 @@ export function App() {
       ...prev,
       authenticated: false,
       selectedMenuId: 'home',
+      menuNavNonce: prev.menuNavNonce + 1,
       itemId: null,
       itemPreview: null,
       refreshedItem: null,
@@ -450,6 +453,7 @@ export function App() {
     setState(prev => ({
       ...prev,
       selectedMenuId: menuId,
+      menuNavNonce: prev.menuNavNonce + 1,
       menuFocusIndex: getMenuIndexById(menuId),
       focusArea: 'content',
       itemId: null,
@@ -978,11 +982,11 @@ export function App() {
 
         const savedAudio = getSavedAudioPreference(itemId)
         const initialAudioIndex = findAudioIndex(audios, savedAudio)
-        if ((localSettings.playerType === 'builtin' || isTizen()) && initialAudioIndex > 0 && resolvedStreamingType === 'hls') {
+        if ((__KINOWATCH_TIZEN_BUILD__ || localSettings.playerType === 'builtin' || isTizen()) && initialAudioIndex > 0 && resolvedStreamingType === 'hls') {
           streamUrl = withHlsAudioIndex(streamUrl, initialAudioIndex)
         }
 
-        if (localSettings.playerType === 'builtin' || isTizen()) {
+        if (__KINOWATCH_TIZEN_BUILD__ || localSettings.playerType === 'builtin' || isTizen()) {
           const available = getAvailableQualities(files)
           const initialQuality = preferredQuality && available.includes(preferredQuality)
             ? preferredQuality
@@ -997,7 +1001,7 @@ export function App() {
             player: {
               url: streamUrl,
               title,
-              poster: item.posters?.wide || item.posters?.big || item.posters?.medium,
+              poster: item.posters?.medium || item.posters?.small || item.posters?.big,
               audios,
               subtitles,
               files: files || [],
@@ -1266,7 +1270,7 @@ export function App() {
     )
   }
 
-  const PlaybackScreen = isTizen() ? SamsungPlaybackScreen : PlayerScreen
+  const PlaybackScreen = (__KINOWATCH_TIZEN_BUILD__ || isTizen()) ? SamsungPlaybackScreen : PlayerScreen
 
   const playbackErrorToast = state.playbackError ? (
     <div
@@ -1279,13 +1283,14 @@ export function App() {
   ) : null
 
   if (state.player) {
-    const useTizenLive = isTizen() && Boolean(state.player.isLive)
+    const useTizenLive = (__KINOWATCH_TIZEN_BUILD__ || isTizen()) && Boolean(state.player.isLive)
     return (
       <>
         <ErrorBoundary
           onBack={handleClosePlayer}
           onRetry={handleClosePlayer}
           retryLabel={t.exitPlayer}
+          resetKey={`${state.player.url}:${state.player.itemId}:${state.player.season ?? ''}:${state.player.episode ?? ''}`}
         >
           {useTizenLive ? (
             <SamsungLivePlayerScreen
@@ -1541,6 +1546,7 @@ export function App() {
         isMenuFocused={isMenuFocused}
         onMenuSelect={handleMenuSelect}
         onNavigateToMenu={handleNavigateToMenu}
+        resetKey={`${state.selectedMenuId}:${state.menuNavNonce}:${state.itemId ?? ''}:${state.seriesId ?? ''}:${state.searchInstance}:${state.categoryFilterNonce}`}
       >
         <div class="screen-stack">
           <div
@@ -1558,7 +1564,7 @@ export function App() {
         </div>
       )}
       {playbackErrorToast}
-      <RemoteDebugOverlay />
+      {import.meta.env.DEV && <RemoteDebugOverlay />}
     </>
   )
 }

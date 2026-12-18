@@ -1,6 +1,8 @@
 interface CacheEntry<T> {
   data: T
   timestamp: number
+  ttl?: number
+  weight: number
 }
 
 interface InflightEntry {
@@ -10,14 +12,20 @@ interface InflightEntry {
   subscribers: number
 }
 
+export type CacheLookupResult<T> =
+  | { hit: true; value: T }
+  | { hit: false }
+
 const cache = new Map<string, CacheEntry<unknown>>()
 const inflight = new Map<string, InflightEntry>()
 const keyRevisions = new Map<string, number>()
 let invalidationVersion = 0
 let writeRevisionCounter = 0
+let totalCacheWeight = 0
 
 const DEFAULT_TTL = 5 * 60 * 1000
 export const MAX_CACHE_ENTRIES = 250
+export const MAX_CACHE_WEIGHT_BYTES = 2 * 1024 * 1024
 
 function createAbortError(): Error {
   if (typeof DOMException !== 'undefined') {
@@ -34,6 +42,73 @@ function matchesCachePattern(key: string, pattern: string): boolean {
   return key.startsWith(`${pattern}:`) || key.startsWith(`${pattern}_`)
 }
 
+/**
+ * Fast approximate memory-weight estimator (bytes) without calling `JSON.stringify`.
+ * Accounts for strings, arrays (seasons/episodes/videos/items), and nested objects.
+ */
+export function estimateCacheWeight(value: unknown, depth = 0): number {
+  if (value === null || value === undefined) return 8
+  const type = typeof value
+  if (type === 'boolean' || type === 'number') return 8
+  if (type === 'string') return 16 + (value as string).length * 2
+  if (depth >= 5) return 64
+
+  if (Array.isArray(value)) {
+    const len = value.length
+    if (len === 0) return 32
+    const sampleCount = Math.min(len, 128)
+    let sum = 32
+    for (let i = 0; i < sampleCount; i += 1) {
+      sum += estimateCacheWeight(value[i], depth + 1)
+    }
+    if (len > sampleCount) {
+      const avg = (sum - 32) / sampleCount
+      sum += Math.round(avg * (len - sampleCount))
+    }
+    return sum
+  }
+
+  if (type === 'object') {
+    const obj = value as Record<string, unknown>
+    const keys = Object.keys(obj)
+    let sum = 48
+    const maxKeys = Math.min(keys.length, 64)
+    for (let i = 0; i < maxKeys; i += 1) {
+      const k = keys[i]
+      sum += 16 + k.length * 2 + estimateCacheWeight(obj[k], depth + 1)
+    }
+    if (keys.length > maxKeys) {
+      sum += (keys.length - maxKeys) * 64
+    }
+    return sum
+  }
+
+  return 16
+}
+
+function deleteCacheKey(key: string): void {
+  const existing = cache.get(key)
+  if (!existing) return
+  cache.delete(key)
+  totalCacheWeight = Math.max(0, totalCacheWeight - existing.weight)
+}
+
+function pruneExpiredEntries(now: number): void {
+  for (const [key, entry] of cache.entries()) {
+    const entryTtl = entry.ttl ?? DEFAULT_TTL
+    if (now - entry.timestamp > entryTtl) {
+      deleteCacheKey(key)
+      if (!inflight.has(key) && !inflight.has(`${key}:refresh`)) {
+        keyRevisions.delete(key)
+      }
+    }
+  }
+}
+
+export function getCacheStats(): { size: number; totalWeight: number } {
+  return { size: cache.size, totalWeight: totalCacheWeight }
+}
+
 export function getInvalidationVersion(): number {
   return invalidationVersion
 }
@@ -48,9 +123,9 @@ export function isCacheWriteCurrent(key: string, revision: number): boolean {
   return keyRevisions.get(key) === revision
 }
 
-export function setCacheIfCurrent<T>(key: string, revision: number, data: T): boolean {
+export function setCacheIfCurrent<T>(key: string, revision: number, data: T, ttl?: number): boolean {
   if (!isCacheWriteCurrent(key, revision)) return false
-  setCache(key, data)
+  setCache(key, data, ttl)
   return true
 }
 
@@ -59,39 +134,61 @@ export function getCachedEntriesByPrefix<T>(prefix: string): Array<[string, T]> 
   const result: Array<[string, T]> = []
   for (const [key, entry] of cache.entries()) {
     if (!key.startsWith(prefix)) continue
-    if (now - entry.timestamp > DEFAULT_TTL) continue
+    const entryTtl = entry.ttl ?? DEFAULT_TTL
+    if (now - entry.timestamp > entryTtl) continue
     result.push([key, entry.data as T])
   }
   return result
 }
 
-export function getCached<T>(key: string, ttl: number = DEFAULT_TTL): T | null {
+/**
+ * Explicit cache lookup distinguishing a cached `null` hit from a cache miss (#59).
+ */
+export function getCacheEntry<T>(key: string, ttl: number = DEFAULT_TTL): CacheLookupResult<T> {
   const entry = cache.get(key)
-  if (!entry) return null
+  if (!entry) return { hit: false }
 
-  if (Date.now() - entry.timestamp > ttl) {
-    cache.delete(key)
-    return null
+  const effectiveTtl = entry.ttl !== undefined ? Math.min(ttl, entry.ttl) : ttl
+  if (Date.now() - entry.timestamp > effectiveTtl) {
+    deleteCacheKey(key)
+    return { hit: false }
   }
 
   // Refresh LRU recency in Map insertion order.
   cache.delete(key)
   cache.set(key, entry)
-  return entry.data as T
+  return { hit: true, value: entry.data as T }
 }
 
-export function setCache<T>(key: string, data: T): void {
+export function getCached<T>(key: string, ttl: number = DEFAULT_TTL): T | null {
+  const lookup = getCacheEntry<T>(key, ttl)
+  return lookup.hit ? lookup.value : null
+}
+
+export function setCache<T>(key: string, data: T, ttl?: number): void {
+  const now = Date.now()
   if (cache.has(key)) {
-    cache.delete(key)
+    deleteCacheKey(key)
   }
-  cache.set(key, {
+  pruneExpiredEntries(now)
+
+  const weight = estimateCacheWeight(data)
+  const entry: CacheEntry<T> = {
     data,
-    timestamp: Date.now()
-  })
-  while (cache.size > MAX_CACHE_ENTRIES) {
+    timestamp: now,
+    ...(ttl !== undefined ? { ttl } : {}),
+    weight
+  }
+  cache.set(key, entry)
+  totalCacheWeight += weight
+
+  while (
+    cache.size > MAX_CACHE_ENTRIES ||
+    (totalCacheWeight > MAX_CACHE_WEIGHT_BYTES && cache.size > 1)
+  ) {
     const oldestKey = cache.keys().next().value
     if (oldestKey === undefined) break
-    cache.delete(oldestKey)
+    deleteCacheKey(oldestKey)
     if (!inflight.has(oldestKey) && !inflight.has(`${oldestKey}:refresh`)) {
       keyRevisions.delete(oldestKey)
     }
@@ -102,6 +199,7 @@ export function invalidateCache(pattern?: string): void {
   invalidationVersion += 1
   if (!pattern) {
     cache.clear()
+    totalCacheWeight = 0
     keyRevisions.clear()
     for (const entry of inflight.values()) {
       entry.invalidated = true
@@ -110,17 +208,17 @@ export function invalidateCache(pattern?: string): void {
     return
   }
 
-  for (const key of cache.keys()) {
+  for (const key of Array.from(cache.keys())) {
     if (matchesCachePattern(key, pattern)) {
-      cache.delete(key)
+      deleteCacheKey(key)
     }
   }
-  for (const key of keyRevisions.keys()) {
+  for (const key of Array.from(keyRevisions.keys())) {
     if (matchesCachePattern(key, pattern)) {
       keyRevisions.delete(key)
     }
   }
-  for (const [key, entry] of inflight.entries()) {
+  for (const [key, entry] of Array.from(inflight.entries())) {
     if (matchesCachePattern(key, pattern)) {
       entry.invalidated = true
       inflight.delete(key)
@@ -191,6 +289,11 @@ export interface InflightOptions {
   signal?: AbortSignal
 }
 
+export interface CachedFetchOptions extends InflightOptions {
+  /** Shorter TTL used when the fetched result is `null` / `undefined` (#59). */
+  negativeTtl?: number
+}
+
 /** Share one in-flight Promise per key so parallel callers do not duplicate network. */
 export function withInflight<T>(
   key: string,
@@ -238,21 +341,24 @@ export async function cachedFetch<T>(
   key: string,
   fetchFn: (transportSignal?: AbortSignal) => Promise<T>,
   ttl?: number,
-  options?: InflightOptions
+  options?: CachedFetchOptions
 ): Promise<T> {
   const signal = options?.signal
   if (signal?.aborted) {
     throw createAbortError()
   }
 
-  const cached = getCached<T>(key, ttl)
-  if (cached) return cached
+  const cached = getCacheEntry<T>(key, ttl)
+  if (cached.hit) return cached.value
 
   return withInflight(key, async (isCurrent, transportSignal) => {
     const rev = beginCacheWrite(key)
     const result = await fetchFn(transportSignal)
     if (isCurrent()) {
-      setCacheIfCurrent(key, rev, result)
+      const entryTtl = (result === null || result === undefined) && options?.negativeTtl !== undefined
+        ? options.negativeTtl
+        : ttl
+      setCacheIfCurrent(key, rev, result, entryTtl)
     }
     return result
   }, { signal })
@@ -299,7 +405,7 @@ export function fetchWithRefresh<T>(
       const rev = beginCacheWrite(key)
       const result = await fetchFn(transportSignal)
       if (isCurrent()) {
-        setCacheIfCurrent(key, rev, result)
+        setCacheIfCurrent(key, rev, result, options?.ttl)
       }
       return result
     }, { signal })
@@ -310,16 +416,16 @@ export function fetchWithRefresh<T>(
     return subscribeToInflight<T>(refreshKey, activeRefresh, signal)
   }
 
-  const cached = getCached<T>(key, options?.ttl)
-  if (cached) {
-    return Promise.resolve(cached)
+  const cached = getCacheEntry<T>(key, options?.ttl)
+  if (cached.hit) {
+    return Promise.resolve(cached.value)
   }
 
   return withInflight(key, async (isCurrent, transportSignal) => {
     const rev = beginCacheWrite(key)
     const result = await fetchFn(transportSignal)
     if (isCurrent()) {
-      setCacheIfCurrent(key, rev, result)
+      setCacheIfCurrent(key, rev, result, options?.ttl)
     }
     return result
   }, { signal })

@@ -1,4 +1,5 @@
 import { readStorage, removeStorage, writeStorage } from '../storage'
+import { readBoundedJson } from '../utils/boundedResponse'
 import { formatImdbId } from '../utils/imdb'
 
 export const TVMAZE_API_BASE = 'https://api.tvmaze.com'
@@ -6,10 +7,14 @@ export const TVMAZE_TIMEOUT_MS = 5000
 export const TVMAZE_CACHE_MAX_SHOWS = 80
 export const TVMAZE_ACTIVE_TTL_MS = 24 * 60 * 60 * 1000
 export const TVMAZE_ENDED_OR_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const TVMAZE_MAX_LOOKUP_BYTES = 128 * 1024
+export const TVMAZE_MAX_EPISODES_BYTES = 1536 * 1024
 
 const TVMAZE_CACHE_STORAGE_KEY = 'kpuppy_tvmaze_cache'
 const DAY_MS = 24 * 60 * 60 * 1000
 const MAX_CACHED_EPISODES_PER_SHOW = 40
+const MAX_EPISODE_NAME_LENGTH = 120
+const PERSIST_DEBOUNCE_MS = 250
 
 export interface TvMazeEpisode {
   id: number
@@ -30,6 +35,8 @@ export interface TvMazeShowSchedule {
 
 export interface UpcomingEpisodeInfo extends TvMazeEpisode {
   daysUntil: number
+  /** Local-timezone calendar ISO date (YYYY-MM-DD) for display. */
+  displayDate?: string
 }
 
 interface TvMazeCacheEntry {
@@ -38,21 +45,51 @@ interface TvMazeCacheEntry {
   updatedAt: number
 }
 
-let memoryCache: Map<string, TvMazeCacheEntry> | null = null
+interface CalendarDay {
+  dayNum: number
+  isoDate: string
+}
 
-function parseIsoDayUtcMs(airdate: string): number | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec((airdate || '').trim())
+let memoryCache: Map<string, TvMazeCacheEntry> | null = null
+let persistTimer = 0
+let persistDirty = false
+let lifecycleBound = false
+
+function formatCalendarIso(year: number, monthIndex: number, day: number): string {
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+function getLocalCalendarDay(timestampMs: number): CalendarDay {
+  const d = new Date(timestampMs)
+  const year = d.getFullYear()
+  const month = d.getMonth()
+  const day = d.getDate()
+  return {
+    dayNum: Math.floor(Date.UTC(year, month, day) / DAY_MS),
+    isoDate: formatCalendarIso(year, month, day)
+  }
+}
+
+function parseCalendarIsoDate(airdate: string): CalendarDay | null {
+  const trimmed = (airdate || '').trim()
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
   if (!match) return null
   const year = Number(match[1])
   const month = Number(match[2]) - 1
   const day = Number(match[3])
   const utc = Date.UTC(year, month, day)
-  return Number.isFinite(utc) ? utc : null
+  if (!Number.isFinite(utc)) return null
+  return {
+    dayNum: Math.floor(utc / DAY_MS),
+    isoDate: trimmed
+  }
 }
 
-function getUtcDayStartMs(timestampMs: number): number {
-  const d = new Date(timestampMs)
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+/** Milliseconds until the next local calendar midnight (plus a small safety margin). */
+export function getMsUntilNextLocalMidnight(nowMs: number = Date.now()): number {
+  const now = new Date(nowMs)
+  const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 50).getTime()
+  return Math.max(1000, nextMidnight - nowMs)
 }
 
 function getEpisodeSortMs(episode: TvMazeEpisode): number | null {
@@ -60,25 +97,25 @@ function getEpisodeSortMs(episode: TvMazeEpisode): number | null {
     const parsed = Date.parse(episode.airstamp)
     if (Number.isFinite(parsed)) return parsed
   }
-  return parseIsoDayUtcMs(episode.airdate)
+  const day = parseCalendarIsoDate(episode.airdate)
+  return day ? day.dayNum * DAY_MS : null
 }
 
-function evaluateUpcoming(episode: TvMazeEpisode, nowMs: number, todayUtcMs: number): UpcomingEpisodeInfo | null {
-  const airDayMs = parseIsoDayUtcMs(episode.airdate)
+function evaluateUpcoming(episode: TvMazeEpisode, nowMs: number, todayLocal: CalendarDay): UpcomingEpisodeInfo | null {
   const airStampMs = episode.airstamp ? Date.parse(episode.airstamp) : NaN
   const hasValidStamp = Number.isFinite(airStampMs)
 
   if (hasValidStamp) {
     if (airStampMs <= nowMs) return null
-    const daysUntil = airDayMs !== null
-      ? Math.max(0, Math.round((airDayMs - todayUtcMs) / DAY_MS))
-      : Math.max(0, Math.floor((airStampMs - nowMs) / DAY_MS))
-    return { ...episode, daysUntil }
+    const airLocal = getLocalCalendarDay(airStampMs)
+    const daysUntil = Math.max(0, airLocal.dayNum - todayLocal.dayNum)
+    return { ...episode, daysUntil, displayDate: airLocal.isoDate }
   }
 
-  if (airDayMs === null || airDayMs < todayUtcMs) return null
-  const daysUntil = Math.max(0, Math.round((airDayMs - todayUtcMs) / DAY_MS))
-  return { ...episode, daysUntil }
+  const parsedAirDay = parseCalendarIsoDate(episode.airdate)
+  if (parsedAirDay === null || parsedAirDay.dayNum < todayLocal.dayNum) return null
+  const daysUntil = Math.max(0, parsedAirDay.dayNum - todayLocal.dayNum)
+  return { ...episode, daysUntil, displayDate: parsedAirDay.isoDate }
 }
 
 /** Find the earliest upcoming unaired episode at `now`. */
@@ -87,12 +124,12 @@ export function findNextUpcomingEpisode(
   now: number = Date.now()
 ): UpcomingEpisodeInfo | null {
   if (!Array.isArray(episodes) || episodes.length === 0) return null
-  const todayUtcMs = getUtcDayStartMs(now)
+  const todayLocal = getLocalCalendarDay(now)
   let best: UpcomingEpisodeInfo | null = null
   let bestSortMs = Number.POSITIVE_INFINITY
 
   for (const episode of episodes) {
-    const candidate = evaluateUpcoming(episode, now, todayUtcMs)
+    const candidate = evaluateUpcoming(episode, now, todayLocal)
     if (!candidate) continue
     const sortMs = getEpisodeSortMs(candidate) ?? Number.POSITIVE_INFINITY
     if (
@@ -119,13 +156,13 @@ export function getUpcomingEpisodesForSeason(
   const existingSet = existingEpisodeNumbers instanceof Set
     ? existingEpisodeNumbers
     : new Set(existingEpisodeNumbers)
-  const todayUtcMs = getUtcDayStartMs(now)
+  const todayLocal = getLocalCalendarDay(now)
   const upcoming: UpcomingEpisodeInfo[] = []
 
   for (const episode of episodes) {
     if (episode.season !== seasonNumber) continue
     if (existingSet.has(episode.number)) continue
-    const candidate = evaluateUpcoming(episode, now, todayUtcMs)
+    const candidate = evaluateUpcoming(episode, now, todayLocal)
     if (candidate) upcoming.push(candidate)
   }
 
@@ -159,6 +196,14 @@ function loadCache(): Map<string, TvMazeCacheEntry> {
   return map
 }
 
+function serializeCacheMap(map: Map<string, TvMazeCacheEntry>): string {
+  const serialized: Record<string, TvMazeCacheEntry> = {}
+  for (const [key, entry] of map.entries()) {
+    serialized[key] = entry
+  }
+  return JSON.stringify(serialized)
+}
+
 function persistCache(map: Map<string, TvMazeCacheEntry>): void {
   const now = Date.now()
   for (const [key, entry] of map.entries()) {
@@ -169,11 +214,57 @@ function persistCache(map: Map<string, TvMazeCacheEntry>): void {
     if (oldestKey === undefined) break
     map.delete(oldestKey)
   }
-  const serialized: Record<string, TvMazeCacheEntry> = {}
-  for (const [key, entry] of map.entries()) {
-    serialized[key] = entry
+  if (map.size === 0) {
+    removeStorage(TVMAZE_CACHE_STORAGE_KEY)
+    return
   }
-  writeStorage(TVMAZE_CACHE_STORAGE_KEY, JSON.stringify(serialized))
+  while (map.size > 0) {
+    if (writeStorage(TVMAZE_CACHE_STORAGE_KEY, serializeCacheMap(map))) {
+      return
+    }
+    const evictCount = Math.max(1, Math.ceil(map.size / 4))
+    for (let i = 0; i < evictCount; i += 1) {
+      const oldestKey = map.keys().next().value
+      if (oldestKey === undefined) break
+      map.delete(oldestKey)
+    }
+  }
+  removeStorage(TVMAZE_CACHE_STORAGE_KEY)
+}
+
+function bindLifecycleFlush(): void {
+  if (lifecycleBound || typeof window === 'undefined') return
+  lifecycleBound = true
+  window.addEventListener('pagehide', () => { flushTvMazeCache() })
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        flushTvMazeCache()
+      }
+    })
+  }
+}
+
+export function flushTvMazeCache(): void {
+  if (persistTimer) {
+    window.clearTimeout(persistTimer)
+    persistTimer = 0
+  }
+  if (!persistDirty || !memoryCache) return
+  persistDirty = false
+  persistCache(memoryCache)
+}
+
+function schedulePersist(): void {
+  persistDirty = true
+  bindLifecycleFlush()
+  if (persistTimer) return
+  persistTimer = window.setTimeout(() => {
+    persistTimer = 0
+    if (!persistDirty || !memoryCache) return
+    persistDirty = false
+    persistCache(memoryCache)
+  }, PERSIST_DEBOUNCE_MS)
 }
 
 function getCachedSchedule(imdbId: string): { hit: boolean; value: TvMazeShowSchedule | null } {
@@ -199,17 +290,27 @@ function setCachedSchedule(imdbId: string, value: TvMazeShowSchedule | null, ttl
     expiresAt: now + ttlMs,
     updatedAt: now
   })
-  persistCache(cache)
+  while (cache.size > TVMAZE_CACHE_MAX_SHOWS) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+  schedulePersist()
 }
 
 export function clearTvMazeCache(): void {
+  if (persistTimer) {
+    window.clearTimeout(persistTimer)
+    persistTimer = 0
+  }
+  persistDirty = false
   memoryCache = null
   removeStorage(TVMAZE_CACHE_STORAGE_KEY)
 }
 
 function normalizeEpisodes(raw: unknown, nowMs: number = Date.now()): TvMazeEpisode[] {
   if (!Array.isArray(raw)) return []
-  const cutoff = getUtcDayStartMs(nowMs) - 2 * DAY_MS
+  const cutoff = getLocalCalendarDay(nowMs).dayNum * DAY_MS - 2 * DAY_MS
   const upcoming: TvMazeEpisode[] = []
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
@@ -221,11 +322,12 @@ function normalizeEpisodes(raw: unknown, nowMs: number = Date.now()): TvMazeEpis
       continue
     }
     const rawId = Number(rec.id)
+    const rawName = typeof rec.name === 'string' ? rec.name.trim() : ''
     const episode: TvMazeEpisode = {
       id: Number.isFinite(rawId) && rawId > 0 ? rawId : season * 10000 + number,
       season,
       number,
-      name: typeof rec.name === 'string' ? rec.name.trim() : '',
+      name: rawName.length > MAX_EPISODE_NAME_LENGTH ? rawName.slice(0, MAX_EPISODE_NAME_LENGTH) : rawName,
       airdate,
       airstamp: typeof rec.airstamp === 'string' && rec.airstamp.trim() ? rec.airstamp.trim() : null
     }
@@ -292,11 +394,12 @@ export async function fetchTvMazeSchedule(
     }
     if (!lookupRes.ok) return null
 
-    const showData = (await lookupRes.json()) as Record<string, unknown>
+    const showData = await readBoundedJson<Record<string, unknown>>(lookupRes, TVMAZE_MAX_LOOKUP_BYTES, fetchSignal)
     const showId = Number(showData?.id)
     if (!Number.isFinite(showId) || showId <= 0) return null
 
-    const showName = typeof showData.name === 'string' ? showData.name.trim() : ''
+    const rawShowName = typeof showData.name === 'string' ? showData.name.trim() : ''
+    const showName = rawShowName.length > MAX_EPISODE_NAME_LENGTH ? rawShowName.slice(0, MAX_EPISODE_NAME_LENGTH) : rawShowName
     const showStatus = typeof showData.status === 'string' ? showData.status.trim() : ''
 
     const episodesRes = await fetch(
@@ -310,7 +413,7 @@ export async function fetchTvMazeSchedule(
     }
     if (!episodesRes.ok) return null
 
-    const rawEpisodes = await episodesRes.json()
+    const rawEpisodes = await readBoundedJson<unknown>(episodesRes, TVMAZE_MAX_EPISODES_BYTES, fetchSignal)
     const episodes = normalizeEpisodes(rawEpisodes)
     const schedule: TvMazeShowSchedule = {
       imdbId,

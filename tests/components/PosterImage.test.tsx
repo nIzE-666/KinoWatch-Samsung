@@ -27,6 +27,9 @@ describe('PosterImage', () => {
     const img = container.querySelector('img') as HTMLImageElement
 
     fireEvent.error(img)
+    act(() => {
+      vi.advanceTimersByTime(700)
+    })
 
     expect(img.getAttribute('src')).toContain('https://example.com/p.jpg?_kpuppy_retry=')
   })
@@ -41,7 +44,12 @@ describe('PosterImage', () => {
     )
     const img = container.querySelector('img') as HTMLImageElement
 
-    for (let attempt = 0; attempt < 4; attempt += 1) fireEvent.error(img)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      fireEvent.error(img)
+      act(() => {
+        vi.advanceTimersByTime(2500)
+      })
+    }
 
     expect(img.getAttribute('src')).toContain('https://example.com/series.jpg?_kpuppy_retry=')
   })
@@ -53,7 +61,12 @@ describe('PosterImage', () => {
     )
     const img = container.querySelector('img') as HTMLImageElement
 
-    for (let attempt = 0; attempt < 7; attempt += 1) fireEvent.error(img)
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      fireEvent.error(img)
+      act(() => {
+        vi.advanceTimersByTime(2500)
+      })
+    }
     expect(onFailure).not.toHaveBeenCalled()
 
     fireEvent.error(img)

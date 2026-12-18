@@ -12,6 +12,29 @@ interface FolderDialogProps {
   onConfirm: (index?: number) => void
 }
 
+function scrollOptionIntoContainer(container: HTMLElement, focused: HTMLElement): void {
+  const containerRect = container.getBoundingClientRect()
+  const itemRect = focused.getBoundingClientRect()
+  if (containerRect.height > 0 && itemRect.height > 0) {
+    const itemTop = itemRect.top - containerRect.top + container.scrollTop
+    const itemHeight = itemRect.height
+    const viewHeight = container.clientHeight || containerRect.height
+    if (itemTop < container.scrollTop) {
+      container.scrollTop = Math.max(0, itemTop)
+    } else if (itemTop + itemHeight > container.scrollTop + viewHeight) {
+      container.scrollTop = Math.max(0, itemTop + itemHeight - viewHeight)
+    }
+    return
+  }
+  const top = focused.offsetTop
+  const height = focused.offsetHeight
+  if (top < container.scrollTop) {
+    container.scrollTop = Math.max(0, top)
+  } else if (container.clientHeight > 0 && top + height > container.scrollTop + container.clientHeight) {
+    container.scrollTop = Math.max(0, top + height - container.clientHeight)
+  }
+}
+
 export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error = null, onRetry, onSelect, onConfirm }: FolderDialogProps) {
   const { t } = useI18n()
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -20,19 +43,22 @@ export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error
     const container = dialogRef.current
     const focused = container?.querySelector('.item-folder-option.focused') as HTMLElement | null
     if (!container || !focused) return
-    const top = focused.offsetTop
-    const height = focused.offsetHeight
-    if (top < container.scrollTop) {
-      container.scrollTop = top
-    } else if (top + height > container.scrollTop + container.clientHeight) {
-      container.scrollTop = top + height - container.clientHeight
-    }
+    scrollOptionIntoContainer(container, focused)
   }, [focusedIndex, folders.length])
+
+  const activeFolder = folders[focusedIndex]
+  const activeDescendantId = activeFolder ? `folder-option-${activeFolder.id}` : undefined
 
   return (
     <div class="item-folder-dialog-overlay">
-      <div class="item-folder-dialog" ref={dialogRef}>
-        <h2>{t.addToBookmarks}</h2>
+      <div
+        class="item-folder-dialog"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="folder-dialog-title"
+      >
+        <h2 id="folder-dialog-title">{t.addToBookmarks}</h2>
         {error ? (
           <div class="item-folder-error" role="alert">
             <p class="item-folder-error-message">{error}</p>
@@ -48,21 +74,35 @@ export function FolderDialog({ folders, bookmarkedFolderIds, focusedIndex, error
           </div>
         ) : (
           <>
-            <div class="item-folder-list">
-              {folders.map((folder, idx) => (
-                <div
-                  key={folder.id}
-                  class={`item-folder-option ${focusedIndex === idx ? 'focused' : ''}`}
-                  onMouseEnter={() => onSelect(idx)}
-                  onClick={() => onConfirm(idx)}
-                >
-                  <span class="item-folder-name">{folder.title}</span>
-                  {bookmarkedFolderIds.includes(folder.id) && (
-                    <span class="item-folder-added">✓</span>
-                  )}
-                  <span class="item-folder-count">{folder.count}</span>
-                </div>
-              ))}
+            <div
+              class="item-folder-list"
+              role="listbox"
+              aria-label={t.addToBookmarks}
+              aria-activedescendant={activeDescendantId}
+            >
+              {folders.map((folder, idx) => {
+                const isBookmarked = bookmarkedFolderIds.includes(folder.id)
+                const isFocused = focusedIndex === idx
+                return (
+                  <div
+                    key={folder.id}
+                    id={`folder-option-${folder.id}`}
+                    role="option"
+                    aria-selected={isFocused ? 'true' : 'false'}
+                    aria-checked={isBookmarked ? 'true' : 'false'}
+                    tabIndex={isFocused ? 0 : -1}
+                    class={`item-folder-option ${isFocused ? 'focused' : ''}`}
+                    onMouseEnter={() => onSelect(idx)}
+                    onClick={() => onConfirm(idx)}
+                  >
+                    <span class="item-folder-name">{folder.title}</span>
+                    {isBookmarked && (
+                      <span class="item-folder-added" aria-hidden="true">✓</span>
+                    )}
+                    <span class="item-folder-count">{folder.count}</span>
+                  </div>
+                )
+              })}
             </div>
             {folders.length === 0 && (
               <p class="item-folder-empty">{t.errorNoItems}</p>
