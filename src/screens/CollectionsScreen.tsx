@@ -4,6 +4,7 @@ import { MovieCard } from '../components/MovieCard'
 import { GridScreen } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers, useScrollToFocused } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
+import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
 import { MovieSortMode, sortMovieItems } from '../utils/sortMovies'
 import '../styles/category.css'
@@ -50,6 +51,10 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [items, setItems] = useState<MovieItem[]>([])
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [collectionsError, setCollectionsError] = useState<string | null>(null)
+  const [itemsError, setItemsError] = useState<string | null>(null)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
+  const [loadMoreRetryFocused, setLoadMoreRetryFocused] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const [viewMode, setViewMode] = useState<ViewMode>('collections')
@@ -60,6 +65,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [savedCollectionIndex, setSavedCollectionIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
   const mountedRef = useRef(true)
+  const loadingMoreRef = useRef(false)
   const itemsRequestIdRef = useRef(0)
   const ensureAllInflightRef = useRef<Promise<Collection[]> | null>(null)
   const viewModeRef = useRef<ViewMode>(viewMode)
@@ -73,10 +79,16 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const { itemsPerRow, cardWidth } = useGridLayout('.category-grid', 240, [items.length, viewMode])
 
   const loadCollectionsPage = useCallback(async (page: number, append: boolean) => {
-    if (page > 1) {
+    if (append) {
+      loadingMoreRef.current = true
       setLoadingMore(true)
+      setLoadMoreError(null)
+      setLoadMoreRetryFocused(false)
     } else {
       setLoading(true)
+      setCollectionsError(null)
+      setLoadMoreError(null)
+      setLoadMoreRetryFocused(false)
     }
 
     try {
@@ -92,24 +104,30 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       }
       setHasMore(page < response.pagination.total)
       setCurrentPage(page)
+      setCollectionsError(null)
+      setLoadMoreError(null)
     } catch (err) {
       if (!mountedRef.current) return
       if (import.meta.env.DEV) console.error('Failed to load collections:', err)
-      if (!append) {
+      if (append) {
+        setLoadMoreError(t.errorLoading)
+      } else {
         setCollections([])
         setHasMore(false)
+        setCollectionsError(t.errorLoading)
       }
     } finally {
       if (mountedRef.current) {
+        loadingMoreRef.current = false
         setLoading(false)
         setLoadingMore(false)
       }
     }
-  }, [])
+  }, [t.errorLoading])
 
   useEffect(() => {
     mountedRef.current = true
-    loadCollectionsPage(1, false)
+    void loadCollectionsPage(1, false)
     return () => {
       mountedRef.current = false
       itemsRequestIdRef.current += 1
@@ -117,8 +135,8 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   }, [loadCollectionsPage])
 
   const loadMore = useCallback(() => {
-    if (!loadingMore && hasMoreRef.current) {
-      loadCollectionsPage(currentPageRef.current + 1, true)
+    if (!loadingMore && !loadingMoreRef.current && hasMoreRef.current) {
+      void loadCollectionsPage(currentPageRef.current + 1, true)
     }
   }, [loadingMore, loadCollectionsPage])
 
@@ -192,6 +210,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     setSavedCollectionIndex(collectionIndex)
     setSelectedCollection(collection)
     setItems([])
+    setItemsError(null)
     setItemSortMode('default')
     setViewMode('items')
     setFocusedIndex(0)
@@ -200,22 +219,23 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       const data = await getCollectionItems(collection.id)
       if (itemsRequestIdRef.current !== requestId) return
       setItems(data)
+      setItemsError(null)
     } catch (err) {
       if (itemsRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load collection items:', err)
-      setViewMode('collections')
-      setSelectedCollection(null)
-      setFocusedIndex(collectionIndex)
+      setItems([])
+      setItemsError(t.errorLoading)
     } finally {
       if (itemsRequestIdRef.current === requestId) {
         setLoading(false)
       }
     }
-  }, [])
+  }, [t.errorLoading])
 
   const goBackToCollections = useCallback(() => {
     itemsRequestIdRef.current += 1
     setLoading(false)
+    setItemsError(null)
     setViewMode('collections')
     setSelectedCollection(null)
     setItems([])
@@ -268,6 +288,16 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   }, [ensureAllLoaded, language])
 
   const collectionsHandlers = useMemo(() => {
+    if (loadMoreRetryFocused) {
+      return {
+        onUp: () => setLoadMoreRetryFocused(false),
+        onLeft: onNavigateToMenu,
+        onBack: onNavigateToMenu,
+        onEnter: loadMore
+      }
+    }
+    const currentRow = Math.floor(focusedIndex / COLLECTIONS_COLUMNS)
+    const totalRows = Math.ceil(collections.length / COLLECTIONS_COLUMNS)
     const gridHandlers = createGridNavigationHandlers({
       itemCount: collections.length,
       itemsPerRow: COLLECTIONS_COLUMNS,
@@ -275,20 +305,21 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       setFocusedIndex,
       onSelect: (index) => {
         const collection = collections[index]
-        if (collection) loadCollectionItems(collection, index)
+        if (collection) void loadCollectionItems(collection, index)
       },
-      onLeftEdge: onNavigateToMenu,
-      onBottomEdge: () => {
-        if (hasMore) loadMore()
-      }
+      onLeftEdge: onNavigateToMenu
     })
 
     return {
       ...gridHandlers,
       onDown: () => {
+        if (currentRow >= totalRows - 1 && loadMoreError && !loadingMore) {
+          setLoadMoreRetryFocused(true)
+          return
+        }
         gridHandlers.onDown?.()
         const nextRowStart = focusedIndex + COLLECTIONS_COLUMNS
-        if (nextRowStart >= collections.length - getPageJumpSize() && hasMore) {
+        if (!loadMoreError && nextRowStart >= collections.length - getPageJumpSize() && hasMore) {
           loadMore()
         }
       },
@@ -299,6 +330,9 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       onBack: onNavigateToMenu
     }
   }, [
+    loadMoreRetryFocused,
+    loadMoreError,
+    loadingMore,
     collections,
     focusedIndex,
     onNavigateToMenu,
@@ -339,9 +373,12 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     onLeft: onNavigateToMenu
   }), [viewMode, goBackToCollections, onNavigateToMenu])
 
+  const showCollectionsError = viewMode === 'collections' && Boolean(collectionsError) && collections.length === 0 && !loading
+  const showItemsError = viewMode === 'items' && Boolean(itemsError) && items.length === 0 && !loading
+
   useKeyboardNavigation(
     loading ? loadingHandlers : (viewMode === 'collections' ? collectionsHandlers : itemsHandlers),
-    isActive
+    isActive && !showCollectionsError && !showItemsError
   )
 
   useScrollToFocused({
@@ -425,11 +462,31 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
         renderItem={renderItem}
         getItemKey={(item) => item.id}
         emptyMessage={t.errorNoItems}
+        error={itemsError}
+        onRetry={() => { void loadCollectionItems(selectedCollection, savedCollectionIndex) }}
+        onErrorBack={goBackToCollections}
+        onNavigateToMenu={onNavigateToMenu}
+        errorActive={isActive && showItemsError}
         containerRef={containerRef}
         cardWidth={cardWidth}
         trailing={itemsSortTrailing}
         scrollToFocused={scrollWithFocus}
       />
+    )
+  }
+
+  if (showCollectionsError) {
+    return (
+      <div class="category-screen">
+        <h1 class="category-title">{t.menuCollections}</h1>
+        <ErrorState
+          message={collectionsError || t.errorLoading}
+          onRetry={() => { void loadCollectionsPage(1, false) }}
+          onBack={onNavigateToMenu}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={isActive}
+        />
+      </div>
     )
   }
 
@@ -479,9 +536,12 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
           {collections.map((collection, index) => (
             <div
               key={collection.id}
-              class={`collections-item ${focusedIndex === index ? 'focused' : ''}`}
-              onClick={() => loadCollectionItems(collection, index)}
-              onMouseEnter={() => setFocusedIndex(index)}
+              class={`collections-item ${!loadMoreRetryFocused && focusedIndex === index ? 'focused' : ''}`}
+              onClick={() => { void loadCollectionItems(collection, index) }}
+              onMouseEnter={() => {
+                setLoadMoreRetryFocused(false)
+                setFocusedIndex(index)
+              }}
             >
               <div class="collections-item-title">{collection.title}</div>
               {collection.count > 0 && (
@@ -493,6 +553,19 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
         {loadingMore && (
           <div class="category-loading-more">
             <LoadingState />
+          </div>
+        )}
+        {loadMoreError && !loadingMore && (
+          <div class="category-load-more-error" role="alert">
+            <span class="error-message">{loadMoreError}</span>
+            <button
+              type="button"
+              class={`error-retry-button ${loadMoreRetryFocused ? 'focused' : ''}`}
+              onMouseEnter={() => setLoadMoreRetryFocused(true)}
+              onClick={loadMore}
+            >
+              {t.retry}
+            </button>
           </div>
         )}
         {collections.length === 0 && (

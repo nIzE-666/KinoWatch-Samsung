@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'preact/hooks'
+import { useLayoutEffect, useRef } from 'preact/hooks'
 
 export function useEventListener<K extends keyof DocumentEventMap>(
   eventName: K,
@@ -8,7 +8,7 @@ export function useEventListener<K extends keyof DocumentEventMap>(
   const savedHandler = useRef(handler)
   savedHandler.current = handler
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled) return
 
     const eventListener = (event: DocumentEventMap[K]) => savedHandler.current(event)

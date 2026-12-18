@@ -4,9 +4,10 @@ import { clearPlaybackProgressForVideo, clearPlaybackProgressForItem } from '../
 import { MovieCard } from '../components/MovieCard'
 import { VirtualGrid } from '../components/VirtualGrid'
 import { LoadingState } from '../components/LoadingSpinner'
+import { ErrorState } from '../components/ErrorState'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { useI18n } from '../i18n'
-import { isHistorySeriesType, splitHistoryItems } from '../utils/history'
+import { isHistorySeriesType, splitHistoryItems, filterAndDedupeHistory } from '../utils/history'
 import '../styles/category.css'
 
 interface HistoryScreenProps {
@@ -34,15 +35,27 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const [listHasMore, setListHasMore] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [hubError, setHubError] = useState<string | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
+  const [loadMoreRetryFocused, setLoadMoreRetryFocused] = useState(false)
+  const [hubRetryToken, setHubRetryToken] = useState(0)
   const [hubFocus, setHubFocus] = useState<HubFocus>('series')
   const [focusedIndex, setFocusedIndex] = useState(0)
   const [actionLoading, setActionLoading] = useState(false)
   const [clearTarget, setClearTarget] = useState<HistoryItem | null>(null)
   const [clearFocusIndex, setClearFocusIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const seriesAllRef = useRef<HTMLButtonElement>(null)
+  const moviesAllRef = useRef<HTMLButtonElement>(null)
+  const mountedRef = useRef(true)
   const listRequestIdRef = useRef(0)
   const loadingMoreRef = useRef(false)
   const seenIdsRef = useRef<Set<number>>(new Set())
+  const listPageRef = useRef(listPage)
+  listPageRef.current = listPage
+  const hubApiHasMoreRef = useRef(hubApiHasMore)
+  hubApiHasMoreRef.current = hubApiHasMore
 
   const { series: hubSeriesAll, movies: hubMoviesAll } = useMemo(
     () => splitHistoryItems(hubItems),
@@ -71,12 +84,29 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const moviesPreview = hubMoviesAll.slice(0, moviesPreviewCap)
   const seriesShowAll = hubSeriesAll.length > seriesPreviewCap || hubApiHasMore
   const moviesShowAll = hubMoviesAll.length > moviesPreviewCap || hubApiHasMore
+  const showSeriesSection = seriesPreview.length > 0 || seriesShowAll
+  const showMoviesSection = moviesPreview.length > 0 || moviesShowAll
+  const hubStops = useMemo<HubFocus[]>(() => {
+    const stops: HubFocus[] = []
+    if (seriesShowAll) stops.push('series-all')
+    if (seriesPreview.length > 0) stops.push('series')
+    if (moviesShowAll) stops.push('movies-all')
+    if (moviesPreview.length > 0) stops.push('movies')
+    return stops
+  }, [seriesShowAll, seriesPreview.length, moviesShowAll, moviesPreview.length])
+
+  const retryHub = useCallback(() => {
+    setHubError(null)
+    setHubRetryToken(prev => prev + 1)
+  }, [])
 
   useEffect(() => {
+    mountedRef.current = true
     let cancelled = false
 
     async function loadHub() {
       setLoading(true)
+      setHubError(null)
       try {
         let page = 1
         let raw: HistoryItem[] = []
@@ -97,11 +127,25 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         if (cancelled) return
         setHubItems(raw)
         setHubApiHasMore(apiHasMore)
-        const { series } = splitHistoryItems(raw)
-        setHubFocus(series.length > 0 ? 'series' : 'movies')
+        setHubError(null)
+        const { series, movies } = splitHistoryItems(raw)
+        setHubFocus(
+          series.length > 0
+            ? 'series'
+            : movies.length > 0
+              ? 'movies'
+              : apiHasMore
+                ? 'series-all'
+                : 'series'
+        )
         setFocusedIndex(0)
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load history:', err)
+        if (!cancelled) {
+          setHubItems([])
+          setHubApiHasMore(false)
+          setHubError(t.errorLoading)
+        }
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -109,15 +153,19 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
 
     void loadHub()
     return () => {
+      mountedRef.current = false
       cancelled = true
       listRequestIdRef.current += 1
     }
-  }, [])
+  }, [hubRetryToken, t.errorLoading])
 
   const openFullList = useCallback(async (mode: 'series' | 'movies') => {
     const requestId = ++listRequestIdRef.current
     setViewMode(mode)
     setLoading(true)
+    setListError(null)
+    setLoadMoreError(null)
+    setLoadMoreRetryFocused(false)
     setListItems([])
     setListPage(0)
     setListHasMore(false)
@@ -149,21 +197,27 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       setListItems(collected)
       setListPage(page - 1)
       setListHasMore(hasMore)
+      setListError(null)
     } catch (err) {
       if (listRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to open history list:', err)
+      setListItems([])
+      setListHasMore(false)
+      setListError(t.errorLoading)
     } finally {
       if (listRequestIdRef.current === requestId) {
         setLoading(false)
       }
     }
-  }, [listPerRow])
+  }, [listPerRow, t.errorLoading])
 
   const loadMoreList = useCallback(async () => {
     if (viewMode === 'hub' || loadingMoreRef.current || !listHasMore) return
     const requestId = listRequestIdRef.current
     loadingMoreRef.current = true
     setLoadingMore(true)
+    setLoadMoreError(null)
+    setLoadMoreRetryFocused(false)
     try {
       let page = listPage + 1
       const appended: HistoryItem[] = []
@@ -187,29 +241,35 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       }
       setListPage(page - 1)
       setListHasMore(hasMore)
+      setLoadMoreError(null)
     } catch (err) {
       if (listRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load more history:', err)
-      setListHasMore(false)
+      setLoadMoreError(t.errorLoading)
     } finally {
       if (listRequestIdRef.current === requestId) {
         loadingMoreRef.current = false
         setLoadingMore(false)
       }
     }
-  }, [viewMode, listHasMore, listPage])
+  }, [viewMode, listHasMore, listPage, t.errorLoading])
 
   const backToHub = useCallback(() => {
     listRequestIdRef.current += 1
     loadingMoreRef.current = false
     setLoading(false)
     setLoadingMore(false)
-    const returnFocus: HubFocus = viewMode === 'movies' ? 'movies' : 'series'
+    setListError(null)
+    setLoadMoreError(null)
+    setLoadMoreRetryFocused(false)
+    const returnFocus: HubFocus = viewMode === 'movies'
+      ? (moviesPreview.length > 0 ? 'movies' : (moviesShowAll ? 'movies-all' : (seriesPreview.length > 0 ? 'series' : 'series-all')))
+      : (seriesPreview.length > 0 ? 'series' : (seriesShowAll ? 'series-all' : (moviesPreview.length > 0 ? 'movies' : 'movies-all')))
     setViewMode('hub')
     setListItems([])
     setFocusedIndex(0)
     setHubFocus(returnFocus)
-  }, [viewMode])
+  }, [viewMode, moviesPreview.length, moviesShowAll, seriesPreview.length, seriesShowAll])
 
   const openClearDialog = useCallback(() => {
     if (actionLoading) return
@@ -241,11 +301,15 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const executeClearHistory = useCallback(async (mode: 'media' | 'item') => {
     if (actionLoading || !clearTarget) return
     const target = clearTarget
+    const currentView = viewModeRef.current
+    const previousList = listItemsRef.current
+    const fallbackFocusId = previousList[focusedIndex + 1]?.id ?? previousList[focusedIndex - 1]?.id ?? null
 
     setActionLoading(true)
     try {
       if (mode === 'media' && target.mediaId && typeof clearHistoryForMedia === 'function') {
         await clearHistoryForMedia(target.mediaId)
+        if (!mountedRef.current) return
         if (typeof clearPlaybackProgressForVideo === 'function') {
           clearPlaybackProgressForVideo(target.id, target.episodeInfo?.episode, target.episodeInfo?.season)
         }
@@ -256,13 +320,61 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
             video: target.episodeInfo?.episode
           })
         }
-        setHubItems(prev => {
-          const next = prev.filter(i => i.mediaId !== target.mediaId)
-          if (!next.some(i => i.id === target.id)) {
-            seenIdsRef.current.delete(target.id)
+        setClearTarget(null)
+        setClearFocusIndex(0)
+
+        setHubItems(prev => prev.filter(i => i.mediaId !== target.mediaId))
+
+        if (currentView === 'series' && isHistorySeriesType(target.type)) {
+          // Re-hydrate the affected history slice so an earlier watched episode of this
+          // series reappears instead of the whole title vanishing after dedupe.
+          // Bump listRequestIdRef immediately to invalidate any concurrent loadMore race.
+          const refreshId = ++listRequestIdRef.current
+          loadingMoreRef.current = false
+          setLoadingMore(false)
+          setLoadMoreError(null)
+          setLoadMoreRetryFocused(false)
+          const pagesToRefresh = Math.max(1, listPageRef.current)
+          const minDesired = Math.max(previousList.length, Math.max(listPerRow, 1) * 4)
+          try {
+            let page = 1
+            let raw: HistoryItem[] = []
+            let hasMore = true
+            let lastFetched = 0
+            while (hasMore && (page <= pagesToRefresh || (filterAndDedupeHistory(raw, 'series').length < minDesired && page <= pagesToRefresh + 1))) {
+              const response = await getHistory(page, HISTORY_PER_PAGE)
+              if (!mountedRef.current || listRequestIdRef.current !== refreshId || viewModeRef.current !== 'series') return
+              raw = raw.concat(response.items)
+              lastFetched = page
+              hasMore = page < response.pagination.total
+              page += 1
+            }
+            if (!mountedRef.current || listRequestIdRef.current !== refreshId || viewModeRef.current !== 'series') return
+            const deduped = filterAndDedupeHistory(raw, 'series')
+            seenIdsRef.current = new Set(deduped.map(i => i.id))
+            setListItems(deduped)
+            setListPage(lastFetched)
+            setListHasMore(hasMore)
+            if (raw.length > 0) {
+              setHubItems(raw)
+              setHubApiHasMore(hasMore)
+            }
+            const sameSeriesIdx = deduped.findIndex(i => i.id === target.id)
+            if (sameSeriesIdx >= 0) {
+              setFocusedIndex(sameSeriesIdx)
+            } else if (fallbackFocusId !== null) {
+              const fallbackIdx = deduped.findIndex(i => i.id === fallbackFocusId)
+              setFocusedIndex(fallbackIdx >= 0 ? fallbackIdx : Math.min(focusedIndex, Math.max(0, deduped.length - 1)))
+            } else {
+              setFocusedIndex(prev => Math.min(prev, Math.max(0, deduped.length - 1)))
+            }
+            return
+          } catch (refreshErr) {
+            if (!mountedRef.current || listRequestIdRef.current !== refreshId) return
+            if (import.meta.env.DEV) console.error('Failed to refresh series history after episode clear:', refreshErr)
           }
-          return next
-        })
+        }
+
         setListItems(prev => {
           const next = prev.filter(i => i.mediaId !== target.mediaId)
           if (!next.some(i => i.id === target.id)) {
@@ -272,6 +384,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         })
       } else {
         await clearHistoryForItem(target.id)
+        if (!mountedRef.current) return
         if (typeof clearPlaybackProgressForItem === 'function') {
           clearPlaybackProgressForItem(target.id)
         }
@@ -281,67 +394,29 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         setHubItems(prev => prev.filter(i => i.id !== target.id))
         setListItems(prev => prev.filter(i => i.id !== target.id))
         seenIdsRef.current.delete(target.id)
+        setClearTarget(null)
+        setClearFocusIndex(0)
       }
-      setClearTarget(null)
-      setClearFocusIndex(0)
     } catch (err) {
       if (import.meta.env.DEV) console.error('Failed to clear history item:', err)
     } finally {
-      setActionLoading(false)
+      if (mountedRef.current) {
+        setActionLoading(false)
+      }
     }
-  }, [actionLoading, clearTarget])
+  }, [actionLoading, clearTarget, focusedIndex, listPerRow])
 
   useEffect(() => {
     if (loading) return
     if (viewMode === 'hub') {
-      if (hubFocus === 'series' && seriesPreview.length === 0) {
-        if (moviesPreview.length > 0) {
-          setHubFocus('movies')
-          setFocusedIndex(0)
-        } else if (seriesShowAll) {
-          setHubFocus('series-all')
-          setFocusedIndex(0)
-        } else if (moviesShowAll) {
-          setHubFocus('movies-all')
-          setFocusedIndex(0)
-        } else if (focusedIndex !== 0) {
-          setFocusedIndex(0)
-        }
-        return
-      }
-      if (hubFocus === 'movies' && moviesPreview.length === 0) {
-        if (seriesPreview.length > 0) {
-          setHubFocus('series')
-          setFocusedIndex(0)
-        } else if (moviesShowAll) {
-          setHubFocus('movies-all')
-          setFocusedIndex(0)
-        } else if (seriesShowAll) {
-          setHubFocus('series-all')
-          setFocusedIndex(0)
-        } else if (focusedIndex !== 0) {
-          setFocusedIndex(0)
-        }
-        return
-      }
-      if (hubFocus === 'series-all' && !seriesShowAll) {
-        if (seriesPreview.length > 0) {
-          setHubFocus('series')
-          setFocusedIndex(0)
-        } else if (moviesPreview.length > 0) {
-          setHubFocus('movies')
-          setFocusedIndex(0)
-        }
-        return
-      }
-      if (hubFocus === 'movies-all' && !moviesShowAll) {
-        if (moviesPreview.length > 0) {
-          setHubFocus('movies')
-          setFocusedIndex(0)
-        } else if (seriesPreview.length > 0) {
-          setHubFocus('series')
-          setFocusedIndex(0)
-        }
+      if (hubStops.length > 0 && !hubStops.includes(hubFocus)) {
+        const preferred: HubFocus = seriesPreview.length > 0
+          ? 'series'
+          : moviesPreview.length > 0
+            ? 'movies'
+            : hubStops[0]
+        setHubFocus(preferred)
+        setFocusedIndex(0)
         return
       }
       const activeLen = hubFocus === 'series'
@@ -358,7 +433,29 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       const maxIdx = Math.max(0, listItems.length - 1)
       setFocusedIndex(prev => (prev > maxIdx ? maxIdx : prev))
     }
-  }, [loading, viewMode, hubFocus, seriesPreview.length, moviesPreview.length, seriesShowAll, moviesShowAll, listItems.length, focusedIndex])
+  }, [loading, viewMode, hubFocus, hubStops, seriesPreview.length, moviesPreview.length, listItems.length, focusedIndex])
+
+  useEffect(() => {
+    if (viewMode !== 'hub') return
+    const target = hubFocus === 'series-all'
+      ? seriesAllRef.current
+      : hubFocus === 'movies-all'
+        ? moviesAllRef.current
+        : null
+    const container = containerRef.current
+    if (!target || !container) return
+    if (typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ block: 'nearest' })
+    }
+    const containerRect = container.getBoundingClientRect()
+    const targetRect = target.getBoundingClientRect()
+    const pad = 24
+    if (targetRect.top < containerRect.top + pad) {
+      container.scrollTop += targetRect.top - containerRect.top - pad
+    } else if (targetRect.bottom > containerRect.bottom - pad) {
+      container.scrollTop += targetRect.bottom - containerRect.bottom + pad
+    }
+  }, [viewMode, hubFocus])
 
   const hubHandlers = useMemo(() => {
     if (hubFocus === 'series-all') {
@@ -432,6 +529,10 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
             const lastRowStart = Math.floor((seriesPreview.length - 1) / seriesPerRow) * seriesPerRow
             setHubFocus('series')
             setFocusedIndex(Math.min(lastRowStart + col, seriesPreview.length - 1))
+            return
+          }
+          if (seriesShowAll) {
+            setHubFocus('series-all')
           }
         },
         onBottomEdge: () => {
@@ -465,24 +566,41 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     openClearDialog
   ])
 
-  const listHandlers = useMemo(() => ({
-    ...createGridNavigationHandlers({
-      itemCount: listItems.length,
-      itemsPerRow: listPerRow,
-      focusedIndex,
-      setFocusedIndex,
-      onSelect: (index) => {
-        const item = listItems[index]
-        if (item) onSelectItem(item.id, item)
-      },
-      onLeftEdge: backToHub,
-      onBottomEdge: () => {
-        if (listHasMore) void loadMoreList()
+  const listHandlers = useMemo(() => {
+    if (loadMoreRetryFocused) {
+      return {
+        onUp: () => setLoadMoreRetryFocused(false),
+        onLeft: backToHub,
+        onBack: backToHub,
+        onEnter: () => { void loadMoreList() }
       }
-    }),
-    onRed: openClearDialog,
-    onBack: backToHub,
-  }), [
+    }
+    return {
+      ...createGridNavigationHandlers({
+        itemCount: listItems.length,
+        itemsPerRow: listPerRow,
+        focusedIndex,
+        setFocusedIndex,
+        onSelect: (index) => {
+          const item = listItems[index]
+          if (item) onSelectItem(item.id, item)
+        },
+        onLeftEdge: backToHub,
+        onBottomEdge: () => {
+          if (loadMoreError && !loadingMore) {
+            setLoadMoreRetryFocused(true)
+          } else if (listHasMore) {
+            void loadMoreList()
+          }
+        }
+      }),
+      onRed: openClearDialog,
+      onBack: backToHub,
+    }
+  }, [
+    loadMoreRetryFocused,
+    loadMoreError,
+    loadingMore,
     listItems,
     listPerRow,
     focusedIndex,
@@ -518,18 +636,21 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     onLeft: onNavigateToMenu
   }), [viewMode, onNavigateToMenu, backToHub])
 
+  const showFullHubError = viewMode === 'hub' && Boolean(hubError) && hubItems.length === 0 && !loading
+  const showFullListError = viewMode !== 'hub' && Boolean(listError) && listItems.length === 0 && !loading
+
   useKeyboardNavigation(
     clearTarget
       ? clearDialogHandlers
       : (loading ? loadingHandlers : (viewMode === 'hub' ? hubHandlers : listHandlers)),
-    isActive
+    isActive && !showFullHubError && !showFullListError
   )
 
   useEffect(() => {
-    if (viewMode === 'hub' || !listHasMore || loadingMore) return
+    if (viewMode === 'hub' || !listHasMore || loadingMore || loadMoreError) return
     const remaining = listItems.length - 1 - focusedIndex
     if (remaining <= listPerRow * 2) void loadMoreList()
-  }, [viewMode, listHasMore, loadingMore, listItems.length, focusedIndex, listPerRow, loadMoreList])
+  }, [viewMode, listHasMore, loadingMore, loadMoreError, listItems.length, focusedIndex, listPerRow, loadMoreList])
 
   const seriesPreviewRef = useRef(seriesPreview)
   seriesPreviewRef.current = seriesPreview
@@ -639,6 +760,23 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   ) : null
 
   if (viewMode !== 'hub') {
+    if (showFullListError) {
+      return (
+        <div class="category-screen" ref={containerRef}>
+          <h1 class="category-title">
+            {t.menuHistory} · {viewMode === 'series' ? t.categorySeries : t.categoryMovies}
+          </h1>
+          <ErrorState
+            message={listError || t.errorLoading}
+            onRetry={() => { void openFullList(viewMode) }}
+            onBack={backToHub}
+            onNavigateToMenu={onNavigateToMenu}
+            isActive={isActive}
+          />
+        </div>
+      )
+    }
+
     return (
       <div class="category-screen" ref={containerRef}>
         <h1 class="category-title">
@@ -646,7 +784,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         </h1>
         <VirtualGrid
           items={listItems}
-          focusedIndex={focusedIndex}
+          focusedIndex={loadMoreRetryFocused ? -1 : focusedIndex}
           itemsPerRow={listPerRow}
           renderItem={viewMode === 'series' ? renderSeriesItem : renderMovieItem}
           getItemKey={(item) => item.id}
@@ -655,7 +793,35 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           emptyMessage={t.errorNoItems}
         />
         {loadingMore && <div class="category-loading-more">{t.loadingMore}</div>}
+        {loadMoreError && !loadingMore && (
+          <div class="category-load-more-error" role="alert">
+            <span class="error-message">{loadMoreError}</span>
+            <button
+              type="button"
+              class={`error-retry-button ${loadMoreRetryFocused ? 'focused' : ''}`}
+              onMouseEnter={() => setLoadMoreRetryFocused(true)}
+              onClick={() => { void loadMoreList() }}
+            >
+              {t.retry}
+            </button>
+          </div>
+        )}
         {clearDialog}
+      </div>
+    )
+  }
+
+  if (showFullHubError) {
+    return (
+      <div class="category-screen" ref={containerRef}>
+        <h1 class="category-title">{t.menuHistory}</h1>
+        <ErrorState
+          message={hubError || t.errorLoading}
+          onRetry={retryHub}
+          onBack={onNavigateToMenu}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={isActive}
+        />
       </div>
     )
   }
@@ -664,12 +830,13 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     <div class="category-screen" ref={containerRef}>
       <h1 class="category-title">{t.menuHistory}</h1>
 
-      {seriesPreview.length > 0 && (
+      {showSeriesSection && (
         <section class="history-section">
           <div class="history-section-header">
             <h2 class="history-section-title">{t.categorySeries}</h2>
             {seriesShowAll && (
               <button
+                ref={seriesAllRef}
                 type="button"
                 class={`history-see-all ${hubFocus === 'series-all' ? 'focused' : ''}`}
                 onMouseEnter={() => setHubFocus('series-all')}
@@ -679,24 +846,27 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
               </button>
             )}
           </div>
-          <VirtualGrid
-            items={seriesPreview}
-            focusedIndex={hubFocus === 'series' ? focusedIndex : -1}
-            itemsPerRow={seriesPerRow}
-            renderItem={renderSeriesItem}
-            getItemKey={(item) => item.id}
-            containerClass="category-grid history-series-grid"
-            cardWidth={seriesCardWidth}
-          />
+          {seriesPreview.length > 0 && (
+            <VirtualGrid
+              items={seriesPreview}
+              focusedIndex={hubFocus === 'series' ? focusedIndex : -1}
+              itemsPerRow={seriesPerRow}
+              renderItem={renderSeriesItem}
+              getItemKey={(item) => item.id}
+              containerClass="category-grid history-series-grid"
+              cardWidth={seriesCardWidth}
+            />
+          )}
         </section>
       )}
 
-      {moviesPreview.length > 0 && (
+      {showMoviesSection && (
         <section class="history-section">
           <div class="history-section-header">
             <h2 class="history-section-title">{t.categoryMovies}</h2>
             {moviesShowAll && (
               <button
+                ref={moviesAllRef}
                 type="button"
                 class={`history-see-all ${hubFocus === 'movies-all' ? 'focused' : ''}`}
                 onMouseEnter={() => setHubFocus('movies-all')}
@@ -706,19 +876,21 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
               </button>
             )}
           </div>
-          <VirtualGrid
-            items={moviesPreview}
-            focusedIndex={hubFocus === 'movies' ? focusedIndex : -1}
-            itemsPerRow={moviesPerRow}
-            renderItem={renderMovieItem}
-            getItemKey={(item) => item.id}
-            containerClass="category-grid history-movies-grid"
-            cardWidth={moviesCardWidth}
-          />
+          {moviesPreview.length > 0 && (
+            <VirtualGrid
+              items={moviesPreview}
+              focusedIndex={hubFocus === 'movies' ? focusedIndex : -1}
+              itemsPerRow={moviesPerRow}
+              renderItem={renderMovieItem}
+              getItemKey={(item) => item.id}
+              containerClass="category-grid history-movies-grid"
+              cardWidth={moviesCardWidth}
+            />
+          )}
         </section>
       )}
 
-      {hubItems.length === 0 && (
+      {hubStops.length === 0 && (
         <div class="category-empty">{t.errorNoItems}</div>
       )}
       {clearDialog}

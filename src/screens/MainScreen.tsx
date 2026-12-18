@@ -146,6 +146,7 @@ export function MainScreen({
   const onFocusChangeRef = useRef(onFocusChange)
   onFocusChangeRef.current = onFocusChange
   const loadingMoreRef = useRef<Record<string, boolean>>({})
+  const loadGenRef = useRef(0)
 
   useEffect(() => {
     rowColMemory.current[focusedRow] = focusedCol
@@ -156,6 +157,8 @@ export function MainScreen({
   }, [focusedRow, focusedCol])
 
   useEffect(() => {
+    const gen = ++loadGenRef.current
+    loadingMoreRef.current = {}
     let cancelled = false
 
     async function loadRow(index: number) {
@@ -240,6 +243,9 @@ export function MainScreen({
     void loadPrioritizedRows()
     return () => {
       cancelled = true
+      if (loadGenRef.current === gen) {
+        loadGenRef.current += 1
+      }
     }
   }, [rowConfigs, retryToken])
 
@@ -300,8 +306,9 @@ export function MainScreen({
 
   const loadMoreForRow = useCallback(async (rowIndex: number) => {
     const row = rows[rowIndex]
-    if (!row || row.isWatching || !row.hasMore || row.loadingMore) return
+    if (!row || row.isWatching || row.loading || row.items.length === 0 || !row.hasMore || row.loadingMore) return
     if (loadingMoreRef.current[row.id]) return
+    const gen = loadGenRef.current
     loadingMoreRef.current[row.id] = true
 
     const nextPage = row.page + 1
@@ -314,6 +321,7 @@ export function MainScreen({
       } else {
         response = await getItems({ ...row.params!, page: nextPage })
       }
+      if (loadGenRef.current !== gen) return
       setRows(prev => prev.map((r, i) => {
         if (i !== rowIndex) return r
         const seen = new Set(r.items.map(item => item.id))
@@ -327,10 +335,13 @@ export function MainScreen({
         }
       }))
     } catch (err) {
+      if (loadGenRef.current !== gen) return
       if (import.meta.env.DEV) console.error(`Failed to load more ${row.titleKey}:`, err)
       setRows(prev => prev.map((r, i) => i === rowIndex ? { ...r, loadingMore: false, hasMore: false } : r))
     } finally {
-      loadingMoreRef.current[row.id] = false
+      if (loadGenRef.current === gen) {
+        loadingMoreRef.current[row.id] = false
+      }
     }
   }, [rows])
 
@@ -367,12 +378,13 @@ export function MainScreen({
         }
       },
       onRight: () => {
+        if (!currentRow || currentRow.loading || itemCount === 0) return
         if (focusedCol < maxCol) {
           focusByKeyboard(() => setFocusedCol(prev => prev + 1))
-          if (currentRow?.hasMore && focusedCol >= itemCount - 3) {
+          if (currentRow.hasMore && focusedCol >= itemCount - 3) {
             loadMoreForRow(focusedRow)
           }
-        } else if (currentRow?.hasMore) {
+        } else if (currentRow.hasMore) {
           loadMoreForRow(focusedRow)
         }
       },

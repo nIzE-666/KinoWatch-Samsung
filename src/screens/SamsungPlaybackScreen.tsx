@@ -68,6 +68,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
   const [restart, setRestart] = useState<Partial<PlayerProps> & { count: number }>({ count: 0 })
   const [buffering, setBuffering] = useState(true)
   const attempts = useRef(0)
+  const pausedByHiddenRef = useRef(false)
   const latest = useRef(props)
   latest.current = props
   const usingHtmlMp4 = Boolean(htmlMp4Fallback) || !nativeHlsUrl
@@ -81,6 +82,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
 
   useEffect(() => {
     attempts.current = 0
+    pausedByHiddenRef.current = false
     setHtmlMp4Fallback(null)
     setRestart({ count: 0 })
   }, [props.url, props.mediaId])
@@ -89,13 +91,14 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     if (props.isLive || !source || !usingHtmlMp4) return
     const video = document.querySelector('.player-video') as HTMLVideoElement | null
     if (!video) return
+    const isHidden = () => Boolean(document.hidden || document.visibilityState === 'hidden')
     const initiallyReadyPaused = video.paused && video.readyState >= 2
     setBuffering(!initiallyReadyPaused)
     if (initiallyReadyPaused) setScreensaver(true)
     let active = true
     let timer = 0
     let firstTime = false
-    const abort = new AbortController()
+    let retryAbort: AbortController | null = null
     playerDiagnostic('html-load', { host: safeHostname(source), kind: 'mp4', resume: position })
     const hls = effectiveFiles?.find(file => file.quality === effectiveQuality)?.url.hls
     if (hls) void probeManifest(hls)
@@ -106,7 +109,12 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
         setScreensaver(true)
       }
     }
-    const playing = () => { setBuffering(false); setScreensaver(false); playerDiagnostic('html-playing', { resume: video.currentTime }) }
+    const playing = () => {
+      if (!isHidden()) pausedByHiddenRef.current = false
+      setBuffering(false)
+      setScreensaver(false)
+      playerDiagnostic('html-playing', { resume: video.currentTime })
+    }
     const pause = () => { setBuffering(false); setScreensaver(true) }
     const waiting = () => { setBuffering(true); playerDiagnostic('html-wait', { resume: video.currentTime }) }
     const time = () => {
@@ -115,25 +123,40 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
         playerDiagnostic('html-first-time', { resume: video.currentTime })
       }
     }
+    const cancelPendingRetry = () => {
+      if (timer) {
+        window.clearTimeout(timer)
+        timer = 0
+      }
+      if (retryAbort) {
+        retryAbort.abort()
+        retryAbort = null
+      }
+    }
     const error = () => {
       setBuffering(false)
       playerDiagnostic('html-error', { code: video.error?.code || 0 })
-      if (video.error?.code !== 2 || document.hidden || attempts.current >= 2 || timer) return
+      if (video.error?.code !== 2 || isHidden() || attempts.current >= 2 || timer) return
       attempts.current++
       const resume = video.currentTime > 0 ? video.currentTime : position
-      const wasPaused = video.paused
+      const wasPaused = video.paused || pausedByHiddenRef.current
       const currentSource = video.currentSrc || source
       const currentFiles = effectiveFiles || []
       const selected = currentFiles.find(file => file.url.http === currentSource)?.quality || effectiveQuality
       timer = window.setTimeout(async () => {
+        timer = 0
+        if (!active || isHidden()) return
         let files = currentFiles
+        const reqAbort = new AbortController()
+        retryAbort = reqAbort
         if (latest.current.mediaId) {
           try {
-            const links = await getMediaLinks(latest.current.mediaId, { refresh: true, signal: abort.signal })
+            const links = await getMediaLinks(latest.current.mediaId, { refresh: true, signal: reqAbort.signal })
             if (links.files.length) files = links.files
           } catch { /* retry the existing URL if API is temporarily unavailable */ }
         }
-        if (!active) return
+        if (retryAbort === reqAbort) retryAbort = null
+        if (!active || reqAbort.signal.aborted || isHidden()) return
         const url = files.find(file => file.quality === selected)?.url.http || currentSource
         playerDiagnostic('html-reconnect', { resume, attempt: attempts.current })
         setRestart(previous => ({
@@ -142,11 +165,17 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
           startTime: resume,
           files,
           initialQuality: selected,
-          initialPaused: wasPaused
+          initialPaused: wasPaused || video.paused || pausedByHiddenRef.current
         }))
       }, attempts.current * 1500)
     }
-    const hidden = () => { if (document.hidden) video.pause() }
+    const hidden = () => {
+      if (isHidden()) {
+        pausedByHiddenRef.current = true
+        cancelPendingRetry()
+        video.pause()
+      }
+    }
     const listeners = {
       loadedmetadata: metadata,
       loadeddata: readyWhilePaused,
@@ -162,8 +191,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     document.addEventListener('visibilitychange', hidden)
     return () => {
       active = false
-      abort.abort()
-      window.clearTimeout(timer)
+      cancelPendingRetry()
       for (const [name, handler] of Object.entries(listeners)) video.removeEventListener(name, handler)
       document.removeEventListener('visibilitychange', hidden)
       setScreensaver(true)

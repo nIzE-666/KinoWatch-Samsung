@@ -331,6 +331,18 @@
   margin-bottom: 0;
 }
 
+.seasons-upcoming-row.focused,
+.seasons-upcoming-row:hover {
+  border-color: #e50914;
+  background: rgba(229, 9, 20, 0.22);
+  color: #ffffff;
+}
+
+.seasons-upcoming-row.focused .seasons-upcoming-code,
+.seasons-upcoming-row.focused .seasons-upcoming-date {
+  color: #ffffff;
+}
+
 .seasons-upcoming-code {
   flex-shrink: 0;
   margin-right: 12px;

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo } from 'preact/hooks'
 import { useAuth } from '../hooks/useAuth'
 import { LoadingState } from '../components/LoadingSpinner'
 import { useI18n } from '../i18n'
@@ -19,7 +19,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [hasCustomMirror, setHasCustomMirror] = useState<boolean>(() => Boolean(getLocalSettings().apiBaseUrl))
   const [errorFocusIndex, setErrorFocusIndex] = useState(0)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setHasCustomMirror(Boolean(getLocalSettings().apiBaseUrl))
     if (error) {
       setErrorFocusIndex(0)

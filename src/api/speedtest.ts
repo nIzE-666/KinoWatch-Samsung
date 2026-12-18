@@ -5,6 +5,30 @@ export const SPEEDTEST_TIMEOUT_MS = 18000
 export const SPEEDTEST_CONNECT_TIMEOUT_MS = 6500
 export const SPEEDTEST_MAX_DURATION_MS = 4500
 export const SPEEDTEST_MIN_PARTIAL_BYTES = 65536
+export const SPEEDTEST_MIN_BYTES = SPEEDTEST_MIN_PARTIAL_BYTES
+
+const INVALID_SPEEDTEST_CONTENT_TYPE = /^(?:text\/|application\/(?:xhtml\+xml|xml|json)\b)/i
+
+function isInvalidSpeedtestContentType(contentType: string | null | undefined): boolean {
+  if (!contentType) return false
+  return INVALID_SPEEDTEST_CONTENT_TYPE.test(contentType.trim())
+}
+
+function looksLikeHtmlOrTextError(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.byteLength, 256)
+  let start = 0
+  while (start < limit && (bytes[start] === 0x20 || bytes[start] === 0x09 || bytes[start] === 0x0a || bytes[start] === 0x0d)) {
+    start += 1
+  }
+  if (start >= limit) return false
+  // Check for '<' (HTML/XML document) prefix.
+  if (bytes[start] !== 0x3c) return false
+  let prefix = ''
+  for (let i = start; i < Math.min(start + 16, limit); i += 1) {
+    prefix += String.fromCharCode(bytes[i])
+  }
+  return /^<(?:!doctype|html|head|body|title|xml|\?xml)/i.test(prefix)
+}
 
 export type SpeedtestStatus = 'pending' | 'running' | 'done' | 'error' | 'aborted'
 
@@ -346,11 +370,36 @@ async function probeSpeedtestHost(
       }
     }
 
+    const contentType = response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('content-type')
+      : null
+    if (isInvalidSpeedtestContentType(contentType)) {
+      try {
+        if (response.body && typeof response.body.cancel === 'function') {
+          void response.body.cancel().catch(() => {})
+        }
+      } catch { /* ignore */ }
+      return {
+        serverId: server.id,
+        label: server.label,
+        region,
+        host,
+        status: 'error',
+        latencyMs,
+        speedMbps: null,
+        bytesRead: 0,
+        error: `Invalid content type (${contentType})`
+      }
+    }
+
     transferStart = ttfbAt
     transferStartWall = ttfbWallAt
     const spentBeforeTransfer = Math.max(0, ttfbPerfDelta, ttfbWallDelta)
     const transferBudgetMs = Math.min(Math.max(100, timeoutMs - spentBeforeTransfer), maxDurationMs)
     armTimer(transferBudgetMs)
+
+    let inspectedPrefix = false
+    let detectedHtmlPayload = false
 
     if (response.body && typeof response.body.getReader === 'function') {
       const reader = response.body.getReader()
@@ -363,6 +412,14 @@ async function probeSpeedtestHost(
           const chunk = await reader.read()
           if (chunk.done) break
           if (chunk.value && typeof chunk.value.byteLength === 'number') {
+            if (!inspectedPrefix && chunk.value.byteLength > 0) {
+              inspectedPrefix = true
+              if (looksLikeHtmlOrTextError(chunk.value)) {
+                detectedHtmlPayload = true
+                await reader.cancel().catch(() => {})
+                break
+              }
+            }
             bytesRead += chunk.value.byteLength
           }
           if (getNowMs() - transferStart >= maxDurationMs) {
@@ -377,6 +434,9 @@ async function probeSpeedtestHost(
     } else if (typeof response.arrayBuffer === 'function') {
       const buffer = await response.arrayBuffer()
       bytesRead = buffer.byteLength
+      if (bytesRead > 0 && looksLikeHtmlOrTextError(new Uint8Array(buffer))) {
+        detectedHtmlPayload = true
+      }
     }
 
     if (externalSignal?.aborted) {
@@ -392,7 +452,7 @@ async function probeSpeedtestHost(
       }
     }
 
-    if (timedOut && bytesRead < SPEEDTEST_MIN_PARTIAL_BYTES) {
+    if (detectedHtmlPayload) {
       return {
         serverId: server.id,
         label: server.label,
@@ -401,8 +461,8 @@ async function probeSpeedtestHost(
         status: 'error',
         latencyMs,
         speedMbps: null,
-        bytesRead,
-        error: 'Timeout'
+        bytesRead: 0,
+        error: 'Invalid HTML response'
       }
     }
 
@@ -416,7 +476,21 @@ async function probeSpeedtestHost(
         latencyMs,
         speedMbps: null,
         bytesRead: 0,
-        error: 'Empty response'
+        error: timedOut ? 'Timeout' : 'Empty response'
+      }
+    }
+
+    if (bytesRead < SPEEDTEST_MIN_BYTES) {
+      return {
+        serverId: server.id,
+        label: server.label,
+        region,
+        host,
+        status: 'error',
+        latencyMs,
+        speedMbps: null,
+        bytesRead,
+        error: timedOut ? 'Timeout' : 'Response too small'
       }
     }
 

@@ -33,3 +33,17 @@ export function splitHistoryItems(items: HistoryItem[]): {
     movies: dedupeHistoryByTitle(moviesRaw),
   }
 }
+
+/** Filter history entries to series or movies and keep the newest entry per title id. */
+export function filterAndDedupeHistory(
+  items: HistoryItem[],
+  mode: 'series' | 'movies'
+): HistoryItem[] {
+  const filtered: HistoryItem[] = []
+  for (const item of items) {
+    if (mode === 'series' ? isHistorySeriesType(item.type) : !isHistorySeriesType(item.type)) {
+      filtered.push(item)
+    }
+  }
+  return dedupeHistoryByTitle(filtered)
+}

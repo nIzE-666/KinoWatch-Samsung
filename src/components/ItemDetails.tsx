@@ -22,7 +22,9 @@ interface ItemDetailsProps {
   actors?: Person[]
   audios?: Audio[]
   subtitles?: Subtitle[]
+  focusedDirectorIndex?: number | null
   focusedActorIndex?: number | null
+  onHoverDirector?: (index: number) => void
   onHoverActor?: (index: number) => void
   onSelectActor?: (name: string) => void
   onSelectDirector?: (name: string) => void
@@ -38,7 +40,9 @@ export function ItemDetails({
   actors,
   audios = [],
   subtitles = [],
+  focusedDirectorIndex = null,
   focusedActorIndex = null,
+  onHoverDirector,
   onHoverActor,
   onSelectActor,
   onSelectDirector
@@ -72,11 +76,13 @@ export function ItemDetails({
             <div class="item-detail item-detail-inline item-detail-director">
               <span class="item-detail-label">{t.director}:</span>
               <div class="item-cast-list">
-                {visibleDirectors.map((director) => (
+                {visibleDirectors.map((director, index) => (
                   <button
                     key={`dir-${director.id}-${director.name}`}
                     type="button"
-                    class="item-person-chip"
+                    data-director-index={index}
+                    class={`item-person-chip ${focusedDirectorIndex === index ? 'focused' : ''}`}
+                    onMouseEnter={() => onHoverDirector?.(index)}
                     onClick={() => onSelectDirector?.(director.name)}
                   >
                     {director.name}
@@ -100,6 +106,7 @@ export function ItemDetails({
                 <button
                   key={`${actor.id}-${actor.name}`}
                   type="button"
+                  data-actor-index={index}
                   class={`item-person-chip ${portraitUrl ? 'item-person-chip-with-portrait' : ''} ${focusedActorIndex === index ? 'focused' : ''}`}
                   onMouseEnter={() => onHoverActor?.(index)}
                   onClick={() => onSelectActor?.(actor.name)}

@@ -835,6 +835,33 @@
   color: #fff;
 }
 
+.item-folder-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 16px 0;
+  text-align: center;
+}
+
+.item-folder-error-message {
+  margin: 0 0 16px;
+  color: #ff8a80;
+  font-size: 18px;
+}
+
+.item-load-error {
+  margin: 0 0 14px;
+  padding: 10px 16px;
+  background: rgba(229, 9, 20, 0.16);
+  border: 1px solid rgba(229, 9, 20, 0.55);
+  border-radius: var(--radius-sm);
+}
+
+.item-load-error-message {
+  color: #ffb3b8;
+  font-size: 18px;
+}
+
 .item-folder-list {
   display: flex;
   flex-direction: column;

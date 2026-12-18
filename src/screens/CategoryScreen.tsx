@@ -14,7 +14,8 @@ import {
 import { MovieCard } from '../components/MovieCard'
 import { GridScreen } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers } from '../hooks'
-import { LoadingState } from '../components/LoadingSpinner'
+import { LoadingState, LoadingSpinner } from '../components/LoadingSpinner'
+import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
 import { getLocalSettings } from '../storage'
 import '../styles/category.css'
@@ -54,6 +55,7 @@ interface CategoryScreenProps {
   onFocusChange?: (index: number) => void
   initialGenreId?: number | null
   initialFilters?: CategoryFilters | null
+  externalFilterNonce?: number
   onFiltersChange?: (filters: CategoryFilters) => void
 }
 
@@ -74,7 +76,7 @@ const YEAR_OPTIONS = Array.from({ length: CURRENT_YEAR - 1969 }, (_, i) => CURRE
 const RATING_OPTIONS = [6, 7, 8] as const
 const SERIES_TYPES = new Set(['serial', 'docuserial', 'tvshow'])
 
-type FocusArea = 'filter' | 'grid'
+type FocusArea = 'filter' | 'grid' | 'filterErrorRetry' | 'loadMoreRetry'
 type SortOption = CategorySortOption
 type FilterKind = 'genre' | 'country' | 'sort' | 'year' | 'quality' | 'subtitles' | 'kp' | 'imdb' | 'finished'
 
@@ -125,15 +127,17 @@ export function CategoryScreen({
   onFocusChange,
   initialGenreId = null,
   initialFilters = null,
+  externalFilterNonce = 0,
   onFiltersChange
 }: CategoryScreenProps) {
   const { t } = useI18n()
   const [items, setItems] = useState<MovieItem[]>([])
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [focusedIndex, setFocusedIndex] = useState(initialFocusIndex)
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
-  const [currentPage, setCurrentPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
   const itemsRef = useRef(items)
@@ -141,12 +145,21 @@ export function CategoryScreen({
   const requestIdRef = useRef(0)
   const isFirstRenderRef = useRef(true)
   const prevCategoryIdRef = useRef<string>(categoryId)
+  const appliedExternalNonceRef = useRef<number>(externalFilterNonce)
   const categoryIdRef = useRef(categoryId)
   categoryIdRef.current = categoryId
+  const lastFetchedPageRef = useRef(0)
+  const hasMoreRef = useRef(true)
+  const loadingRef = useRef(true)
+  const loadingMoreRef = useRef(false)
   const onFocusChangeRef = useRef(onFocusChange)
   onFocusChangeRef.current = onFocusChange
   const onFiltersChangeRef = useRef(onFiltersChange)
   onFiltersChangeRef.current = onFiltersChange
+  const initialFiltersRef = useRef(initialFilters)
+  initialFiltersRef.current = initialFilters
+  const initialGenreIdRef = useRef(initialGenreId)
+  initialGenreIdRef.current = initialGenreId
   const { itemsPerRow, cardWidth } = useGridLayout('.category-grid', 240, [items.length])
 
   const resolvedInitial = resolveInitialFilters(initialFilters, initialGenreId)
@@ -181,6 +194,7 @@ export function CategoryScreen({
   }, [focusedIndex])
 
   useEffect(() => {
+    if (appliedExternalNonceRef.current !== externalFilterNonce) return
     const nextFilters: CategoryFilters = {
       genreId: selectedGenre,
       countryId: selectedCountry,
@@ -191,11 +205,11 @@ export function CategoryScreen({
       imdbRatingFrom,
       finishedOnly: supportsFinished ? finishedOnly : false
     }
-    if (selectedSubtitle !== null || initialFilters?.subtitleLang !== undefined) {
+    if (selectedSubtitle !== null || initialFiltersRef.current?.subtitleLang !== undefined) {
       nextFilters.subtitleLang = selectedSubtitle
     }
     onFiltersChangeRef.current?.(nextFilters)
-  }, [selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished, initialFilters?.subtitleLang])
+  }, [selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished, externalFilterNonce])
 
   useEffect(() => {
     if (filterFocusIndex >= filterCount) {
@@ -236,10 +250,17 @@ export function CategoryScreen({
 
   const loadItems = useCallback(async (page: number, append: boolean = false) => {
     const requestId = ++requestIdRef.current
-    if (page > 1) {
+    if (append) {
+      loadingMoreRef.current = true
       setLoadingMore(true)
+      setLoadMoreError(null)
     } else {
+      loadingRef.current = true
+      loadingMoreRef.current = false
       setLoading(true)
+      setLoadingMore(false)
+      setLoadError(null)
+      setLoadMoreError(null)
     }
 
     try {
@@ -247,7 +268,11 @@ export function CategoryScreen({
         const watchingItems = await getWatching({ enrich: false })
         if (requestIdRef.current !== requestId) return
         setItems(watchingItems)
+        lastFetchedPageRef.current = 1
+        hasMoreRef.current = false
         setHasMore(false)
+        setLoadError(null)
+        setFocusArea(prev => (prev === 'filterErrorRetry' || prev === 'loadMoreRetry' ? 'grid' : prev))
         void getWatching({ concurrency: 3 }).then(enrichedItems => {
           if (requestIdRef.current === requestId && categoryIdRef.current === 'watching') {
             setItems(enrichedItems)
@@ -275,15 +300,36 @@ export function CategoryScreen({
             ...(conditions.length > 0 && { conditions })
           }
           const hideAnimeActive = typeof getLocalSettings === 'function' && Boolean(getLocalSettings().hideAnime)
-          let fetchedPage = page
+          let nextPage = page
+          let lastFetchedPage = page - 1
           let totalPages = page
           const collected: MovieItem[] = []
           const seenIds = new Set<number>()
           const maxPagesToFetch = hideAnimeActive ? MAX_HIDE_ANIME_AUTO_PAGES : 1
 
           for (let attempt = 0; attempt < maxPagesToFetch; attempt += 1) {
-            const response = await getItems({ ...filterParams, page: fetchedPage })
+            let response
+            try {
+              response = await getItems({ ...filterParams, page: nextPage })
+            } catch (pageErr) {
+              if (requestIdRef.current !== requestId) return
+              if (append && lastFetchedPage >= page) {
+                if (collected.length > 0) {
+                  setItems(prev => {
+                    const existing = new Set(prev.map(entry => entry.id))
+                    return [...prev, ...collected.filter(entry => !existing.has(entry.id))]
+                  })
+                }
+                lastFetchedPageRef.current = lastFetchedPage
+                hasMoreRef.current = lastFetchedPage < totalPages
+                setHasMore(lastFetchedPage < totalPages)
+                setLoadMoreError(t.errorLoading)
+                return
+              }
+              throw pageErr
+            }
             if (requestIdRef.current !== requestId) return
+            lastFetchedPage = nextPage
             totalPages = response.pagination.total
             for (const entry of response.items) {
               if (!seenIds.has(entry.id)) {
@@ -291,10 +337,12 @@ export function CategoryScreen({
                 collected.push(entry)
               }
             }
-            if (!hideAnimeActive || collected.length >= MIN_SPARSE_PAGE_ITEMS || fetchedPage >= totalPages) {
+            if (!hideAnimeActive || collected.length >= MIN_SPARSE_PAGE_ITEMS || lastFetchedPage >= totalPages) {
               break
             }
-            fetchedPage += 1
+            if (attempt + 1 < maxPagesToFetch) {
+              nextPage += 1
+            }
           }
 
           if (requestIdRef.current !== requestId) return
@@ -306,52 +354,93 @@ export function CategoryScreen({
           } else {
             setItems(collected)
           }
-          setCurrentPage(fetchedPage)
-          setHasMore(fetchedPage < totalPages)
+          lastFetchedPageRef.current = lastFetchedPage
+          hasMoreRef.current = lastFetchedPage < totalPages
+          setHasMore(lastFetchedPage < totalPages)
+          setLoadError(null)
+          setLoadMoreError(null)
+          setFocusArea(prev => (prev === 'filterErrorRetry' || prev === 'loadMoreRetry' ? 'grid' : prev))
         }
       }
     } catch (err) {
       if (requestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load category:', err)
+      if (append) {
+        setLoadMoreError(t.errorLoading)
+      } else {
+        setLoadError(t.errorLoading)
+        if (itemsRef.current.length > 0) {
+          setFocusArea('filterErrorRetry')
+        }
+      }
     } finally {
       if (requestIdRef.current === requestId) {
+        loadingRef.current = false
+        loadingMoreRef.current = false
         setLoading(false)
         setLoadingMore(false)
       }
     }
-  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished])
+  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, supportsFinished, t.errorLoading])
 
   useEffect(() => {
     const isFirstRender = isFirstRenderRef.current
     isFirstRenderRef.current = false
     const categoryChanged = prevCategoryIdRef.current !== categoryId
+    const externalNonceChanged = appliedExternalNonceRef.current !== externalFilterNonce
     prevCategoryIdRef.current = categoryId
+    appliedExternalNonceRef.current = externalFilterNonce
 
-    setItems([])
-    setCurrentPage(1)
-    if (categoryChanged) {
-      const next = resolveInitialFilters(initialFilters, initialGenreId)
+    if (categoryChanged || externalNonceChanged) {
+      const next = resolveInitialFilters(initialFiltersRef.current, initialGenreIdRef.current)
+      const nextSubtitle = next.subtitleLang ?? null
+      const filtersDiffer =
+        selectedGenre !== next.genreId ||
+        selectedCountry !== next.countryId ||
+        selectedSort !== next.sort ||
+        selectedYear !== next.year ||
+        only4k !== next.only4k ||
+        selectedSubtitle !== nextSubtitle ||
+        kpRatingFrom !== next.kpRatingFrom ||
+        imdbRatingFrom !== next.imdbRatingFrom ||
+        finishedOnly !== next.finishedOnly
+
+      if (categoryChanged) {
+        setItems([])
+      }
+      lastFetchedPageRef.current = 0
+      hasMoreRef.current = true
+      setHasMore(true)
+      setLoadError(null)
+      setLoadMoreError(null)
       setFocusedIndex(0)
-      setSelectedGenre(next.genreId)
-      setSelectedCountry(next.countryId)
-      setSelectedSort(next.sort)
-      setSelectedYear(next.year)
-      setOnly4k(next.only4k)
-      setSelectedSubtitle(next.subtitleLang ?? null)
-      setKpRatingFrom(next.kpRatingFrom)
-      setImdbRatingFrom(next.imdbRatingFrom)
-      setFinishedOnly(next.finishedOnly)
       setFocusArea('grid')
       setFilterFocusIndex(0)
       setFilterDropdownOpen(false)
+
+      if (filtersDiffer) {
+        setSelectedGenre(next.genreId)
+        setSelectedCountry(next.countryId)
+        setSelectedSort(next.sort)
+        setSelectedYear(next.year)
+        setOnly4k(next.only4k)
+        setSelectedSubtitle(nextSubtitle)
+        setKpRatingFrom(next.kpRatingFrom)
+        setImdbRatingFrom(next.imdbRatingFrom)
+        setFinishedOnly(next.finishedOnly)
+        return
+      }
     } else if (!isFirstRender) {
       setFocusedIndex(0)
     }
+
+    lastFetchedPageRef.current = 0
+    hasMoreRef.current = true
     setHasMore(true)
-    loadItems(1, false)
-    // initialFilters / initialGenreId are only applied when the category changes;
-    // otherwise filters stay in local state and are reported via onFiltersChange.
-  }, [categoryId, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
+    void loadItems(1, false)
+    // initialFilters / initialGenreId are read via refs only on category change or explicit externalFilterNonce bump
+    // so parent echo of onFiltersChange never triggers a redundant reload.
+  }, [categoryId, externalFilterNonce, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, loadItems])
 
   useEffect(() => {
     if (items.length > 0 && focusedIndex >= items.length) {
@@ -366,12 +455,16 @@ export function CategoryScreen({
   }, [])
 
   const loadMore = useCallback(() => {
-    if (!loadingMore && hasMore) {
-      const nextPage = currentPage + 1
-      setCurrentPage(nextPage)
-      loadItems(nextPage, true)
-    }
-  }, [loadingMore, hasMore, currentPage, loadItems])
+    if (loadingRef.current || loadingMoreRef.current || !hasMoreRef.current) return
+    if (itemsRef.current.length === 0 || lastFetchedPageRef.current < 1) return
+    const nextPage = lastFetchedPageRef.current + 1
+    loadingMoreRef.current = true
+    void loadItems(nextPage, true)
+  }, [loadItems])
+
+  const retryLoad = useCallback(() => {
+    void loadItems(1, false)
+  }, [loadItems])
 
   const dropdownOptionCount = useMemo(() => {
     switch (activeFilter) {
@@ -471,7 +564,9 @@ export function CategoryScreen({
         },
         onRight: () => setFilterFocusIndex(prev => Math.min(filterCount - 1, prev + 1)),
         onDown: () => {
-          if (items.length > 0) {
+          if (loadError && items.length > 0 && !loading) {
+            setFocusArea('filterErrorRetry')
+          } else if (items.length > 0) {
             setFocusArea('grid')
           }
         },
@@ -483,6 +578,35 @@ export function CategoryScreen({
           }
         },
         onEnter: openDropdown
+      }
+    }
+
+    if (focusArea === 'filterErrorRetry') {
+      return {
+        onLeft: onNavigateToMenu,
+        onUp: showFilters ? () => setFocusArea('filter') : undefined,
+        onDown: items.length > 0 ? () => setFocusArea('grid') : undefined,
+        onBack: items.length > 0 ? () => setFocusArea('grid') : onNavigateToMenu,
+        onEnter: retryLoad
+      }
+    }
+
+    if (focusArea === 'loadMoreRetry') {
+      return {
+        onLeft: onNavigateToMenu,
+        onUp: () => setFocusArea('grid'),
+        onBack: onNavigateToMenu,
+        onEnter: loadMore
+      }
+    }
+
+    // While initial page 1 is loading or empty, block grid pagination and selection —
+    // only allow navigating back, to the menu, or up to the filter bar.
+    if ((loading && itemCount === 0) || itemCount === 0) {
+      return {
+        onLeft: onNavigateToMenu,
+        onBack: onNavigateToMenu,
+        onUp: showFilters ? () => setFocusArea('filter') : undefined
       }
     }
 
@@ -503,10 +627,11 @@ export function CategoryScreen({
         }
       },
       onLeftEdge: onNavigateToMenu,
-      onTopEdge: showFilters ? () => setFocusArea('filter') : undefined,
-      onBottomEdge: () => {
-        if (hasMore) {
-          loadMore()
+      onTopEdge: () => {
+        if (loadError && !loading) {
+          setFocusArea('filterErrorRetry')
+        } else if (showFilters) {
+          setFocusArea('filter')
         }
       }
     })
@@ -515,15 +640,20 @@ export function CategoryScreen({
       ...gridHandlers,
       onBack: onNavigateToMenu,
       onDown: () => {
+        if (currentRow >= totalRows - 1 && loadMoreError && !loadingMore) {
+          setFocusArea('loadMoreRetry')
+          return
+        }
         gridHandlers.onDown?.()
-        if (currentRow >= totalRows - 2 && hasMore) {
+        if (!loading && !loadMoreError && itemCount > 0 && currentRow >= totalRows - 2 && hasMore) {
           loadMore()
         }
       }
     }
-  }, [items, focusedIndex, onNavigateToMenu, onSelectItem, itemsPerRow, hasMore, loadMore, focusArea, filterFocusIndex, filterCount, filterDropdownOpen, dropdownFocusIndex, dropdownOptionCount, applyDropdownSelection, openDropdown, showFilters])
+  }, [items, focusedIndex, loading, loadingMore, loadError, loadMoreError, onNavigateToMenu, onSelectItem, itemsPerRow, hasMore, loadMore, retryLoad, focusArea, filterFocusIndex, filterCount, filterDropdownOpen, dropdownFocusIndex, dropdownOptionCount, applyDropdownSelection, openDropdown, showFilters])
 
-  useKeyboardNavigation(handlers, isActive)
+  const showFullError = Boolean(loadError) && items.length === 0 && !loading && focusArea !== 'filter'
+  useKeyboardNavigation(handlers, isActive && !showFullError)
 
   useEffect(() => {
     if (filterDropdownOpen) {
@@ -543,11 +673,26 @@ export function CategoryScreen({
     }
   }, [dropdownFocusIndex, filterDropdownOpen])
 
-  if (loading && !showFilters) {
+  if (loading && items.length === 0 && !showFilters) {
     return (
       <div class="category-screen">
         <h1 class="category-title">{title}</h1>
         <LoadingState />
+      </div>
+    )
+  }
+
+  if (loadError && items.length === 0 && !loading && !showFilters) {
+    return (
+      <div class="category-screen">
+        <h1 class="category-title">{title}</h1>
+        <ErrorState
+          message={loadError}
+          onRetry={retryLoad}
+          onBack={onNavigateToMenu}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={isActive}
+        />
       </div>
     )
   }
@@ -682,43 +827,82 @@ export function CategoryScreen({
       title={title}
       loading={loading}
       items={items}
-      focusedIndex={focusedIndex}
+      focusedIndex={focusArea === 'grid' ? focusedIndex : -1}
       itemsPerRow={itemsPerRow}
-      scrollToFocused={scrollWithFocus}
+      scrollToFocused={scrollWithFocus && focusArea === 'grid'}
       renderItem={renderCategoryItem}
       getItemKey={(item) => item.id}
       emptyMessage={t.errorNoItems}
+      error={loadError}
+      onRetry={retryLoad}
+      onErrorBack={onNavigateToMenu}
+      onNavigateToMenu={onNavigateToMenu}
+      errorActive={isActive && showFullError}
       containerRef={containerRef}
       cardWidth={cardWidth}
-      header={showFilters && (
-        <div class="category-filters">
-          {filterDefs.map((filter, index) => (
-            <div
-              key={filter.kind}
-              class={`category-filter ${focusArea === 'filter' && filterFocusIndex === index ? 'focused' : ''}`}
-              onMouseEnter={() => {
-                setFocusArea('filter')
-                setFilterFocusIndex(index)
-              }}
-              onClick={() => {
-                setFocusArea('filter')
-                setFilterFocusIndex(index)
-                openDropdown(filter.kind)
-              }}
-            >
-              <span class="category-filter-label">{filter.label}:</span>
-              <span class="category-filter-value">{filter.value}</span>
-              {renderDropdown(filter.kind)}
-            </div>
-          ))}
+      trailing={loading && items.length > 0 ? (
+        <div class="category-refresh-status" role="status" aria-label={t.loading}>
+          <LoadingSpinner size="sm" />
         </div>
+      ) : null}
+      header={(showFilters || (loadError && items.length > 0 && !loading)) && (
+        <>
+          {showFilters && (
+            <div class="category-filters">
+              {filterDefs.map((filter, index) => (
+                <div
+                  key={filter.kind}
+                  class={`category-filter ${focusArea === 'filter' && filterFocusIndex === index ? 'focused' : ''}`}
+                  onMouseEnter={() => {
+                    setFocusArea('filter')
+                    setFilterFocusIndex(index)
+                  }}
+                  onClick={() => {
+                    setFocusArea('filter')
+                    setFilterFocusIndex(index)
+                    openDropdown(filter.kind)
+                  }}
+                >
+                  <span class="category-filter-label">{filter.label}:</span>
+                  <span class="category-filter-value">{filter.value}</span>
+                  {renderDropdown(filter.kind)}
+                </div>
+              ))}
+            </div>
+          )}
+          {loadError && items.length > 0 && !loading && (
+            <div class="category-filter-error" role="alert">
+              <span class="error-message">{loadError}</span>
+              <button
+                type="button"
+                class={`error-retry-button ${focusArea === 'filterErrorRetry' ? 'focused' : ''}`}
+                onMouseEnter={() => setFocusArea('filterErrorRetry')}
+                onClick={retryLoad}
+              >
+                {t.retry}
+              </button>
+            </div>
+          )}
+        </>
       )}
-      footer={loadingMore && (
+      footer={loadingMore ? (
         <div class="category-loading-more">
           <div class="category-spinner-small" />
           <span>{t.loadingMore}</span>
         </div>
-      )}
+      ) : loadMoreError ? (
+        <div class="category-load-more-error" role="alert">
+          <span class="error-message">{loadMoreError}</span>
+          <button
+            type="button"
+            class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
+            onMouseEnter={() => setFocusArea('loadMoreRetry')}
+            onClick={loadMore}
+          >
+            {t.retry}
+          </button>
+        </div>
+      ) : null}
     />
   )
 }

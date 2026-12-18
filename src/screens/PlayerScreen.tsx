@@ -64,8 +64,12 @@ function RemoteKeyDots({ count }: { count: 1 | 2 | 3 | 4 }) {
 
 export const PROGRESS_SAVE_INTERVAL_MS = 10000
 
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && (Boolean(document.hidden) || document.visibilityState === 'hidden')
+}
+
 function playVideo(video: HTMLVideoElement | null | undefined): void {
-  if (!video) return
+  if (!video || isDocumentHidden()) return
   video.play().catch(err => {
     if (import.meta.env.DEV) console.error('play failed:', err)
   })
@@ -338,9 +342,17 @@ export function PlayerScreen({
 
   useEffect(() => {
     const flushIfHidden = () => {
-      if (document.visibilityState === 'hidden') flushTime()
+      if (isDocumentHidden()) {
+        userPausedRef.current = true
+        const video = videoRef.current
+        if (video && !video.paused) {
+          try { video.pause() } catch { /* ignore */ }
+        }
+        flushTime()
+      }
     }
     const flushOnPageHide = () => {
+      userPausedRef.current = true
       flushTime()
     }
     document.addEventListener('visibilitychange', flushIfHidden)
@@ -369,7 +381,7 @@ export function PlayerScreen({
         video.currentTime = target
         setCurrentTime(target)
       }
-      if (!wasPaused) {
+      if (!wasPaused && !userPausedRef.current && !isDocumentHidden()) {
         playVideo(video)
       }
     }
@@ -430,7 +442,7 @@ export function PlayerScreen({
       if (!startupSeekDone) {
         startupSeekDone = seekIntoBuffered(video) || startupSeekDone
       }
-      if (!userPausedRef.current) {
+      if (!userPausedRef.current && !isDocumentHidden()) {
         playVideo(video)
       }
       refreshDiag(false)
@@ -458,7 +470,7 @@ export function PlayerScreen({
       if (recoverLiveEdge(video)) {
         hls.startLoad()
       }
-      if (!userPausedRef.current) {
+      if (!userPausedRef.current && !isDocumentHidden()) {
         playVideo(video)
       }
     }
@@ -570,7 +582,7 @@ export function PlayerScreen({
     if (!video) return
     if (video.paused) {
       userPausedRef.current = false
-      if (!userPausedRef.current) {
+      if (!userPausedRef.current && !isDocumentHidden()) {
         playVideo(video)
       }
     } else {
@@ -1084,7 +1096,7 @@ export function PlayerScreen({
         setCurrentTime(startTime)
         lastTimeRef.current = startTime
       }
-      if (!userPausedRef.current) {
+      if (!userPausedRef.current && !isDocumentHidden()) {
         playVideo(video)
       }
     }

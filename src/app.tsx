@@ -108,6 +108,7 @@ interface AppState {
   navHistory: NavHistoryEntry[]
   categoryGenreId: number | null
   categoryFilters: CategoryFilters | null
+  categoryFilterNonce: number
   bookmarksState: {
     folderId: number | null
     folderIndex: number
@@ -225,6 +226,7 @@ export function App() {
       navHistory: [],
       categoryGenreId: null,
       categoryFilters: null,
+      categoryFilterNonce: 0,
       bookmarksState: null
     }
 
@@ -401,6 +403,7 @@ export function App() {
       navHistory: [],
       categoryGenreId: null,
       categoryFilters: null,
+      categoryFilterNonce: prev.categoryFilterNonce + 1,
       bookmarksState: null
     }))
   }, [])
@@ -444,7 +447,8 @@ export function App() {
       navHistory: [],
       bookmarksState: menuId === 'bookmarks' ? prev.bookmarksState : null,
       categoryGenreId: null,
-      categoryFilters: null
+      categoryFilters: null,
+      categoryFilterNonce: prev.categoryFilterNonce + 1
     }))
   }, [])
 
@@ -453,11 +457,13 @@ export function App() {
     setState(prev => ({
       ...prev,
       itemId: null,
+      itemPreview: null,
       seriesId: null,
       selectedMenuId: categoryId,
       menuFocusIndex: getMenuIndexById(categoryId),
       categoryGenreId: genreId,
       categoryFilters: { ...DEFAULT_CATEGORY_FILTERS, genreId },
+      categoryFilterNonce: prev.categoryFilterNonce + 1,
       searchState: null,
       navHistory: [],
       focusArea: 'content'
@@ -556,6 +562,7 @@ export function App() {
         navHistory,
         categoryGenreId: target.categoryGenreId,
         categoryFilters: target.categoryFilters,
+        categoryFilterNonce: prev.categoryFilterNonce + 1,
         focusArea: 'content'
       }
     })
@@ -1413,6 +1420,7 @@ export function App() {
             onFocusChange={(index) => handleFocusChange(state.selectedMenuId, index, 0)}
             initialGenreId={state.categoryGenreId}
             initialFilters={state.categoryFilters}
+            externalFilterNonce={state.categoryFilterNonce}
             onFiltersChange={handleCategoryFiltersChange}
           />
         )
@@ -1439,6 +1447,7 @@ export function App() {
       return (
         <div class="screen-overlay">
           <ItemScreen
+            key={state.itemId}
             itemId={state.itemId}
             preview={state.itemPreview}
             onBack={handleBackFromItem}

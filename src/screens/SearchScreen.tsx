@@ -58,6 +58,10 @@ const SEARCH_FIELDS: { id: SearchField; labelKey: 'searchFieldAny' | 'searchFiel
   { id: 'director', labelKey: 'searchFieldDirector' },
 ]
 
+function buildSearchQueryKey(query: string, type: string | null, field: SearchField): string {
+  return `${query.trim()}\u0000${type || ''}\u0000${field || ''}`
+}
+
 function resolveInitialState(
   initialState?: SearchScreenState | null,
   initialQuery?: string,
@@ -96,6 +100,7 @@ export function SearchScreen({
   const [query, setQuery] = useState(resolved.query)
   const [searchField, setSearchField] = useState<SearchField>(resolved.field)
   const [results, setResults] = useState<MovieItem[]>([])
+  const [resultsQueryKey, setResultsQueryKey] = useState<string | null>(null)
   const [sortMode, setSortMode] = useState<MovieSortMode>('default')
   const [loading, setLoading] = useState(false)
   const [searchFailed, setSearchFailed] = useState(false)
@@ -119,6 +124,12 @@ export function SearchScreen({
   const [filterDropdownOpen, setFilterDropdownOpen] = useState(false)
   const [filterDropdownIndex, setFilterDropdownIndex] = useState(0)
   const [activeFilter, setActiveFilter] = useState<FilterTarget>('type')
+  const currentQueryKey = buildSearchQueryKey(query, selectedType, searchField)
+  const currentQueryKeyRef = useRef(currentQueryKey)
+  currentQueryKeyRef.current = currentQueryKey
+  const resultsQueryKeyRef = useRef(resultsQueryKey)
+  resultsQueryKeyRef.current = resultsQueryKey
+  const resultsMatchCurrentQuery = resultsQueryKey !== null && resultsQueryKey === currentQueryKey
   const displayedResults = useMemo(
     () => sortMovieItems(results, sortMode),
     [results, sortMode]
@@ -139,6 +150,7 @@ export function SearchScreen({
   }, [])
 
   const handleSelectResult = useCallback((index: number) => {
+    if (resultsQueryKeyRef.current !== currentQueryKeyRef.current) return
     const item = displayedResultsRef.current[index]
     if (item) onSelectItem(item.id, item)
   }, [onSelectItem])
@@ -183,20 +195,22 @@ export function SearchScreen({
       })
   }, [])
 
-  // Keep system IME open while focusArea is query. Do not blur on result hover —
-  // Magic Remote often lands on cards as they load and would dismiss the keyboard.
+  // Blur input when screen loses active focus. Focus input on initial empty-query
+  // mount only; navigating back to the query row via D-pad enters navigation mode
+  // (press OK/Enter or click to re-enter text editing).
+  const autoFocusedInitialRef = useRef(false)
   useEffect(() => {
     if (!isActive) {
       queryInputRef.current?.blur()
       return
     }
-    if (focusArea === 'query') {
-      const input = queryInputRef.current
-      if (input && document.activeElement !== input) {
-        input.focus()
+    if (!autoFocusedInitialRef.current) {
+      autoFocusedInitialRef.current = true
+      if (focusAreaRef.current === 'query' && !resolved.query.trim()) {
+        queryInputRef.current?.focus()
       }
     }
-  }, [focusArea, isActive])
+  }, [isActive, resolved.query])
 
   const leaveQueryForNavigation = useCallback((next: FocusArea) => {
     queryInputRef.current?.blur()
@@ -205,8 +219,10 @@ export function SearchScreen({
 
   const performSearch = useCallback(async (searchQuery: string, type: string | null, field: SearchField) => {
     const requestId = ++requestIdRef.current
+    const queryKey = buildSearchQueryKey(searchQuery, type, field)
     if (!searchQuery.trim()) {
       setResults([])
+      setResultsQueryKey(null)
       setHasSearched(false)
       setSearchFailed(false)
       setLoading(false)
@@ -223,8 +239,9 @@ export function SearchScreen({
         type: type || undefined,
         field
       })
-      if (requestIdRef.current !== requestId) return
+      if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
       setResults(response.items)
+      setResultsQueryKey(queryKey)
       setSearchFailed(false)
       setResultIndex(prev => {
         if (response.items.length === 0) return 0
@@ -236,9 +253,10 @@ export function SearchScreen({
         setFocusArea('query')
       }
     } catch (err) {
-      if (requestIdRef.current !== requestId) return
+      if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
       if (import.meta.env.DEV) console.error('Search failed:', err)
       setResults([])
+      setResultsQueryKey(null)
       setSearchFailed(true)
       if (focusAreaRef.current === 'results') {
         setFocusArea('retry')
@@ -260,18 +278,21 @@ export function SearchScreen({
     if (searchTimeoutRef.current) {
       clearTimeout(searchTimeoutRef.current)
     }
+    // Invalidate any in-flight search immediately whenever query or filters change,
+    // before the 500ms debounce timer fires, so slow responses for a superseded query are discarded.
+    requestIdRef.current += 1
 
     if (query.trim().length >= 2) {
       const delay = skipDebounceRef.current ? 0 : 500
       skipDebounceRef.current = false
       searchTimeoutRef.current = window.setTimeout(() => {
-        performSearch(query, selectedType, searchField)
+        void performSearch(query, selectedType, searchField)
       }, delay)
     } else {
-      requestIdRef.current += 1
       setLoading(false)
       setSearchFailed(false)
       setResults([])
+      setResultsQueryKey(null)
       setHasSearched(false)
     }
 
@@ -327,6 +348,7 @@ export function SearchScreen({
           onUp: () => setFilterDropdownIndex(prev => (prev > 0 ? prev - 1 : prev)),
           onDown: () => setFilterDropdownIndex(prev => (prev < currentDropdownOptions.length - 1 ? prev + 1 : prev)),
           onEnter: () => {
+            requestIdRef.current += 1
             if (activeFilter === 'type') {
               const option = typeOptions[filterDropdownIndex]
               setSelectedType(option?.id || null)
@@ -386,11 +408,7 @@ export function SearchScreen({
       }
       return {
         onBack: () => {
-          if (exitDirectlyOnBack) {
-            onBack()
-            return
-          }
-          // Remote Back while IME is open: dismiss input first, then leave search.
+          // Remote Back / Escape while editing text: exit text editing first, then leave search.
           if (isQueryInputFocused()) {
             queryInputRef.current?.blur()
             return
@@ -403,9 +421,11 @@ export function SearchScreen({
         onDown: () => {
           if (searchFailed && !loading) {
             leaveQueryForNavigation('retry')
-          } else if (displayedResults.length > 0) {
+          } else if (displayedResults.length > 0 && resultsMatchCurrentQuery) {
             leaveQueryForNavigation('results')
             setResultIndex(0)
+          } else if (isQueryInputFocused()) {
+            queryInputRef.current?.blur()
           }
         },
         onEnter: () => {
@@ -425,6 +445,7 @@ export function SearchScreen({
           setResultIndex(index)
         },
         onSelect: (index) => {
+          if (!resultsMatchCurrentQuery) return
           const item = displayedResults[index]
           if (item) {
             onSelectItem(item.id, item)
@@ -436,7 +457,7 @@ export function SearchScreen({
       onBack: exitDirectlyOnBack ? onBack : () => setFocusArea('query'),
       ...sortColorHandlers
     }
-  }, [focusArea, hasTypeFilter, searchFailed, loading, retrySearch, displayedResults, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
+  }, [focusArea, hasTypeFilter, searchFailed, loading, retrySearch, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -514,12 +535,22 @@ export function SearchScreen({
             autocorrect="off"
             spellcheck={false}
             onInput={(e) => {
+              requestIdRef.current += 1
               const value = (e.currentTarget as HTMLInputElement).value
               setQuery(value)
               if (!value) {
                 setResults([])
+                setResultsQueryKey(null)
                 setHasSearched(false)
                 setSearchFailed(false)
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return
+              if (e.key === 'Enter' || e.keyCode === 13) {
+                e.preventDefault()
+                e.stopPropagation()
+                queryInputRef.current?.blur()
               }
             }}
             onFocus={() => setFocusArea('query')}
@@ -548,6 +579,7 @@ export function SearchScreen({
                       key={option.id || 'all'}
                       class={`search-filter-option ${filterDropdownIndex === index ? 'focused' : ''} ${selectedType === (option.id || null) ? 'selected' : ''}`}
                       onClick={() => {
+                        requestIdRef.current += 1
                         setSelectedType(option.id || null)
                         setFilterDropdownOpen(false)
                       }}
@@ -575,6 +607,7 @@ export function SearchScreen({
                     key={option.labelKey}
                     class={`search-filter-option ${filterDropdownIndex === index ? 'focused' : ''} ${searchField === option.id ? 'selected' : ''}`}
                     onClick={() => {
+                      requestIdRef.current += 1
                       setSearchField(option.id)
                       setFilterDropdownOpen(false)
                     }}

@@ -6,6 +6,7 @@ import { EpisodeCard } from '../components/EpisodeCard'
 import { VirtualGrid } from '../components/VirtualGrid'
 import { useKeyboardNavigation, useScrollToFocused, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
+import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
 import { getLocalSettings, clearPlaybackProgressForVideo, clearPlaybackProgressForSeason } from '../storage'
 import { getContinueAction } from '../utils/episodes'
@@ -37,8 +38,13 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const { t, language } = useI18n()
   const [item, setItem] = useState<ItemDetails | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [retryToken, setRetryToken] = useState(0)
   const [focusedRow, setFocusedRow] = useState(0)
   const [focusedCol, setFocusedCol] = useState(0)
+  const [upcomingFocusIndex, setUpcomingFocusIndex] = useState<number | null>(null)
+  const upcomingEntryEdgeRef = useRef<'top' | 'bottom'>('bottom')
+  const upcomingListRef = useRef<HTMLDivElement>(null)
   const [confirmClearSeasonRow, setConfirmClearSeasonRow] = useState<number | null>(null)
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
   const [clearingSeason, setClearingSeason] = useState(false)
@@ -51,14 +57,22 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   /** Last focused episode per season row — same as home shelves. */
   const rowColMemory = useRef<Record<number, number>>({ 0: 0 })
 
+  const handleRetryLoad = useCallback(() => {
+    setLoadError(null)
+    setRetryToken(prev => prev + 1)
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     async function loadItem() {
       try {
         setLoading(true)
+        setLoadError(null)
         const data = await getItem(itemId)
         if (cancelled) return
         setItem(data)
+        setLoadError(null)
+        setUpcomingFocusIndex(null)
         const action = getContinueAction(data.seasons)
         let targetRow = 0
         let targetCol = 0
@@ -77,6 +91,10 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
         rowColMemory.current = { [targetRow]: targetCol }
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load item:', err)
+        if (!cancelled) {
+          setItem(null)
+          setLoadError(t.errorLoading)
+        }
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -85,7 +103,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     return () => {
       cancelled = true
     }
-  }, [itemId])
+  }, [itemId, retryToken, t.errorLoading])
 
   const loadedItemId = item?.id ?? null
   const loadedImdbId = formatImdbId(item?.imdb)
@@ -143,12 +161,14 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
 
   const hoverEpisode = useCallback((seasonIndex: number, episodeIndex: number) => {
     setScrollWithFocus(false)
+    setUpcomingFocusIndex(null)
     setFocusedRow(seasonIndex)
     setFocusedCol(episodeIndex)
   }, [])
 
   const activateEpisode = useCallback((seasonIndex: number, episodeIndex: number) => {
     setScrollWithFocus(false)
+    setUpcomingFocusIndex(null)
     setFocusedRow(seasonIndex)
     setFocusedCol(episodeIndex)
     const season = seasonsRef.current[seasonIndex]
@@ -278,6 +298,44 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     }
   }, [confirmClearSeasonRow, clearingSeason, seasons])
 
+  const focusedSeason = seasons[focusedRow]
+  const focusedEpisode = focusedSeason?.episodes?.[focusedCol]
+  const focusedWatched = Boolean(
+    focusedEpisode && (focusedEpisode.watched === 1 || focusedEpisode.watching?.status === 1)
+  )
+  const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
+  const upcomingForSelectedSeason = useMemo(() => {
+    if (!focusedSeason || scheduleEpisodes.length === 0) return []
+    return getUpcomingEpisodesForSeason(
+      scheduleEpisodes,
+      focusedSeason.number,
+      focusedSeason.episodes.map(ep => ep.number)
+    )
+  }, [focusedSeason, scheduleEpisodes])
+
+  useEffect(() => {
+    if (upcomingFocusIndex === null) return
+    if (upcomingForSelectedSeason.length === 0) {
+      setUpcomingFocusIndex(null)
+    } else if (upcomingFocusIndex >= upcomingForSelectedSeason.length) {
+      setUpcomingFocusIndex(upcomingForSelectedSeason.length - 1)
+    }
+  }, [upcomingFocusIndex, upcomingForSelectedSeason.length])
+
+  useEffect(() => {
+    if (upcomingFocusIndex === null) return
+    const list = upcomingListRef.current
+    const row = list?.querySelector(`[data-upcoming-index="${upcomingFocusIndex}"]`) as HTMLElement | null
+    if (!list || !row) return
+    const listRect = list.getBoundingClientRect()
+    const rowRect = row.getBoundingClientRect()
+    if (rowRect.top < listRect.top) {
+      list.scrollTop += rowRect.top - listRect.top
+    } else if (rowRect.bottom > listRect.bottom) {
+      list.scrollTop += rowRect.bottom - listRect.bottom
+    }
+  }, [upcomingFocusIndex])
+
   const handlers = useMemo(() => {
     if (confirmClearSeasonRow !== null) {
       return {
@@ -296,8 +354,34 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       }
     }
 
+    if (upcomingFocusIndex !== null && upcomingForSelectedSeason.length > 0) {
+      return {
+        onLeft: onNavigateToMenu,
+        onUp: () => {
+          if (upcomingFocusIndex > 0) {
+            setUpcomingFocusIndex(upcomingFocusIndex - 1)
+          } else if (upcomingEntryEdgeRef.current === 'bottom') {
+            setUpcomingFocusIndex(null)
+          }
+        },
+        onDown: () => {
+          if (upcomingFocusIndex < upcomingForSelectedSeason.length - 1) {
+            setUpcomingFocusIndex(upcomingFocusIndex + 1)
+          } else if (upcomingEntryEdgeRef.current === 'top') {
+            setUpcomingFocusIndex(null)
+          }
+        },
+        onEnter: () => {
+          const ep = upcomingForSelectedSeason[upcomingFocusIndex]
+          if (ep) showUnairedEpisodeNotice(ep.airdate)
+        },
+        onBack: () => setUpcomingFocusIndex(null)
+      }
+    }
+
     const currentSeason = seasons[focusedRow]
     const episodeCount = currentSeason?.episodes?.length || 0
+    const hasUpcoming = upcomingForSelectedSeason.length > 0
 
     if (isGridMode) {
       return {
@@ -323,7 +407,12 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
                   setFocusedCol(Math.min(lastRowStart + col, Math.max(0, prevCount - 1)))
                 })
               }
-            : undefined,
+            : hasUpcoming
+              ? () => {
+                  upcomingEntryEdgeRef.current = 'top'
+                  setUpcomingFocusIndex(0)
+                }
+              : undefined,
           onBottomEdge: focusedRow < seasons.length - 1
             ? () => {
                 focusByKeyboard(() => {
@@ -333,7 +422,12 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
                   setFocusedCol(Math.min(col, Math.max(0, nextCount - 1)))
                 })
               }
-            : undefined
+            : hasUpcoming
+              ? () => {
+                  upcomingEntryEdgeRef.current = 'bottom'
+                  setUpcomingFocusIndex(0)
+                }
+              : undefined
         }),
         onBack,
         onGreen: handleToggleWatched,
@@ -358,11 +452,17 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       onUp: () => {
         if (focusedRow > 0) {
           focusByKeyboard(() => focusSeasonRow(focusedRow - 1))
+        } else if (hasUpcoming) {
+          upcomingEntryEdgeRef.current = 'top'
+          setUpcomingFocusIndex(0)
         }
       },
       onDown: () => {
         if (focusedRow < seasons.length - 1) {
           focusByKeyboard(() => focusSeasonRow(focusedRow + 1))
+        } else if (hasUpcoming) {
+          upcomingEntryEdgeRef.current = 'bottom'
+          setUpcomingFocusIndex(0)
         }
       },
       onEnter: () => {
@@ -379,6 +479,9 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     confirmFocusIndex,
     closeClearSeasonConfirm,
     executeClearSeasonHistory,
+    upcomingFocusIndex,
+    upcomingForSelectedSeason,
+    showUnairedEpisodeNotice,
     seasons,
     focusedRow,
     focusedCol,
@@ -394,35 +497,35 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     focusSeasonRow
   ])
 
-  useKeyboardNavigation(handlers, isActive)
+  const showFullError = Boolean(loadError) && !item && !loading
+  useKeyboardNavigation(handlers, isActive && !showFullError)
 
   useScrollToFocused({
     containerRef,
     focusedIndex: focusedRow,
     itemSelector: '[data-season-row]',
     itemCount: seasons.length,
-    enabled: scrollWithFocus
+    enabled: scrollWithFocus && upcomingFocusIndex === null
   })
-
-  const focusedSeason = seasons[focusedRow]
-  const focusedEpisode = focusedSeason?.episodes?.[focusedCol]
-  const focusedWatched = Boolean(
-    focusedEpisode && (focusedEpisode.watched === 1 || focusedEpisode.watching?.status === 1)
-  )
-  const confirmTargetSeason = confirmClearSeasonRow !== null ? seasons[confirmClearSeasonRow] : null
-  const upcomingForSelectedSeason = useMemo(() => {
-    if (!focusedSeason || scheduleEpisodes.length === 0) return []
-    return getUpcomingEpisodesForSeason(
-      scheduleEpisodes,
-      focusedSeason.number,
-      focusedSeason.episodes.map(ep => ep.number)
-    )
-  }, [focusedSeason, scheduleEpisodes])
 
   if (loading) {
     return (
       <div class="seasons-screen">
         <LoadingState />
+      </div>
+    )
+  }
+
+  if (showFullError) {
+    return (
+      <div class="seasons-screen">
+        <ErrorState
+          message={loadError || t.errorLoading}
+          onRetry={handleRetryLoad}
+          onBack={onBack}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={isActive}
+        />
       </div>
     )
   }
@@ -440,8 +543,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       <h3 class="seasons-upcoming-title">
         {t.upcomingInSeason.replace('{season}', String(focusedSeason.number))}
       </h3>
-      <div class="seasons-upcoming-list">
-        {upcomingForSelectedSeason.map(ep => {
+      <div class="seasons-upcoming-list" ref={upcomingListRef}>
+        {upcomingForSelectedSeason.map((ep, idx) => {
           const formattedDate = formatShortIsoDate(ep.airdate, language)
           const whenText = ep.daysUntil <= 0
             ? t.scheduleToday
@@ -452,7 +555,9 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
             <button
               key={`upcoming-${ep.season}-${ep.number}`}
               type="button"
-              class="seasons-upcoming-row"
+              data-upcoming-index={idx}
+              class={`seasons-upcoming-row ${upcomingFocusIndex === idx ? 'focused' : ''}`}
+              onMouseEnter={() => setUpcomingFocusIndex(idx)}
               onClick={() => showUnairedEpisodeNotice(ep.airdate)}
             >
               <span class="seasons-upcoming-code">S{ep.season}E{ep.number}</span>
@@ -550,10 +655,10 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
             )}
             <VirtualGrid
               items={season.episodes}
-              focusedIndex={focusedRow === seasonIndex ? focusedCol : -1}
+              focusedIndex={upcomingFocusIndex === null && focusedRow === seasonIndex ? focusedCol : -1}
               itemsPerRow={episodesPerRow}
               renderBuffer={focusedRow === seasonIndex ? 24 : Math.max(episodesPerRow, 6)}
-              scrollToFocused={scrollWithFocus && focusedRow === seasonIndex}
+              scrollToFocused={scrollWithFocus && upcomingFocusIndex === null && focusedRow === seasonIndex}
               renderItem={(episode, index, focused) => (
                 <EpisodeCard
                   episode={episode}
@@ -591,8 +696,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
               episodes={season.episodes}
               seriesPoster={seriesPoster}
               rowIndex={rowIndex}
-              focusedIndex={rowIndex === focusedRow ? focusedCol : null}
-              scrollToFocused={scrollWithFocus && rowIndex === focusedRow}
+              focusedIndex={upcomingFocusIndex === null && rowIndex === focusedRow ? focusedCol : null}
+              scrollToFocused={scrollWithFocus && upcomingFocusIndex === null && rowIndex === focusedRow}
               onSelectRow={hoverEpisode}
               onActivateRow={activateEpisode}
             />

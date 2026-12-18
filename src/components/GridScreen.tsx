@@ -1,6 +1,7 @@
 import { ComponentChildren, Ref, RefObject } from 'preact'
 import { VirtualGrid } from './VirtualGrid'
 import { LoadingState } from './LoadingSpinner'
+import { ErrorState } from './ErrorState'
 
 interface GridScreenProps<T> {
   title: string
@@ -11,6 +12,11 @@ interface GridScreenProps<T> {
   renderItem: (item: T, index: number, focused: boolean) => ComponentChildren
   getItemKey: (item: T, index: number) => string | number
   emptyMessage?: string
+  error?: string | null
+  onRetry?: () => void
+  onErrorBack?: () => void
+  onNavigateToMenu?: () => void
+  errorActive?: boolean
   containerRef?: Ref<HTMLDivElement>
   /** Below the title row (filters, etc.). Stays pinned above the scroll area. */
   header?: ComponentChildren
@@ -30,6 +36,11 @@ export function GridScreen<T>({
   renderItem,
   getItemKey,
   emptyMessage,
+  error,
+  onRetry,
+  onErrorBack,
+  onNavigateToMenu,
+  errorActive = false,
   containerRef,
   header,
   trailing,
@@ -37,11 +48,26 @@ export function GridScreen<T>({
   cardWidth,
   scrollToFocused = true
 }: GridScreenProps<T>) {
-  if (loading && !header) {
+  if (loading && items.length === 0 && !header) {
     return (
       <div class="category-screen">
         <h1 class="category-title">{title}</h1>
         <LoadingState />
+      </div>
+    )
+  }
+
+  if (error && items.length === 0 && !loading && !header) {
+    return (
+      <div class="category-screen">
+        <h1 class="category-title">{title}</h1>
+        <ErrorState
+          message={error}
+          onRetry={onRetry}
+          onBack={onErrorBack}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={errorActive}
+        />
       </div>
     )
   }
@@ -56,8 +82,16 @@ export function GridScreen<T>({
         {header}
       </div>
       <div class="category-scroll" ref={containerRef}>
-        {loading ? (
+        {loading && items.length === 0 ? (
           <LoadingState />
+        ) : error && items.length === 0 ? (
+          <ErrorState
+            message={error}
+            onRetry={onRetry}
+            onBack={onErrorBack}
+            onNavigateToMenu={onNavigateToMenu}
+            isActive={errorActive}
+          />
         ) : (
           <>
             <VirtualGrid

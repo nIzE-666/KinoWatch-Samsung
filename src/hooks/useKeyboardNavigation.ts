@@ -10,6 +10,7 @@ export const KEY_CODES = {
   BACK: 461,
   TIZEN_BACK: 10009,
   BACKSPACE: 8,
+  ESCAPE: 27,
   SEARCH: 83,
   RED: 403,
   GREEN: 404,
@@ -54,10 +55,21 @@ export function useKeyboardNavigation(
   const handleKeyDown = useCallback((event: KeyboardEvent) => {
     const { onUp, onDown, onLeft, onRight, onEnter, onBack, onRed, onGreen, onYellow, onBlue } = handlers
 
-    // While typing in a real text field / system IME, leave Backspace and Enter
-    // to the input. Arrow keys and remote Back still navigate the app.
-    if (isTextEditingTarget(event.target)) {
-      if (event.keyCode === KEY_CODES.BACKSPACE || event.keyCode === KEY_CODES.ENTER) {
+    // Never hijack IME composition events (including Backspace/Enter/Arrows).
+    if (event.isComposing || event.keyCode === 229) {
+      return
+    }
+
+    // While typing in a real text field / system IME, leave Left, Right,
+    // Backspace, and Enter to the input without calling preventDefault().
+    const isEditing = isTextEditingTarget(event.target) || isTextEditingTarget(document.activeElement)
+    if (isEditing) {
+      if (
+        event.keyCode === KEY_CODES.BACKSPACE ||
+        event.keyCode === KEY_CODES.ENTER ||
+        event.keyCode === KEY_CODES.LEFT ||
+        event.keyCode === KEY_CODES.RIGHT
+      ) {
         return
       }
     }
@@ -101,6 +113,7 @@ export function useKeyboardNavigation(
       case KEY_CODES.BACK:
       case KEY_CODES.TIZEN_BACK:
       case KEY_CODES.BACKSPACE:
+      case KEY_CODES.ESCAPE:
         if (onBack) {
           onBack()
           event.preventDefault()

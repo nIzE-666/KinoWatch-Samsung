@@ -17,11 +17,13 @@ import {
   ItemComment,
   MovieItem,
   BookmarkFolder,
-  VideoFile
+  VideoFile,
+  Subtitle
 } from '../api/kinopub'
 import { getLocalSettings } from '../storage'
 import { useDecodedImage, useEventListener, useKeyboardNavigation, useWheelScroll, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState, LoadingSpinner } from '../components/LoadingSpinner'
+import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
 import { ItemDetails } from '../components/ItemDetails'
 import { SimilarItems } from '../components/SimilarItems'
@@ -56,6 +58,7 @@ interface ItemScreenProps {
 }
 
 type FocusArea =
+  | 'retry'
   | 'play'
   | 'version'
   | 'versionSelect'
@@ -69,6 +72,7 @@ type FocusArea =
   | 'voteDown'
   | 'qualitySelect'
   | 'genres'
+  | 'directors'
   | 'details'
   | 'cast'
   | 'similar'
@@ -110,6 +114,7 @@ interface ItemScreenState {
   metaFocusIndex: number
   watchlistLoading: boolean
   showFolderDialog: boolean
+  folderDialogError: string | null
   folders: BookmarkFolder[]
   itemFolderIds: number[]
   folderFocusIndex: number
@@ -121,7 +126,7 @@ interface ItemScreenState {
 type ItemScreenAction =
   | { type: 'LOAD_START' }
   | { type: 'LOAD_SUCCESS'; item: ItemDetailsType; focusArea: FocusArea; selectedQuality: string | null; selectedVideoNumber: number }
-  | { type: 'UPDATE_MEDIA'; item: ItemDetailsType; selectedQuality: string | null }
+  | { type: 'UPDATE_MEDIA'; itemId: number; mediaId: number | string; files: VideoFile[]; subtitles: Subtitle[]; preferredQuality: string }
   | { type: 'LOAD_ERROR'; error: string }
   | { type: 'SET_SIMILAR_ITEMS'; items: MovieItem[] }
   | { type: 'SET_IS_WATCHING'; value: boolean }
@@ -132,8 +137,8 @@ type ItemScreenAction =
   | { type: 'SET_SIMILAR_FOCUS_INDEX'; index: number }
   | { type: 'SET_META_FOCUS_INDEX'; index: number }
   | { type: 'SET_FOLDER_FOCUS_INDEX'; index: number }
-  | { type: 'OPEN_FOLDER_DIALOG'; folders: BookmarkFolder[]; itemFolderIds: number[] }
-  | { type: 'SET_FOLDER_STATE'; folders: BookmarkFolder[]; itemFolderIds: number[] }
+  | { type: 'OPEN_FOLDER_DIALOG'; folders: BookmarkFolder[]; itemFolderIds: number[]; error?: string | null }
+  | { type: 'TOGGLE_FOLDER_RESULT'; folderId: number; added: boolean }
   | { type: 'CLOSE_FOLDER_DIALOG' }
   | { type: 'SET_WATCHLIST_LOADING'; value: boolean }
   | { type: 'SET_WATCHING_TOGGLE_LOADING'; value: boolean }
@@ -154,12 +159,74 @@ const initialState: ItemScreenState = {
   metaFocusIndex: 0,
   watchlistLoading: false,
   showFolderDialog: false,
+  folderDialogError: null,
   folders: [],
   itemFolderIds: [],
   folderFocusIndex: 0,
   isWatching: false,
   watchingToggleLoading: false,
   detailsExpanded: false,
+}
+
+function patchItemMediaById(
+  item: ItemDetailsType,
+  mediaId: number | string,
+  files: VideoFile[],
+  subtitles: Subtitle[]
+): { item: ItemDetailsType; patchedFiles: VideoFile[] | undefined } {
+  let patchedFiles: VideoFile[] | undefined
+  if (item.videos?.length) {
+    let matched = false
+    const nextVideos = item.videos.map(video => {
+      if (video.id !== mediaId) return video
+      matched = true
+      const nextFiles = files.length > 0 ? files : video.files
+      patchedFiles = nextFiles
+      return {
+        ...video,
+        files: nextFiles,
+        subtitles: subtitles.length > 0 ? subtitles : video.subtitles
+      }
+    })
+    if (matched) {
+      return { item: { ...item, videos: nextVideos }, patchedFiles }
+    }
+  }
+  if (item.seasons?.length) {
+    let matched = false
+    const nextSeasons = item.seasons.map(season => {
+      let seasonMatched = false
+      const nextEpisodes = season.episodes.map(ep => {
+        if (ep.id !== mediaId) return ep
+        matched = true
+        seasonMatched = true
+        const nextFiles = files.length > 0 ? files : ep.files
+        patchedFiles = nextFiles
+        return {
+          ...ep,
+          files: nextFiles,
+          subtitles: subtitles.length > 0 ? subtitles : ep.subtitles
+        }
+      })
+      return seasonMatched ? { ...season, episodes: nextEpisodes } : season
+    })
+    if (matched) {
+      return { item: { ...item, seasons: nextSeasons }, patchedFiles }
+    }
+  }
+  return { item, patchedFiles: undefined }
+}
+
+function isMediaIdCurrentlySelected(item: ItemDetailsType, selectedVideoNumber: number, mediaId: number | string): boolean {
+  if (item.seasons && item.seasons.length > 0) {
+    const cont = getContinueAction(item.seasons)
+    const activeEp = cont && (cont.kind === 'start' || cont.kind === 'continue')
+      ? item.seasons.find(s => s.number === cont.season)?.episodes.find(e => e.number === cont.episode)
+      : item.seasons[0]?.episodes?.[0]
+    return activeEp?.id === mediaId
+  }
+  const activeVideo = findVideoByNumber(item.videos, selectedVideoNumber) || item.videos?.[0]
+  return activeVideo?.id === mediaId
 }
 
 function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): ItemScreenState {
@@ -170,20 +237,47 @@ function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): It
       return {
         ...state,
         loading: false,
+        error: null,
         item: action.item,
         focusArea: action.focusArea,
         selectedQuality: action.selectedQuality,
         selectedVideoNumber: action.selectedVideoNumber
       }
-    case 'UPDATE_MEDIA':
-      if (state.item?.id !== action.item.id) return state
+    case 'UPDATE_MEDIA': {
+      if (!state.item || state.item.id !== action.itemId) return state
+      const { item: nextItem, patchedFiles } = patchItemMediaById(
+        state.item,
+        action.mediaId,
+        action.files,
+        action.subtitles
+      )
+      if (!patchedFiles) return state
+      let nextQuality = state.selectedQuality
+      if (isMediaIdCurrentlySelected(nextItem, state.selectedVideoNumber, action.mediaId)) {
+        const available = getAvailableQualities(patchedFiles)
+        if (nextQuality && available.includes(nextQuality)) {
+          // Keep verified existing selection.
+        } else if (action.preferredQuality !== 'auto' && available.includes(action.preferredQuality)) {
+          nextQuality = action.preferredQuality
+        } else if (available.length > 0) {
+          nextQuality = available[0]
+        } else {
+          nextQuality = null
+        }
+      }
       return {
         ...state,
-        item: action.item,
-        selectedQuality: state.selectedQuality || action.selectedQuality
+        item: nextItem,
+        selectedQuality: nextQuality
       }
+    }
     case 'LOAD_ERROR':
-      return { ...state, loading: false, error: action.error }
+      return {
+        ...state,
+        loading: false,
+        error: action.error,
+        focusArea: state.item ? state.focusArea : 'retry'
+      }
     case 'SET_SIMILAR_ITEMS':
       return { ...state, similarItems: action.items }
     case 'SET_IS_WATCHING':
@@ -203,11 +297,30 @@ function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): It
     case 'SET_FOLDER_FOCUS_INDEX':
       return { ...state, folderFocusIndex: action.index }
     case 'OPEN_FOLDER_DIALOG':
-      return { ...state, showFolderDialog: true, folders: action.folders, itemFolderIds: action.itemFolderIds, folderFocusIndex: 0, watchlistLoading: false }
-    case 'SET_FOLDER_STATE':
-      return { ...state, folders: action.folders, itemFolderIds: action.itemFolderIds, watchlistLoading: false }
+      return {
+        ...state,
+        showFolderDialog: true,
+        folderDialogError: action.error ?? null,
+        folders: action.folders,
+        itemFolderIds: action.itemFolderIds,
+        folderFocusIndex: 0,
+        watchlistLoading: false
+      }
+    case 'TOGGLE_FOLDER_RESULT':
+      return {
+        ...state,
+        folders: state.folders.map(f => (
+          f.id === action.folderId
+            ? { ...f, count: action.added ? f.count + 1 : Math.max(0, f.count - 1) }
+            : f
+        )),
+        itemFolderIds: action.added
+          ? (state.itemFolderIds.includes(action.folderId) ? state.itemFolderIds : [...state.itemFolderIds, action.folderId])
+          : state.itemFolderIds.filter(id => id !== action.folderId),
+        watchlistLoading: false
+      }
     case 'CLOSE_FOLDER_DIALOG':
-      return { ...state, showFolderDialog: false, watchlistLoading: false }
+      return { ...state, showFolderDialog: false, folderDialogError: null, watchlistLoading: false }
     case 'SET_WATCHLIST_LOADING':
       return { ...state, watchlistLoading: action.value }
     case 'SET_WATCHING_TOGGLE_LOADING':
@@ -226,7 +339,8 @@ function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): It
 export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrailer, onSelectSeries, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, onNavigateToMenu, isActive }: ItemScreenProps) {
   const { t, language } = useI18n()
   const [state, dispatch] = useReducer(itemScreenReducer, initialState)
-  const { item, loading, error, focusArea, selectedQuality, selectedVideoNumber, dropdownFocusIndex, similarItems, similarFocusIndex, metaFocusIndex, watchlistLoading, showFolderDialog, folders, itemFolderIds, folderFocusIndex, isWatching, watchingToggleLoading, detailsExpanded } = state
+  const { item, loading, error, focusArea, selectedQuality, selectedVideoNumber, dropdownFocusIndex, similarItems, similarFocusIndex, metaFocusIndex, watchlistLoading, showFolderDialog, folderDialogError, folders, itemFolderIds, folderFocusIndex, isWatching, watchingToggleLoading, detailsExpanded } = state
+  const [loadRetryToken, setLoadRetryToken] = useState(0)
   const [showActorPortraits, setShowActorPortraits] = useState<boolean>(() => getLocalSettings().showActorPortraits !== false)
   const [showEpisodeSchedule, setShowEpisodeSchedule] = useState<boolean>(() => getLocalSettings().showEpisodeSchedule !== false)
   const [nextUpcomingEpisode, setNextUpcomingEpisode] = useState<UpcomingEpisodeInfo | null>(null)
@@ -238,6 +352,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const [voteLoading, setVoteLoading] = useState(false)
   const [userVote, setUserVote] = useState<'up' | 'down' | null>(null)
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null)
+  const summarySectionRef = useRef<HTMLElement>(null)
   const detailsPageRef = useRef<HTMLElement>(null)
   const actionsRef = useRef<HTMLDivElement>(null)
   const commentsListRef = useRef<HTMLDivElement>(null)
@@ -245,6 +360,11 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const similarFetchedForRef = useRef<number | null>(null)
   const lastRandomEpisodeRef = useRef<EpisodeNavigationTarget | null>(null)
   const commentsRequestSeqRef = useRef(0)
+  const loadSeqRef = useRef(0)
+  const actionGenRef = useRef(0)
+  const activeItemIdRef = useRef(itemId)
+  activeItemIdRef.current = itemId
+  const mountedRef = useRef(true)
   const feedbackTimerRef = useRef(0)
 
   useEffect(() => {
@@ -267,10 +387,18 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   }, [])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       window.clearTimeout(feedbackTimerRef.current)
       commentsRequestSeqRef.current += 1
+      actionGenRef.current += 1
+      loadSeqRef.current += 1
     }
+  }, [])
+
+  const handleRetryLoad = useCallback(() => {
+    setLoadRetryToken(prev => prev + 1)
   }, [])
   const similarCount = similarItems.length
   const { itemsPerRow: similarPerRow, cardWidth: similarCardWidth } = useGridLayout(
@@ -306,19 +434,22 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   useEffect(() => {
     let cancelled = false
     let safetyTimer = 0
+    const loadSeq = ++loadSeqRef.current
 
     async function loadItem() {
       try {
         dispatch({ type: 'LOAD_START' })
-        // If getItem hangs without rejecting, unblock the spinner with an error.
+        // If getItem hangs without rejecting, invalidate the request and unblock the spinner.
         safetyTimer = window.setTimeout(() => {
-          if (!cancelled) {
+          if (!cancelled && loadSeqRef.current === loadSeq) {
+            cancelled = true
+            loadSeqRef.current += 1
             dispatch({ type: 'LOAD_ERROR', error: t.errorLoading })
           }
         }, 25000)
 
         const data = await getItem(itemId)
-        if (cancelled) return
+        if (cancelled || loadSeqRef.current !== loadSeq) return
         window.clearTimeout(safetyTimer)
 
         const hasSeries = Boolean(data.seasons && data.seasons.length > 0)
@@ -357,65 +488,21 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
           selectedVideoNumber: defaultVideo?.number || 1
         })
 
-        // media-links returns the full subtitle/file set (item payload can be incomplete)
+        // media-links returns the full subtitle/file set (item payload can be incomplete).
+        // Patch ONLY the matching mediaId onto the latest item state so a late response
+        // for version A can never wipe out version B's enriched files.
         const mediaId = defaultVideo?.id || targetEpisode?.id
         if (mediaId) {
           getMediaLinks(mediaId).then(links => {
-            if (cancelled) return
-            let enrichedData = data
-            if (defaultVideo && data.videos?.length) {
-              enrichedData = {
-                ...data,
-                videos: data.videos.map(video => (
-                  video.number === defaultVideo.number
-                    ? {
-                        ...video,
-                        files: links.files.length > 0 ? links.files : video.files,
-                        subtitles: links.subtitles.length > 0 ? links.subtitles : video.subtitles
-                      }
-                    : video
-                ))
-              }
-            } else if (targetEpisode && data.seasons?.length) {
-              const targetSeasonNumber = targetEpisodeRef?.season ?? data.seasons[0].number
-              enrichedData = {
-                ...data,
-                seasons: data.seasons.map(season => (
-                  season.number !== targetSeasonNumber
-                    ? season
-                    : {
-                        ...season,
-                        episodes: season.episodes.map(ep => (
-                          ep.number === targetEpisode.number && ep.id === targetEpisode.id
-                            ? {
-                                ...ep,
-                                files: links.files.length > 0 ? links.files : ep.files,
-                                subtitles: links.subtitles.length > 0 ? links.subtitles : ep.subtitles
-                              }
-                            : ep
-                        ))
-                      }
-                ))
-              }
-            }
-
-            const enrichedFiles = defaultVideo
-              ? enrichedData.videos?.find(video => video.number === defaultVideo.number)?.files
-              : (targetEpisode
-                  ? enrichedData.seasons
-                      ?.find(s => s.number === (targetEpisodeRef?.season ?? enrichedData.seasons?.[0]?.number))
-                      ?.episodes.find(ep => ep.number === targetEpisode.number && ep.id === targetEpisode.id)?.files
-                  : undefined)
-                || enrichedData.videos?.[0]?.files
-                || enrichedData.seasons?.[0]?.episodes?.[0]?.files
-            const enrichedAvailable = getAvailableQualities(enrichedFiles)
-            let enrichedQuality: string | null = null
-            if (defaultQuality !== 'auto' && enrichedAvailable.includes(defaultQuality)) {
-              enrichedQuality = defaultQuality
-            } else if (enrichedAvailable.length > 0) {
-              enrichedQuality = enrichedAvailable[0]
-            }
-            dispatch({ type: 'UPDATE_MEDIA', item: enrichedData, selectedQuality: enrichedQuality })
+            if (cancelled || loadSeqRef.current !== loadSeq || activeItemIdRef.current !== itemId) return
+            dispatch({
+              type: 'UPDATE_MEDIA',
+              itemId: data.id,
+              mediaId,
+              files: links.files,
+              subtitles: links.subtitles,
+              preferredQuality: defaultQuality
+            })
           }).catch(err => {
             if (import.meta.env.DEV) console.error('getMediaLinks failed:', err)
           })
@@ -423,7 +510,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
         if (hasSeries) {
           isItemInWatchlist(itemId).then(value => {
-            if (!cancelled) dispatch({ type: 'SET_IS_WATCHING', value })
+            if (!cancelled && loadSeqRef.current === loadSeq) dispatch({ type: 'SET_IS_WATCHING', value })
           }).catch(err => {
             if (import.meta.env.DEV) console.error('isItemInWatchlist failed:', err)
           })
@@ -431,7 +518,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
         if (!data.trailer?.url && typeof getItemTrailer === 'function') {
           getItemTrailer(itemId, data.sid).then(trailer => {
-            if (!cancelled && trailer?.url) {
+            if (!cancelled && loadSeqRef.current === loadSeq && trailer?.url) {
               setFallbackTrailer(trailer)
             }
           }).catch(() => {
@@ -439,7 +526,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
           })
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && loadSeqRef.current === loadSeq) {
           dispatch({ type: 'LOAD_ERROR', error: err instanceof Error ? err.message : 'Failed to load' })
         }
       } finally {
@@ -451,7 +538,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       cancelled = true
       window.clearTimeout(safetyTimer)
     }
-  }, [itemId, t.errorLoading])
+  }, [itemId, loadRetryToken, t.errorLoading])
 
   const continueAction = useMemo(
     () => (item?.seasons?.length ? getContinueAction(item.seasons) : null),
@@ -496,7 +583,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
   const selectMovieVersion = useCallback((videoNumber: number) => {
     const video = findVideoByNumber(item?.videos, videoNumber)
-    if (!video) return
+    if (!video || !item) return
     const versionFiles = video.files
     const available = getAvailableQualities(versionFiles)
     const { defaultQuality } = getLocalSettings()
@@ -509,30 +596,21 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     dispatch({ type: 'SET_SELECTED_VIDEO', videoNumber: video.number, quality })
     dispatch({ type: 'SET_FOCUS_AREA', area: 'version' })
     if (!video.id || versionFiles.length > 0) return
-    getMediaLinks(video.id).then(links => {
-      if (!item?.videos) return
-      const enriched = {
-        ...item,
-        videos: item.videos.map(entry => (
-          entry.number === video.number
-            ? {
-                ...entry,
-                files: links.files.length > 0 ? links.files : entry.files,
-                subtitles: links.subtitles.length > 0 ? links.subtitles : entry.subtitles
-              }
-            : entry
-        ))
+    const capturedItemId = item.id
+    const capturedGen = actionGenRef.current
+    const mediaId = video.id
+    getMediaLinks(mediaId).then(links => {
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
       }
-      const enrichedAvailable = getAvailableQualities(
-        enriched.videos.find(entry => entry.number === video.number)?.files
-      )
-      let enrichedQuality = quality
-      if (enrichedQuality && !enrichedAvailable.includes(enrichedQuality)) {
-        enrichedQuality = enrichedAvailable[0] || null
-      } else if (!enrichedQuality) {
-        enrichedQuality = enrichedAvailable[0] || null
-      }
-      dispatch({ type: 'UPDATE_MEDIA', item: enriched, selectedQuality: enrichedQuality })
+      dispatch({
+        type: 'UPDATE_MEDIA',
+        itemId: capturedItemId,
+        mediaId,
+        files: links.files,
+        subtitles: links.subtitles,
+        preferredQuality: defaultQuality
+      })
     }).catch(err => {
       if (import.meta.env.DEV) console.error('getMediaLinks failed:', err)
     })
@@ -554,26 +632,52 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
   const handleOpenFolderDialog = useCallback(async () => {
     if (watchlistLoading) return
+    const capturedItemId = itemId
+    const capturedGen = actionGenRef.current
     dispatch({ type: 'SET_WATCHLIST_LOADING', value: true })
     try {
       const [folderList, itemFolders] = await Promise.all([
         getBookmarkFolders(),
-        getItemFolders(itemId).catch(() => [] as BookmarkFolder[])
+        getItemFolders(capturedItemId)
       ])
-      dispatch({ type: 'OPEN_FOLDER_DIALOG', folders: folderList, itemFolderIds: itemFolders.map(folder => folder.id) })
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
+      dispatch({
+        type: 'OPEN_FOLDER_DIALOG',
+        folders: folderList,
+        itemFolderIds: itemFolders.map(folder => folder.id),
+        error: null
+      })
     } catch (err) {
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
       if (import.meta.env.DEV) console.error('Failed to load folders:', err)
-      dispatch({ type: 'SET_WATCHLIST_LOADING', value: false })
+      dispatch({
+        type: 'OPEN_FOLDER_DIALOG',
+        folders: [],
+        itemFolderIds: [],
+        error: t.errorLoading
+      })
     }
-  }, [watchlistLoading, itemId])
+  }, [watchlistLoading, itemId, t.errorLoading])
 
   const handleToggleWatching = useCallback(async () => {
     if (watchingToggleLoading) return
+    const capturedItemId = itemId
+    const capturedGen = actionGenRef.current
     dispatch({ type: 'SET_WATCHING_TOGGLE_LOADING', value: true })
     try {
-      await toggleWatchlist(itemId)
+      await toggleWatchlist(capturedItemId)
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
       dispatch({ type: 'TOGGLE_WATCHING' })
     } catch (err) {
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
       if (import.meta.env.DEV) console.error('Failed to toggle watching:', err)
       dispatch({ type: 'SET_WATCHING_TOGGLE_LOADING', value: false })
     }
@@ -581,33 +685,33 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
   const handleToggleFolder = useCallback(async (index: number = folderFocusIndex) => {
     const folder = folders[index]
-    if (!folder || watchlistLoading) return
+    if (!folder || watchlistLoading || folderDialogError) return
+    const capturedItemId = itemId
+    const capturedGen = actionGenRef.current
     const isInFolder = itemFolderIds.includes(folder.id)
     dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index })
     dispatch({ type: 'SET_WATCHLIST_LOADING', value: true })
     try {
       if (isInFolder) {
-        await removeFromBookmark(itemId, folder.id)
-        dispatch({
-          type: 'SET_FOLDER_STATE',
-          folders: folders.map(f => f.id === folder.id ? { ...f, count: Math.max(0, f.count - 1) } : f),
-          itemFolderIds: itemFolderIds.filter(id => id !== folder.id)
-        })
+        await removeFromBookmark(capturedItemId, folder.id)
       } else {
-        await addToBookmark(itemId, folder.id)
-        dispatch({
-          type: 'SET_FOLDER_STATE',
-          folders: folders.map(f => f.id === folder.id ? { ...f, count: f.count + 1 } : f),
-          itemFolderIds: [...itemFolderIds, folder.id]
-        })
+        await addToBookmark(capturedItemId, folder.id)
       }
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
+      dispatch({ type: 'TOGGLE_FOLDER_RESULT', folderId: folder.id, added: !isInFolder })
     } catch (err) {
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
       if (import.meta.env.DEV) console.error('Failed to toggle folder:', err)
       dispatch({ type: 'SET_WATCHLIST_LOADING', value: false })
     }
-  }, [folders, folderFocusIndex, itemFolderIds, itemId, watchlistLoading])
+  }, [folders, folderFocusIndex, itemFolderIds, itemId, watchlistLoading, folderDialogError])
 
   const genres = item?.genres?.slice(0, 8) || []
+  const directors = item?.directors?.slice(0, 3) || []
   const cast = item?.actors || []
   const summaryCast = cast.slice(0, 6)
   const activeCast = detailsExpanded ? cast : summaryCast
@@ -622,13 +726,17 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   }, [])
 
   const openDetails = useCallback(() => {
-    const nextFocus: FocusArea = cast.length > 0
-      ? 'cast'
-      : 'details'
+    const nextFocus: FocusArea = directors.length > 0
+      ? 'directors'
+      : cast.length > 0
+        ? 'cast'
+        : 'details'
 
     dispatch({ type: 'OPEN_DETAILS', focusArea: nextFocus })
-    if (nextFocus === 'cast') dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
-  }, [cast.length])
+    if (nextFocus === 'directors' || nextFocus === 'cast') {
+      dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+    }
+  }, [directors.length, cast.length])
 
   const closeDetails = useCallback(() => {
     dispatch({ type: 'CLOSE_DETAILS', focusArea: 'play' })
@@ -644,10 +752,11 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     if (similarFetchedForRef.current === itemId) return
 
     let cancelled = false
-    getSimilarItems(itemId)
+    const capturedItemId = itemId
+    getSimilarItems(capturedItemId)
       .then(items => {
-        if (cancelled) return
-        similarFetchedForRef.current = itemId
+        if (cancelled || activeItemIdRef.current !== capturedItemId) return
+        similarFetchedForRef.current = capturedItemId
         dispatch({ type: 'SET_SIMILAR_ITEMS', items })
       })
       .catch(err => {
@@ -663,6 +772,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     similarFetchedForRef.current = null
     lastRandomEpisodeRef.current = null
     commentsRequestSeqRef.current += 1
+    actionGenRef.current += 1
     window.clearTimeout(feedbackTimerRef.current)
     feedbackTimerRef.current = 0
     setFallbackTrailer(null)
@@ -765,9 +875,14 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
 
   const handleVote = useCallback(async (like: boolean) => {
     if (voteLoading || typeof voteItem !== 'function') return
+    const capturedItemId = itemId
+    const capturedGen = actionGenRef.current
     setVoteLoading(true)
     try {
-      const result = await voteItem(itemId, like)
+      const result = await voteItem(capturedItemId, like)
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
       if (result.alreadyVoted || !result.voted) {
         showFeedback(t.voteAlreadyVoted)
       } else {
@@ -775,11 +890,50 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         showFeedback(t.voteRecorded)
       }
     } catch {
+      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+        return
+      }
       showFeedback(t.voteFailed)
     } finally {
-      setVoteLoading(false)
+      if (mountedRef.current && activeItemIdRef.current === capturedItemId && actionGenRef.current === capturedGen) {
+        setVoteLoading(false)
+      }
     }
   }, [voteLoading, itemId, showFeedback, t.voteAlreadyVoted, t.voteRecorded, t.voteFailed])
+
+  useEffect(() => {
+    if (focusArea !== 'directors' && focusArea !== 'cast') return
+    const root = detailsExpanded ? detailsPageRef.current : summarySectionRef.current
+    if (!root) return
+    const selector = focusArea === 'directors'
+      ? `[data-director-index="${metaFocusIndex}"]`
+      : `[data-actor-index="${metaFocusIndex}"]`
+    const chip = root.querySelector(selector) as HTMLElement | null
+    if (!chip) return
+
+    if (detailsExpanded && detailsPageRef.current) {
+      const page = detailsPageRef.current
+      const pageRect = page.getBoundingClientRect()
+      const chipRect = chip.getBoundingClientRect()
+      const pad = 24
+      if (chipRect.top < pageRect.top + pad) {
+        page.scrollTop += chipRect.top - pageRect.top - pad
+      } else if (chipRect.bottom > pageRect.bottom - pad) {
+        page.scrollTop += chipRect.bottom - pageRect.bottom + pad
+      }
+    }
+    const list = chip.parentElement
+    if (list && list.scrollWidth > list.clientWidth) {
+      const listRect = list.getBoundingClientRect()
+      const chipRect = chip.getBoundingClientRect()
+      const pad = 16
+      if (chipRect.left < listRect.left + pad) {
+        list.scrollLeft += chipRect.left - listRect.left - pad
+      } else if (chipRect.right > listRect.right - pad) {
+        list.scrollLeft += chipRect.right - listRect.right + pad
+      }
+    }
+  }, [focusArea, metaFocusIndex, detailsExpanded])
 
   useEffect(() => {
     if (focusArea !== 'similar' || !detailsExpanded) return
@@ -832,9 +986,11 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     const hasSimilar = similarItems.length > 0
     const hasTrailer = Boolean(resolvedTrailerUrl)
     const hasGenres = genres.length > 0
+    const hasDirectors = directors.length > 0
     const hasCast = activeCast.length > 0
-    const primaryButton: FocusArea = 'play'
-    const actionRow: FocusArea[] = ['play']
+    const hasLoadErrorWithPreview = Boolean(error && !item && preview)
+    const primaryButton: FocusArea = hasLoadErrorWithPreview ? 'retry' : 'play'
+    const actionRow: FocusArea[] = hasLoadErrorWithPreview ? ['retry', 'play'] : ['play']
     if (hasVersions) actionRow.push('version')
     if (hasSeries) actionRow.push('seasons')
     if (canPickRandomEpisode) actionRow.push('randomEpisode')
@@ -855,6 +1011,12 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     }
 
     if (showFolderDialog) {
+      if (folderDialogError) {
+        return {
+          onBack: () => dispatch({ type: 'CLOSE_FOLDER_DIALOG' }),
+          onEnter: () => { void handleOpenFolderDialog() }
+        }
+      }
       return {
         onBack: () => dispatch({ type: 'CLOSE_FOLDER_DIALOG' }),
         onUp: () => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index: Math.max(0, folderFocusIndex - 1) }),
@@ -903,11 +1065,69 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         },
         onRight: () => dispatch({ type: 'SET_META_FOCUS_INDEX', index: Math.min(genres.length - 1, metaFocusIndex + 1) }),
         onUp: () => dispatch({ type: 'SET_FOCUS_AREA', area: primaryButton }),
-        onDown: () => dispatch({ type: 'SET_FOCUS_AREA', area: primaryButton }),
+        onDown: () => {
+          if (hasDirectors) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          } else if (hasCast) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          } else {
+            dispatch({ type: 'SET_FOCUS_AREA', area: primaryButton })
+          }
+        },
         onEnter: () => {
           const genre = genres[metaFocusIndex]
           const type = item?.type || preview?.type
           if (genre && type) onSelectGenre?.(genre.id, type)
+        }
+      }
+    }
+
+    if (focusArea === 'directors') {
+      return {
+        onBack: detailsExpanded ? closeDetails : onBack,
+        onLeft: () => {
+          if (metaFocusIndex > 0) {
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: metaFocusIndex - 1 })
+          } else {
+            onNavigateToMenu()
+          }
+        },
+        onRight: () => dispatch({ type: 'SET_META_FOCUS_INDEX', index: Math.min(directors.length - 1, metaFocusIndex + 1) }),
+        onUp: () => {
+          if (detailsExpanded) {
+            closeDetails()
+          } else if (hasGenres) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'genres' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          } else {
+            dispatch({ type: 'SET_FOCUS_AREA', area: primaryButton })
+          }
+        },
+        onDown: () => {
+          if (detailsExpanded) {
+            if (hasCast) {
+              dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
+              dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+            } else if (hasSimilar) {
+              dispatch({ type: 'SET_FOCUS_AREA', area: 'similar' })
+              dispatch({ type: 'SET_SIMILAR_FOCUS_INDEX', index: 0 })
+            } else {
+              scrollDetailsBy(260)
+            }
+            return
+          }
+          if (hasCast) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          } else {
+            dispatch({ type: 'SET_FOCUS_AREA', area: primaryButton })
+          }
+        },
+        onEnter: () => {
+          const director = directors[metaFocusIndex]
+          if (director) onSelectDirector?.(director.name)
         }
       }
     }
@@ -925,7 +1145,15 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         onRight: () => dispatch({ type: 'SET_META_FOCUS_INDEX', index: Math.min(activeCast.length - 1, metaFocusIndex + 1) }),
         onUp: () => {
           if (detailsExpanded) {
-            closeDetails()
+            if (hasDirectors) {
+              dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
+              dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+            } else {
+              closeDetails()
+            }
+          } else if (hasDirectors) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
           } else if (hasGenres) {
             dispatch({ type: 'SET_FOCUS_AREA', area: 'genres' })
             dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
@@ -935,7 +1163,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         },
         onDown: () => {
           if (!detailsExpanded) {
-            openDetails()
+            dispatch({ type: 'SET_FOCUS_AREA', area: primaryButton })
             return
           }
           if (hasSimilar) {
@@ -966,6 +1194,10 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         onTopEdge: () => {
           if (hasCast) {
             dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+            scrollDetailsToTop()
+          } else if (hasDirectors) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
             dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
             scrollDetailsToTop()
           } else if (detailsExpanded) {
@@ -1058,6 +1290,12 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
           } else if (hasGenres) {
             dispatch({ type: 'SET_FOCUS_AREA', area: 'genres' })
             dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          } else if (hasDirectors) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
+          } else if (hasCast) {
+            dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
+            dispatch({ type: 'SET_META_FOCUS_INDEX', index: 0 })
           }
         }
       },
@@ -1084,7 +1322,9 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         }
       },
       onEnter: () => {
-        if (focusArea === 'randomEpisode') {
+        if (focusArea === 'retry') {
+          handleRetryLoad()
+        } else if (focusArea === 'randomEpisode') {
           handlePlayRandomEpisode()
         } else if (focusArea === 'watching') {
           handleToggleWatching()
@@ -1104,9 +1344,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       },
       onYellow: handleOpenFolderDialog
     }
-  }, [item, preview, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, showFolderDialog, folders, folderFocusIndex, triggerTrailerPlayback, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
-
-  useKeyboardNavigation(handlers, isActive)
+  }, [item, preview, error, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleRetryLoad, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, directors, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, showFolderDialog, folderDialogError, folders, folderFocusIndex, triggerTrailerPlayback, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
 
   const shell: ItemDetailsType | null = item || (preview
     ? {
@@ -1118,6 +1356,9 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       }
     : null)
 
+  const showFullScreenError = !loading && ((Boolean(error) && !shell) || !shell)
+  useKeyboardNavigation(handlers, isActive && !showFullScreenError)
+
   if (loading && !shell) {
     return (
       <div class="item-screen">
@@ -1126,22 +1367,28 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     )
   }
 
-  if ((error && !shell) || !shell) {
+  if (showFullScreenError || !shell) {
     return (
       <div class="item-screen">
-        <div class="item-loading">
-          <span style={{ color: '#e50914' }}>{error || t.errorLoading}</span>
-        </div>
+        <ErrorState
+          message={error || t.errorLoading}
+          onRetry={handleRetryLoad}
+          onBack={onBack}
+          onNavigateToMenu={onNavigateToMenu}
+          isActive={isActive}
+        />
       </div>
     )
   }
 
   // Spinner while the wide URL is unknown or its bitmap is still decoding.
-  // The <img> mounts only after useDecodedImage pre-decoded it off-DOM, so the
-  // mount both paints instantly and forces the invalidation webOS drops.
-  const bannerPending = posterUrl
-    ? !bannerReady
-    : (loading || (!!preview && !item))
+  // Clear on item load error so a failed fetch with preview never spins forever.
+  // The <canvas> banner still uses the 4-stage pre-decode pipeline once wide arrives.
+  const bannerPending = (error && !item)
+    ? false
+    : (posterUrl
+        ? !bannerReady
+        : (loading || (!!preview && !item)))
   const hasSeasons = Boolean(item?.seasons && item.seasons.length > 0) ||
     (!item && (preview?.type === 'serial' || preview?.type === 'docuserial' || preview?.type === 'tvshow'))
   const versionSeconds = selectedVideo?.duration
@@ -1172,7 +1419,6 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const kpRating = Number(shell.kinopoiskRating) || 0
   const imdbRating = Number(shell.imdbRating) || 0
   const kinopubRating = Number(shell.ratingPercentage) || 0
-  const directors = item?.directors?.slice(0, 3) || []
   const countries = item?.countries?.slice(0, 3).map(c => c.title).join(', ')
 
   return (
@@ -1194,7 +1440,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       </div>
 
       <div class={`item-content ${detailsExpanded ? 'details-expanded' : ''}`}>
-        <section class="item-summary" aria-hidden={detailsExpanded}>
+        <section ref={summarySectionRef} class="item-summary" aria-hidden={detailsExpanded}>
           <div class="item-summary-main">
             <h1 class="item-title">{shell.title}</h1>
 
@@ -1265,7 +1511,12 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
                 maxActors={6}
                 showActorPortraits={showActorPortraits}
                 maxActorPortraits={6}
+                focusedDirectorIndex={!detailsExpanded && focusArea === 'directors' ? metaFocusIndex : null}
                 focusedActorIndex={!detailsExpanded && focusArea === 'cast' ? metaFocusIndex : null}
+                onHoverDirector={(index) => {
+                  dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
+                  dispatch({ type: 'SET_META_FOCUS_INDEX', index })
+                }}
                 onHoverActor={(index) => {
                   dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
                   dispatch({ type: 'SET_META_FOCUS_INDEX', index })
@@ -1275,7 +1526,24 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
               />
             )}
 
+            {error && !item && (
+              <div class="item-load-error" role="alert">
+                <span class="item-load-error-message">{error}</span>
+              </div>
+            )}
+
             <div class="item-actions" ref={actionsRef}>
+                {error && !item && (
+                  <button
+                    type="button"
+                    data-action-area="retry"
+                    class={`item-button item-button-primary ${focusArea === 'retry' ? 'focused' : ''}`}
+                    onMouseEnter={() => dispatch({ type: 'SET_FOCUS_AREA', area: 'retry' })}
+                    onClick={handleRetryLoad}
+                  >
+                    {t.retry}
+                  </button>
+                )}
                 <div class="item-play-container" data-action-area="play">
                   <button
                     type="button"
@@ -1533,7 +1801,12 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
               maxActorPortraits={12}
               audios={audios}
               subtitles={subtitles}
-              focusedActorIndex={focusArea === 'cast' ? metaFocusIndex : null}
+              focusedDirectorIndex={detailsExpanded && focusArea === 'directors' ? metaFocusIndex : null}
+              focusedActorIndex={detailsExpanded && focusArea === 'cast' ? metaFocusIndex : null}
+              onHoverDirector={(index) => {
+                dispatch({ type: 'SET_FOCUS_AREA', area: 'directors' })
+                dispatch({ type: 'SET_META_FOCUS_INDEX', index })
+              }}
               onHoverActor={(index) => {
                 dispatch({ type: 'SET_FOCUS_AREA', area: 'cast' })
                 dispatch({ type: 'SET_META_FOCUS_INDEX', index })
@@ -1564,6 +1837,8 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         folders={folders}
         bookmarkedFolderIds={itemFolderIds}
         focusedIndex={folderFocusIndex}
+        error={folderDialogError}
+        onRetry={() => { void handleOpenFolderDialog() }}
         onSelect={(index: number) => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index })}
         onConfirm={handleToggleFolder}
       />

@@ -35,20 +35,29 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [items, setItems] = useState<WatchingItem[]>([])
   const [cardMeta, setCardMeta] = useState<Map<number, MovieItem>>(new Map())
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [retryToken, setRetryToken] = useState(0)
   const [focusedIndex, setFocusedIndex] = useState(0)
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
   const { itemsPerRow, cardWidth } = useGridLayout('.category-grid', 240, [items.length])
 
+  const handleRetry = useCallback(() => {
+    setLoadError(null)
+    setRetryToken(prev => prev + 1)
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     async function loadWatching() {
       setLoading(true)
+      setLoadError(null)
       try {
         const data = await getWatchingSerials()
         if (cancelled) return
         const list = data.filter(item => item.new > 0)
         setItems(list)
+        setLoadError(null)
         void enrichMovieItemsMeta(list.map(watchingToMovieItem), 3)
           .then(enriched => {
             if (!cancelled) setCardMeta(new Map(enriched.map(item => [item.id, item])))
@@ -58,6 +67,10 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
           })
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load watching list:', err)
+        if (!cancelled) {
+          setItems([])
+          setLoadError(t.errorLoading)
+        }
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -66,7 +79,7 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [retryToken, t.errorLoading])
 
   const handlers = useMemo(() => ({
     ...createGridNavigationHandlers({
@@ -93,7 +106,9 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     onBack: onNavigateToMenu
   }), [onNavigateToMenu])
 
-  useKeyboardNavigation(loading ? loadingHandlers : handlers, isActive)
+  const showFullError = Boolean(loadError) && items.length === 0 && !loading
+
+  useKeyboardNavigation(loading ? loadingHandlers : handlers, isActive && !showFullError)
 
   const itemsRef = useRef(items)
   itemsRef.current = items
@@ -142,6 +157,11 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       renderItem={renderItem}
       getItemKey={(item) => item.id}
       emptyMessage={t.errorNoItems}
+      error={loadError}
+      onRetry={handleRetry}
+      onErrorBack={onNavigateToMenu}
+      onNavigateToMenu={onNavigateToMenu}
+      errorActive={isActive && showFullError}
       containerRef={containerRef}
       cardWidth={cardWidth}
     />
