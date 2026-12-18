@@ -174,6 +174,60 @@ describe('Wave 3 Astra Round 2 Regressions — Cache, PosterImage, Subtitles & B
       expect(getCached<MovieItem[]>('watching_v2')?.[0].year).toBe(2026)
       expect((await getWatching())[0].year).toBe(2026)
     })
+
+    it.each([
+      { label: 'normal NEW', plot: 'Fresh plot 2026', expectFullCached: true },
+      { label: 'oversized NEW (1.1M-char plot skipped by LRU cap)', plot: 'B'.repeat(1_100_000), expectFullCached: false }
+    ])('prefers updated item-meta:77 (2026) over earlier metas[0] snapshot (2001) while sibling item 78 is held ($label)', async ({ plot, expectFullCached }) => {
+      setCache('watching_base_v2', [makeBaseWatchingCard(77), makeBaseWatchingCard(78)])
+
+      let resolve78!: (res: Response) => void
+      let fetch77Count = 0
+
+      global.fetch = vi.fn((input) => {
+        const url = String(input)
+        if (url.includes('/items/77')) {
+          fetch77Count += 1
+          // First fetch (background enrichment) returns OLD 2001; second (refresh) returns NEW 2026.
+          return Promise.resolve(jsonResponse({
+            item: fetch77Count === 1 ? makeRawItem(77, 2001) : makeRawItem(77, 2026, plot)
+          }))
+        }
+        if (url.includes('/items/78')) {
+          return new Promise<Response>((resolve) => { resolve78 = resolve })
+        }
+        return Promise.resolve(jsonResponse({ item: makeRawItem(99, 2020) }))
+      }) as typeof global.fetch
+
+      const watchingPromise = getWatching({ concurrency: 3 })
+
+      // Wait until item 77 resolved OLD (2001) into item-meta:77 while sibling item 78 is still held.
+      await waitFor(() => {
+        expect(getCached<{ year: number }>('item-meta:77')?.year).toBe(2001)
+        expect(typeof resolve78).toBe('function')
+      })
+      expect(getCached('watching_v2')).toBeNull()
+
+      // Complete getItem(77, { refresh: true }) with NEW 2026 while item 78 is still pending.
+      const refreshed = await getItem(77, { refresh: true })
+      expect(refreshed.year).toBe(2026)
+      expect(getCached<{ year: number }>('item-meta:77')?.year).toBe(2026)
+      if (expectFullCached) {
+        expect(getCached<{ year: number }>('item:nolinks:77')?.year).toBe(2026)
+      } else {
+        expect(getCached('item:nolinks:77')).toBeNull()
+        expect(getCacheStats().totalWeight).toBeLessThanOrEqual(MAX_CACHE_WEIGHT_BYTES)
+      }
+
+      // Now release sibling item 78 -> getWatching, watching_v2, and subsequent reads MUST all report 2026!
+      resolve78(jsonResponse({ item: makeRawItem(78, 2024) }))
+      const watchingResult = await watchingPromise
+
+      expect(watchingResult.find(i => i.id === 77)?.year).toBe(2026)
+      expect(watchingResult.find(i => i.id === 78)?.year).toBe(2024)
+      expect(getCached<MovieItem[]>('watching_v2')?.find(i => i.id === 77)?.year).toBe(2026)
+      expect((await getWatching()).find(i => i.id === 77)?.year).toBe(2026)
+    })
   })
 
   describe('Astra R2 #5 & #6 (#67): PosterImage A->B update never blanks B, fallback-only update preserves A, and stall hand-off defers wake', () => {

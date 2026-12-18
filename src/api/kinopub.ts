@@ -1817,7 +1817,10 @@ export async function enrichMovieItemsMeta(
 
   const byId = new Map<number, ItemCardMeta>()
   missing.forEach((item, index) => {
-    const meta = metas[index]
+    // Prefer the freshest cached compact metadata in case a concurrent
+    // `getItem(id, { refresh: true })` updated `item-meta:{id}` while another
+    // sibling card in this enrichment batch was still in flight (#60).
+    const meta = getCached<ItemCardMeta>(createCacheKey('item-meta', item.id)) ?? metas[index]
     if (meta) byId.set(item.id, meta)
   })
   if (byId.size === 0) return items

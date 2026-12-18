@@ -448,18 +448,18 @@ Media Buffers & Bundle Hygiene (**#53–#70**, **2026-12-18**, PC-verified):
     keeping single IIFE, `hls.light.mjs`, all 4 locales, and all visible
     metadata intact.
 - Production bundle comparison vs Wave 2 base (`4ed5028`: `882 312 B` raw /
-  `259 392 B` gzip): Wave 3 (`#53–#70`, including Astra Round 1 & Round 2
-  review fixes) production bundle is **914 160 B** (`914.16 kB`) raw /
-  **269 447 B** (`269.45 kB` zlib-9; `270.00 kB` Vite gzip) (`+31.85 kB` raw /
-  `+10.06 kB` gzip net after adding Wave 3 DOM virtualization, streaming caps,
-  modal focus trapping, and scan controls while `#70` trimmed dev
-  `.remote-debug` styles and dead webOS player/service branches; `0`
-  `.remote-debug`, `0` `PalmSystem`/`launchNativePlayer`/`luna://`, `0`
-  `aspect-ratio`, `0` flexbox `gap:`, `0` `:has(`, `0` `inset:`, `0`
-  `overflow-wrap: anywhere`, ES2019 AST verified `0` errors). Automated PC
-  baseline: **1132 passing tests** across **89 test files** (`tsc --noEmit` 0
-  errors, `eslint` 0 errors, `stylelint` 0 errors and 0 `flexbox-gap` warnings;
-  on-TV hardware measurements remain pending).
+  `259 392 B` gzip): Wave 3 (`#53–#70`, including Astra Round 1–3 review fixes)
+  production bundle is **914 203 B** (`914.20 kB`) raw / **269 463 B**
+  (`269.46 kB` zlib-9; `270.02 kB` Vite gzip) (`+31.89 kB` raw / `+10.07 kB`
+  gzip net after adding Wave 3 DOM virtualization, streaming caps, modal focus
+  trapping, and scan controls while `#70` trimmed dev `.remote-debug` styles
+  and dead webOS player/service branches; `0` `.remote-debug`, `0`
+  `PalmSystem`/`launchNativePlayer`/`luna://`, `0` `aspect-ratio`, `0` flexbox
+  `gap:`, `0` `:has(`, `0` `inset:`, `0` `overflow-wrap: anywhere`, ES2019 AST
+  verified `0` errors). Automated PC baseline: **1134 passing tests** across
+  **89 test files** (`tsc --noEmit` 0 errors, `eslint` 0 errors, `stylelint` 0
+  errors and 0 `flexbox-gap` warnings; on-TV hardware measurements remain
+  pending).
 
 ## 1. Product and platform constraints
 
