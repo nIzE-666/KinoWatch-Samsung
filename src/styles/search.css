@@ -289,3 +289,7 @@
 .search-error > * + * {
   margin-top: 16px;
 }
+
+.search-restore-banner {
+  margin: 0 0 28px;
+}

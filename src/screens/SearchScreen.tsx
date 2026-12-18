@@ -130,6 +130,7 @@ export function SearchScreen({
     initialReachedPage > 1
   ) && resolved.query.trim().length >= 2
   const [resultIndex, setResultIndex] = useState(hasPendingRestoreOnMount ? 0 : initialFocusIndex)
+  const [restorePending, setRestorePending] = useState(hasPendingRestoreOnMount)
   const [hasSearched, setHasSearched] = useState(false)
   /** Pointer hover must not auto-scroll — near the edge it cascades endlessly. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
@@ -169,6 +170,7 @@ export function SearchScreen({
   )
   const cancelPendingRestore = useCallback(() => {
     pendingRestoreRef.current = null
+    setRestorePending(false)
   }, [])
   const skipDebounceRef = useRef(resolved.query.trim().length >= 2)
   const resultsContainerRef = useRef<HTMLDivElement>(null)
@@ -393,7 +395,7 @@ export function SearchScreen({
         if (pendingRestore.itemId != null) {
           const itemIdx = sortedFound.findIndex(item => item.id === pendingRestore.itemId)
           if (itemIdx >= 0 && !needSortedPages) {
-            pendingRestoreRef.current = null
+            cancelPendingRestore()
             setResultIndex(itemIdx)
             focusedItemIdRef.current = sortedFound[itemIdx]?.id ?? null
             setFocusArea('results')
@@ -407,7 +409,7 @@ export function SearchScreen({
             setAutoLoadPaused(true)
             setFocusArea('loadMoreRetry')
           } else {
-            pendingRestoreRef.current = null
+            cancelPendingRestore()
             const fallbackIdx = itemIdx >= 0
               ? itemIdx
               : (sortedFound.length === 0 ? 0 : Math.min(pendingRestore.index, sortedFound.length - 1))
@@ -416,7 +418,7 @@ export function SearchScreen({
             setFocusArea(sortedFound.length > 0 ? 'results' : 'query')
           }
         } else if (sortedFound.length > pendingRestore.index && !needSortedPages) {
-          pendingRestoreRef.current = null
+          cancelPendingRestore()
           setResultIndex(pendingRestore.index)
           focusedItemIdRef.current = sortedFound[pendingRestore.index]?.id ?? null
           setFocusArea('results')
@@ -429,14 +431,14 @@ export function SearchScreen({
           setAutoLoadPaused(true)
           setFocusArea('loadMoreRetry')
         } else {
-          pendingRestoreRef.current = null
+          cancelPendingRestore()
           const clamped = sortedFound.length === 0 ? 0 : Math.min(pendingRestore.index, sortedFound.length - 1)
           setResultIndex(clamped)
           focusedItemIdRef.current = sortedFound[clamped]?.id ?? null
           setFocusArea(sortedFound.length > 0 ? 'results' : 'query')
         }
       } else {
-        pendingRestoreRef.current = null
+        cancelPendingRestore()
         setResultIndex(prev => {
           if (foundItems.length === 0) return 0
           return Math.min(prev, foundItems.length - 1)
@@ -566,7 +568,7 @@ export function SearchScreen({
         if (pendingRestore.itemId != null) {
           const itemIdx = sortedMerged.findIndex(item => item.id === pendingRestore.itemId)
           if (itemIdx >= 0 && !needSortedPages) {
-            pendingRestoreRef.current = null
+            cancelPendingRestore()
             setAutoLoadPaused(false)
             setResultIndex(itemIdx)
             focusedItemIdRef.current = sortedMerged[itemIdx]?.id ?? null
@@ -580,7 +582,7 @@ export function SearchScreen({
             setAutoLoadPaused(true)
             setFocusArea('loadMoreRetry')
           } else {
-            pendingRestoreRef.current = null
+            cancelPendingRestore()
             const fallbackIdx = itemIdx >= 0
               ? itemIdx
               : (sortedMerged.length === 0 ? 0 : Math.min(pendingRestore.index, sortedMerged.length - 1))
@@ -590,7 +592,7 @@ export function SearchScreen({
             setFocusArea(sortedMerged.length > 0 ? 'results' : 'query')
           }
         } else if (sortedMerged.length > pendingRestore.index && !needSortedPages) {
-          pendingRestoreRef.current = null
+          cancelPendingRestore()
           setAutoLoadPaused(false)
           setResultIndex(pendingRestore.index)
           focusedItemIdRef.current = sortedMerged[pendingRestore.index]?.id ?? null
@@ -602,7 +604,7 @@ export function SearchScreen({
           setAutoLoadPaused(true)
           setFocusArea('loadMoreRetry')
         } else {
-          pendingRestoreRef.current = null
+          cancelPendingRestore()
           const clamped = sortedMerged.length === 0 ? 0 : Math.min(pendingRestore.index, sortedMerged.length - 1)
           setResultIndex(clamped)
           focusedItemIdRef.current = sortedMerged[clamped]?.id ?? null
@@ -641,7 +643,7 @@ export function SearchScreen({
         setLoadingMore(false)
       }
     }
-  }, [query, selectedType, searchField])
+  }, [query, selectedType, searchField, cancelPendingRestore])
 
   const continueLoadMore = useCallback(() => {
     const pending = pendingRestoreRef.current
@@ -667,7 +669,7 @@ export function SearchScreen({
     // before the 500ms debounce timer fires, so slow responses for a superseded query are discarded.
     requestIdRef.current += 1
     if (pendingRestoreRef.current && pendingRestoreRef.current.queryKey !== currentQueryKey) {
-      pendingRestoreRef.current = null
+      cancelPendingRestore()
     }
     resetPaginationState()
 
@@ -678,7 +680,7 @@ export function SearchScreen({
         void performSearch(query, selectedType, searchField)
       }, delay)
     } else {
-      pendingRestoreRef.current = null
+      cancelPendingRestore()
       loadingRef.current = false
       setLoading(false)
       setSearchFailed(false)
@@ -692,7 +694,7 @@ export function SearchScreen({
         clearTimeout(searchTimeoutRef.current)
       }
     }
-  }, [query, selectedType, searchField, currentQueryKey, performSearch, resetPaginationState])
+  }, [query, selectedType, searchField, currentQueryKey, performSearch, resetPaginationState, cancelPendingRestore])
 
   // Auto-load next page when restoring a deep focus target beyond page 1 OR when user reaches the bottom row (#81).
   useEffect(() => {
@@ -729,13 +731,21 @@ export function SearchScreen({
     }
   }, [focusArea, resultsMatchCurrentQuery, currentQueryKey, sortMode, currentPage, loading, loadingMore, hasMore, loadMoreError, autoLoadPaused, displayedResults, resultsPerRow, resultIndex, loadMoreSearch])
 
+  const isRestorePaused = restorePending && (loadMoreError || (autoLoadPaused && hasMore))
+
+  // Run scroll-to-focused for Load more / Retry ONLY when the screen is active and not loading
+  // so remounting hidden under ItemScreen (display: none) scrolls reliably once visible (#81).
   useEffect(() => {
-    if (focusArea !== 'loadMoreRetry') return
+    if (!isActive || loadingMore || focusArea !== 'loadMoreRetry') return
     const btn = loadMoreRetryRef.current
-    if (btn && typeof btn.scrollIntoView === 'function') {
+    if (!btn) return
+    if (isRestorePaused && resultsContainerRef.current) {
+      resultsContainerRef.current.scrollTop = 0
+    }
+    if (typeof btn.scrollIntoView === 'function') {
       btn.scrollIntoView({ block: 'nearest' })
     }
-  }, [focusArea])
+  }, [focusArea, isActive, loadingMore, autoLoadPaused, loadMoreError, isRestorePaused])
 
   useEffect(() => {
     return () => {
@@ -837,32 +847,48 @@ export function SearchScreen({
     }
 
     if (focusArea === 'loadMoreRetry') {
-      const returnToResults = () => {
+      const returnToResults = (forceTop = false) => {
         cancelPendingRestore()
         const list = displayedResultsRef.current
         if (list.length === 0) {
           setFocusArea('query')
           return
         }
-        const targetId = focusedItemIdRef.current
-        if (targetId !== null) {
-          const idx = list.findIndex(item => item.id === targetId)
-          if (idx >= 0) {
-            setResultIndex(idx)
+        if (forceTop) {
+          setResultIndex(0)
+        } else {
+          const targetId = focusedItemIdRef.current
+          if (targetId !== null) {
+            const idx = list.findIndex(item => item.id === targetId)
+            if (idx >= 0) {
+              setResultIndex(idx)
+            } else {
+              setResultIndex(Math.min(resultIndex, list.length - 1))
+            }
           } else {
             setResultIndex(Math.min(resultIndex, list.length - 1))
           }
-        } else {
-          setResultIndex(Math.min(resultIndex, list.length - 1))
         }
         setScrollWithFocus(true)
         setFocusArea('results')
       }
+      if (isRestorePaused && displayedResults.length > 0) {
+        return {
+          onLeft: onNavigateToMenu,
+          onUp: () => {
+            cancelPendingRestore()
+            setFocusArea('query')
+          },
+          onDown: () => returnToResults(true),
+          onEnter: continueLoadMore,
+          onBack: exitDirectlyOnBack ? onBack : () => returnToResults(true)
+        }
+      }
       return {
         onLeft: onNavigateToMenu,
-        onUp: returnToResults,
+        onUp: () => returnToResults(false),
         onEnter: continueLoadMore,
-        onBack: exitDirectlyOnBack ? onBack : returnToResults
+        onBack: exitDirectlyOnBack ? onBack : () => returnToResults(false)
       }
     }
 
@@ -949,7 +975,7 @@ export function SearchScreen({
       onBack: exitDirectlyOnBack ? onBack : () => { cancelPendingRestore(); setFocusArea('query') },
       ...sortColorHandlers
     }
-  }, [focusArea, hasTypeFilter, searchFailed, loading, loadingMore, hasMore, loadMoreError, autoLoadPaused, retrySearch, loadMoreSearch, continueLoadMore, cancelPendingRestore, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
+  }, [focusArea, hasTypeFilter, searchFailed, loading, loadingMore, hasMore, loadMoreError, autoLoadPaused, isRestorePaused, retrySearch, loadMoreSearch, continueLoadMore, cancelPendingRestore, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -1195,10 +1221,24 @@ export function SearchScreen({
 
         {displayedResults.length > 0 && (
           <>
+            {!loadingMore && isRestorePaused && (
+              <div class="category-load-more-error search-load-more-error search-restore-banner" role={loadMoreError ? 'alert' : 'status'}>
+                {loadMoreError && <span class="error-message">{t.errorLoading}</span>}
+                <button
+                  ref={loadMoreRetryRef}
+                  type="button"
+                  class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
+                  onMouseEnter={() => setFocusArea('loadMoreRetry')}
+                  onClick={continueLoadMore}
+                >
+                  {loadMoreError ? t.retry : t.loadMore}
+                </button>
+              </div>
+            )}
             <VirtualGrid
               items={displayedResults}
               focusedIndex={
-                focusArea === 'results' && !pendingRestoreRef.current
+                focusArea === 'results' && !restorePending
                   ? resultIndex
                   : -1
               }
@@ -1216,7 +1256,7 @@ export function SearchScreen({
                 <span>{t.loadingMore}</span>
               </div>
             )}
-            {!loadingMore && (loadMoreError || (autoLoadPaused && hasMore)) && (
+            {!loadingMore && !isRestorePaused && (loadMoreError || (autoLoadPaused && hasMore)) && (
               <div class="category-load-more-error search-load-more-error" role={loadMoreError ? 'alert' : 'status'}>
                 {loadMoreError && <span class="error-message">{t.errorLoading}</span>}
                 <button

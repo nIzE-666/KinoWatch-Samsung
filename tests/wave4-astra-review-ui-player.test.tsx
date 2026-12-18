@@ -834,6 +834,11 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
       await waitFor(() => {
         expect(document.querySelector('.search-load-more-error .error-retry-button')).not.toBeNull()
       })
+      // Ordinary pagination footer (NOT restore-paused) MUST render BELOW VirtualGrid!
+      const gridEl = document.querySelector('.category-grid-container') as HTMLElement
+      const footerEl = document.querySelector('.search-load-more-error') as HTMLElement
+      expect(document.querySelector('.search-restore-banner')).toBeNull()
+      expect(Boolean(gridEl.compareDocumentPosition(footerEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
       await flushMicrotasks(12)
       expect(searchSpy.mock.calls.map(c => c[0].page)).toEqual([1, 2, 3, 4, 5])
 
@@ -1074,7 +1079,8 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
         r21.unmount()
       }
 
-      // 3. Pressing Up while paused at page 20 cancels pending restore and lets user browse pages 1..20!
+      // 3. Pressing Down while paused above the grid cancels pending restore and enters row 0;
+      //    pressing Up returns to query bar!
       const spyCancel = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
         const page = params.page || 1
         const baseId = (page - 1) * 48 + 1
@@ -1082,7 +1088,7 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
         return { items, pagination: { current: page, total: 21, totalItems: 21 * 48, perpage: 48 } }
       })
       const onSelectCancel = vi.fn()
-      render(
+      const rCancel = render(
         <I18nProvider>
           <SearchScreen
             onBack={vi.fn()}
@@ -1097,14 +1103,125 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
       )
       await waitFor(() => {
         expect(spyCancel).toHaveBeenCalledTimes(20)
-        expect(document.querySelector('.search-load-more-error .error-retry-button.focused')).not.toBeNull()
+        expect(document.querySelector('.search-restore-banner .error-retry-button.focused')).not.toBeNull()
       })
-      fireEvent.keyDown(document, { keyCode: KEY_CODES.UP })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.DOWN })
       await waitFor(() => {
         expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
       })
       fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
       expect(onSelectCancel).toHaveBeenCalledWith(1, expect.objectContaining({ id: 1 }))
+      rCancel.unmount()
+
+      // 4. Round 4 #1: Hidden remount (isActive=false under ItemScreen) -> pauses at page 20 -> becomes active (isActive=true):
+      //    single Load more button renders ABOVE VirtualGrid (zero duplicate footer), scrolls ONLY once active,
+      //    Up returns to query bar, and OK loads page 21 and focuses id 961!
+      const spyHidden = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+        const page = params.page || 1
+        const baseId = (page - 1) * 48 + 1
+        const items = Array.from({ length: 6 }, (_, i) => makeYearMovie(baseId + i, baseId + i === 961 ? 2026 : 2023))
+        return { items, pagination: { current: page, total: 21, totalItems: 21 * 48, perpage: 48 } }
+      })
+      const scrollSpy = vi.fn()
+      const origScrollIntoView = Element.prototype.scrollIntoView
+      Element.prototype.scrollIntoView = scrollSpy
+      try {
+        const onSelectHidden = vi.fn()
+        const { rerender } = render(
+          <I18nProvider>
+            <SearchScreen
+              onBack={vi.fn()}
+              onSelectItem={onSelectHidden}
+              onNavigateToMenu={vi.fn()}
+              isActive={false}
+              initialState={{ query: 'deep', field: undefined, type: null, sortMode: 'year', reachedPage: 21 }}
+              initialFocusIndex={0}
+              initialFocusItemId={961}
+            />
+          </I18nProvider>
+        )
+
+        await waitFor(() => {
+          expect(spyHidden).toHaveBeenCalledTimes(20)
+          expect(document.querySelector('.search-restore-banner .error-retry-button.focused')).not.toBeNull()
+        })
+
+        // Exactly ONE Load more button, positioned ABOVE VirtualGrid (.category-grid-container)!
+        const buttons = document.querySelectorAll('.search-load-more-error .error-retry-button')
+        expect(buttons.length).toBe(1)
+        const banner = document.querySelector('.search-restore-banner') as HTMLElement
+        const grid = document.querySelector('.category-grid-container') as HTMLElement
+        expect(banner).not.toBeNull()
+        expect(grid).not.toBeNull()
+        expect(Boolean(banner.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+
+        // While hidden (isActive=false), scrollIntoView MUST NOT fire against 0-height display:none DOM!
+        expect(scrollSpy).not.toHaveBeenCalled()
+
+        // Simulate second Back making SearchScreen active (isActive=false -> true)
+        const container = document.querySelector('.search-results') as HTMLElement
+        container.scrollTop = 500
+        rerender(
+          <I18nProvider>
+            <SearchScreen
+              onBack={vi.fn()}
+              onSelectItem={onSelectHidden}
+              onNavigateToMenu={vi.fn()}
+              isActive={true}
+              initialState={{ query: 'deep', field: undefined, type: null, sortMode: 'year', reachedPage: 21 }}
+              initialFocusIndex={0}
+              initialFocusItemId={961}
+            />
+          </I18nProvider>
+        )
+
+        await waitFor(() => {
+          expect(scrollSpy).toHaveBeenCalledTimes(1)
+        })
+        expect(container.scrollTop).toBe(0)
+
+        // OK loads page 21, removes top restore banner, focuses id 961; next OK opens id 961!
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+        await waitFor(() => {
+          expect(spyHidden).toHaveBeenCalledTimes(21)
+          expect(document.querySelector('.search-restore-banner')).toBeNull()
+          expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+        })
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+        expect(onSelectHidden).toHaveBeenCalledWith(961, expect.objectContaining({ id: 961 }))
+      } finally {
+        Element.prototype.scrollIntoView = origScrollIntoView
+      }
+
+      // 5. Pressing Up from above-grid restore banner moves focus to query bar!
+      const spyUp = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+        const page = params.page || 1
+        const baseId = (page - 1) * 48 + 1
+        const items = Array.from({ length: 6 }, (_, i) => makeYearMovie(baseId + i, baseId + i === 961 ? 2026 : 2023))
+        return { items, pagination: { current: page, total: 21, totalItems: 21 * 48, perpage: 48 } }
+      })
+      cleanup()
+      render(
+        <I18nProvider>
+          <SearchScreen
+            onBack={vi.fn()}
+            onSelectItem={vi.fn()}
+            onNavigateToMenu={vi.fn()}
+            isActive={true}
+            initialState={{ query: 'deep', field: undefined, type: null, sortMode: 'year', reachedPage: 21 }}
+            initialFocusIndex={0}
+            initialFocusItemId={961}
+          />
+        </I18nProvider>
+      )
+      await waitFor(() => {
+        expect(spyUp).toHaveBeenCalledTimes(20)
+        expect(document.querySelector('.search-restore-banner .error-retry-button.focused')).not.toBeNull()
+      })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.UP })
+      await waitFor(() => {
+        expect(document.querySelector('.search-input-container.focused')).not.toBeNull()
+      })
     })
   })
 
