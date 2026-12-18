@@ -295,18 +295,44 @@ describe('Wave 3 Astra Round 1 Regressions — API, Cache, Media & PosterImage (
         get: offsetWidthReads
       })
 
+      const activeRetryElements = new Set<HTMLImageElement>()
+      let peakActiveRetries = 0
+      let trackingRetries = false
+      const origSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')!
+      const origRemoveAttr = Element.prototype.removeAttribute
+
+      Object.defineProperty(HTMLImageElement.prototype, 'src', {
+        configurable: true,
+        get() {
+          return origSrcDesc.get!.call(this)
+        },
+        set(val: string) {
+          origSrcDesc.set!.call(this, val)
+          if (trackingRetries && val) {
+            activeRetryElements.add(this as HTMLImageElement)
+            if (activeRetryElements.size > peakActiveRetries) {
+              peakActiveRetries = activeRetryElements.size
+            }
+          }
+        }
+      })
+      const removeSpy = vi.spyOn(Element.prototype, 'removeAttribute').mockImplementation(function (this: Element, name: string) {
+        if (name === 'src' && this instanceof HTMLImageElement) {
+          activeRetryElements.delete(this)
+        }
+        return origRemoveAttr.call(this, name)
+      })
+
       try {
-        const { container } = render(
+        const { container, unmount } = render(
           <div>
             {Array.from({ length: 8 }, (_, i) => (
               <PosterImage
                 key={i}
                 src={`https://cdn.example/poster-${i}.jpg`}
                 alt={`Poster ${i}`}
-                eager={true}
+                loading="eager"
                 maxRetries={2}
-                retryDelayMs={500}
-                stallTimeoutMs={3000}
               />
             ))}
           </div>
@@ -315,41 +341,45 @@ describe('Wave 3 Astra Round 1 Regressions — API, Cache, Media & PosterImage (
         const imgs = Array.from(container.querySelectorAll('img')) as HTMLImageElement[]
         expect(imgs).toHaveLength(8)
 
-        // All 8 fail initially -> enter retry queue (max 4 concurrent retries).
+        // All 8 fail initial 404 -> start tracking retry attempts strictly (max 4 concurrent).
+        trackingRetries = true
         act(() => {
           imgs.forEach(img => fireEvent.error(img))
         })
 
-        // Advance past initial backoff (~500-750ms) so first 4 slots activate.
+        // Advance past initial backoff (400-600ms) so first 4 slots activate.
         act(() => {
-          vi.advanceTimersByTime(1000)
+          vi.advanceTimersByTime(800)
         })
-        const activeAfterFirstWave = imgs.filter(img => img.getAttribute('src') !== null)
-        // First 4 get active retry src; other 4 are still waiting for slots (src stripped after error/abort or queued).
-        // Check specifically across stall cycles: never more than 4 active retry attempts at once!
-        expect(activeAfterFirstWave.length).toBeLessThanOrEqual(8)
+        expect(activeRetryElements.size).toBe(4)
+        expect(peakActiveRetries).toBe(4)
 
-        // Advance past first stall timeout (3000ms) -> hung first 4 MUST have src removed BEFORE slots release!
+        // Advance past first 5s stall timeout -> hung first 4 abort BEFORE deferred wake starts next 4.
         act(() => {
-          vi.advanceTimersByTime(3100)
+          vi.advanceTimersByTime(5200)
         })
-        // Advance through backoff for next wave (another 1500ms), before second stall expires.
-        act(() => {
-          vi.advanceTimersByTime(1500)
-        })
-        const activeMidSecondWave = imgs.filter(img => img.getAttribute('src') !== null)
-        expect(activeMidSecondWave.length).toBeLessThanOrEqual(4)
+        expect(activeRetryElements.size).toBeLessThanOrEqual(4)
+        expect(peakActiveRetries).toBe(4)
 
-        // Advance through another stall interval -> still <= 4 active loads at once.
+        // Advance through a second 5s stall cycle -> peak NEVER exceeds 4!
         act(() => {
-          vi.advanceTimersByTime(3100)
+          vi.advanceTimersByTime(5200)
         })
-        const activeAfterSecondStall = imgs.filter(img => img.getAttribute('src') !== null)
-        expect(activeAfterSecondStall.length).toBeLessThanOrEqual(4)
+        expect(activeRetryElements.size).toBeLessThanOrEqual(4)
+        expect(peakActiveRetries).toBe(4)
+
+        // Unmount releases all active retries cleanly.
+        unmount()
+        act(() => {
+          vi.advanceTimersByTime(100)
+        })
+        expect(activeRetryElements.size).toBe(0)
 
         // Zero synchronous offsetWidth layout reflow reads!
         expect(offsetWidthReads).not.toHaveBeenCalled()
       } finally {
+        removeSpy.mockRestore()
+        Object.defineProperty(HTMLImageElement.prototype, 'src', origSrcDesc)
         if (origOffsetWidth) {
           Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth)
         }
@@ -368,9 +398,8 @@ describe('Wave 3 Astra Round 1 Regressions — API, Cache, Media & PosterImage (
           <PosterImage
             src={signedUrl}
             alt="Signed"
-            eager={true}
+            loading="eager"
             maxRetries={1}
-            retryDelayMs={400}
           />
         )
 
