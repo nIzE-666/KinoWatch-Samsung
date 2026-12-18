@@ -266,6 +266,9 @@ ${payload}
         { fn: 'connect', args: { Output: 'connected to 192.0.2.10:26101\nsdb: Error: no device', Serial: '192.0.2.10:26101', ExitCode: 0 } },
         { fn: 'run', args: { Output: '... successfully launched', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         { fn: 'install', args: { Output: 'Target: KinoWatch1.App\nOther.App successfully installed', AppId: 'KinoWatch1.App', ExitCode: 0 } },
+        // Round 2 #5 uninstall counterexamples (MUST BE FALSE)
+        { fn: 'install', args: { Output: 'Uninstalled the package: Id(KinoWatch1.App), Version(0.3.0)', AppId: 'KinoWatch1.App', ExitCode: 0 } },
+        { fn: 'install', args: { Output: 'package [KinoWatch1] key[start] val[uninstall]\npackage [KinoWatch1] key[end] val[ok]', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         // Realistic anonymized positive target-bound outputs (ALL MUST BE TRUE)
         { fn: 'install', args: { Output: 'Installed the package: Id(KinoWatch1.App), Version(0.3.0)\nTizen application is successfully installed.', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         { fn: 'install', args: { Output: 'package [KinoWatch1] key[start] val[install]\npackage [KinoWatch1] key[end] val[ok]', AppId: 'KinoWatch1.App', ExitCode: 0 } },
@@ -275,6 +278,7 @@ ${payload}
 
       expect(results).toEqual([
         false, false, false, false, false, false, false,
+        false, false,
         true, true, true, true
       ])
     })
@@ -464,9 +468,63 @@ ${payload}
         <script>if (typeof globalThis === 'undefined') window.globalThis = window;</script>
         <script src="$WEBAPIS/webapis/webapis.js"></script>
         <script defer src="./assets/index-abc123.js"></script>
-      </head><body></body></html>`
+      </head><body><div id="app"></div></body></html>`
       const preloadRes = verifyBuiltHtml(modulePreload)
       expect(preloadRes.errors.some(e => e.includes('modulepreload'))).toBe(true)
+    })
+
+    it('Round 2 #1: rejects self-closing <script ... />, missing #app in <body>, and ES2021 inline globalThis ??= in verifyBuiltHtml & prepare-release', () => {
+      // Mutation 1: self-closing <script defer src="..." /> swallows <div id="app"> in HTML5 browsers!
+      const selfClosingHtml = [
+        '<!DOCTYPE html>',
+        '<html><head>',
+        '<script>if (typeof globalThis === "undefined") window.globalThis = window;</script>',
+        '<script src="$WEBAPIS/webapis/webapis.js"></script>',
+        '<script defer src="./assets/index-test1234.js" />',
+        '</head><body><div id="app"></div></body></html>'
+      ].join('\n')
+      const scRes = verifyBuiltHtml(selfClosingHtml)
+      expect(scRes.errors.some(e => e.includes('self-closing <script'))).toBe(true)
+      expect(scRes.errors.some(e => e.includes('unclosed <script>'))).toBe(true)
+      expect(scRes.errors.some(e => e.includes('<div id="app">'))).toBe(true)
+
+      // Mutation 2: ES2021 ??= inside inline globalThis script (outside ES2019!)
+      const es2021InlineHtml = [
+        '<!DOCTYPE html>',
+        '<html><head>',
+        '<script>window.globalThis ??= window;</script>',
+        '<script src="$WEBAPIS/webapis/webapis.js"></script>',
+        '<script defer src="./assets/index-test1234.js"></script>',
+        '</head><body><div id="app"></div></body></html>'
+      ].join('\n')
+      const inlineRes = verifyBuiltHtml(es2021InlineHtml)
+      expect(inlineRes.errors.some(e => e.includes('ES2019 Acorn AST parse'))).toBe(true)
+      expect(inlineRes.errors.some(e => e.includes('ES2019 globalThis polyfill'))).toBe(true)
+
+      // Mutation 3: missing #app mount in <body>
+      const noAppHtml = [
+        '<!DOCTYPE html>',
+        '<html><head>',
+        '<script>if (typeof globalThis === "undefined") window.globalThis = window;</script>',
+        '<script src="$WEBAPIS/webapis/webapis.js"></script>',
+        '<script defer src="./assets/index-test1234.js"></script>',
+        '</head><body></body></html>'
+      ].join('\n')
+      expect(verifyBuiltHtml(noAppHtml).errors.some(e => e.includes('<div id="app">'))).toBe(true)
+
+      // Both mutations MUST also fail full prepare-release.ps1 -SkipBuild!
+      const ws = createSyntheticReleaseWorkspace()
+      try {
+        writeFileSync(join(ws.distDir, 'index.html'), selfClosingHtml, 'utf8')
+        const scPrep = runPrepareRelease(ws.tmpRoot)
+        expect(scPrep.status).not.toBe(0)
+
+        writeFileSync(join(ws.distDir, 'index.html'), es2021InlineHtml, 'utf8')
+        const inlinePrep = runPrepareRelease(ws.tmpRoot)
+        expect(inlinePrep.status).not.toBe(0)
+      } finally {
+        ws.cleanupWorkspace()
+      }
     })
   })
 

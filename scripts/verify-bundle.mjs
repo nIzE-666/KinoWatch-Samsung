@@ -134,6 +134,7 @@ export function parseHtmlTags(htmlSource) {
   const tags = []
   const len = htmlSource.length
   let i = 0
+  let inBody = false
 
   const isWs = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'
 
@@ -148,8 +149,18 @@ export function parseHtmlTags(htmlSource) {
       continue
     }
 
-    if (htmlSource[i + 1] === '!' || htmlSource[i + 1] === '?' || htmlSource[i + 1] === '/') {
+    if (htmlSource[i + 1] === '!' || htmlSource[i + 1] === '?') {
       const gt = htmlSource.indexOf('>', i + 2)
+      i = gt < 0 ? len : gt + 1
+      continue
+    }
+
+    if (htmlSource[i + 1] === '/') {
+      const gt = htmlSource.indexOf('>', i + 2)
+      const closeName = htmlSource.slice(i + 2, gt < 0 ? len : gt).trim().toLowerCase()
+      if (closeName === 'body') {
+        inBody = false
+      }
       i = gt < 0 ? len : gt + 1
       continue
     }
@@ -225,8 +236,15 @@ export function parseHtmlTags(htmlSource) {
       }
     }
 
+    if (tagName === 'body') {
+      inBody = true
+    }
+
+    // HTML5 NEVER treats <script ... /> or <style ... /> as self-closing:
+    // browsers consume raw text until an explicit </script> or </style> closing tag.
     let body = ''
-    if (!selfClosing && (tagName === 'script' || tagName === 'style')) {
+    let closed = true
+    if (tagName === 'script' || tagName === 'style') {
       const closeRe = new RegExp(`</${tagName}\\s*>`, 'i')
       const remaining = htmlSource.slice(pos)
       const closeMatch = closeRe.exec(remaining)
@@ -234,12 +252,21 @@ export function parseHtmlTags(htmlSource) {
         body = remaining.slice(0, closeMatch.index)
         pos += closeMatch.index + closeMatch[0].length
       } else {
+        closed = false
         body = remaining
         pos = len
       }
     }
 
-    tags.push({ tagName, attrs, rawAttrs, body, selfClosing })
+    tags.push({
+      tagName,
+      attrs,
+      rawAttrs,
+      body,
+      selfClosing,
+      closed,
+      inBody: tagName === 'body' ? true : inBody
+    })
     i = pos
   }
 
@@ -372,9 +399,12 @@ export function verifyBuiltCss(cssSource, fileName = 'bundle.css') {
   return { errors, ruleCount, declCount }
 }
 
+const EXPECTED_GLOBALTHIS_POLYFILL_RE = /^if\s*\(\s*typeof\s+globalThis\s*===\s*(['"])undefined\1\s*\)\s*window\.globalThis\s*=\s*window\s*;?$/
+
 /**
- * Verify dist/index.html using a real tag/attribute parser for Chrome 69 / Tizen 5.5 compatibility,
- * exact 3-script order, and strict asset reference allowlisting (#74/#75).
+ * Verify dist/index.html using a real HTML5-aware tag/attribute parser for Chrome 69 / Tizen 5.5
+ * compatibility, real #app mount in <body>, exact 3-script order, ES2019 Acorn parse of inline
+ * globalThis polyfill, and strict asset reference allowlisting (#74/#75).
  */
 export function verifyBuiltHtml(htmlSource) {
   const errors = []
@@ -385,6 +415,7 @@ export function verifyBuiltHtml(htmlSource) {
 
   const tags = parseHtmlTags(htmlSource)
   const scripts = []
+  let bodyAppMountCount = 0
 
   for (const tag of tags) {
     for (const attr of tag.rawAttrs) {
@@ -393,7 +424,22 @@ export function verifyBuiltHtml(htmlSource) {
       }
     }
 
+    if (tag.tagName === 'div' && tag.inBody && tag.attrs.get('id') === 'app') {
+      if (tag.selfClosing) {
+        errors.push('dist/index.html: <div id="app" /> must not be self-closing in HTML')
+      } else {
+        bodyAppMountCount += 1
+      }
+      continue
+    }
+
     if (tag.tagName === 'style') {
+      if (tag.selfClosing) {
+        errors.push('dist/index.html: self-closing <style /> tag is invalid in HTML')
+      }
+      if (!tag.closed) {
+        errors.push('dist/index.html: unclosed <style> tag is missing </style>')
+      }
       if (tag.body && tag.body.trim()) inlineStyles.push(tag.body)
       continue
     }
@@ -415,6 +461,12 @@ export function verifyBuiltHtml(htmlSource) {
     }
 
     if (tag.tagName === 'script') {
+      if (tag.selfClosing) {
+        errors.push('dist/index.html: self-closing <script ... /> tag is invalid in HTML (must end with </script>)')
+      }
+      if (!tag.closed) {
+        errors.push('dist/index.html: unclosed <script> tag is missing explicit </script>')
+      }
       for (const attr of tag.rawAttrs) {
         if (attr.name === 'type') {
           const lowered = attr.value.trim().toLowerCase()
@@ -433,9 +485,15 @@ export function verifyBuiltHtml(htmlSource) {
       scripts.push({
         src,
         hasDefer: tag.attrs.has('defer'),
-        body: tag.body
+        body: tag.body,
+        selfClosing: tag.selfClosing,
+        closed: tag.closed
       })
     }
+  }
+
+  if (bodyAppMountCount !== 1) {
+    errors.push(`dist/index.html: expected exactly 1 <div id="app"> mount inside <body>, found ${bodyAppMountCount}`)
   }
 
   if (scripts.length !== 3) {
@@ -443,8 +501,22 @@ export function verifyBuiltHtml(htmlSource) {
   }
 
   const [first, second, third] = scripts
-  if (!first || first.src || !/\bglobalThis\b/.test(first.body)) {
+  if (!first || first.src) {
     errors.push('dist/index.html: invalid script order — script #1 must be the inline globalThis polyfill')
+  } else {
+    const inlineBody = first.body.trim()
+    try {
+      acorn.parse(inlineBody, {
+        ecmaVersion: 2019,
+        sourceType: 'script',
+        allowHashBang: false
+      })
+    } catch (err) {
+      errors.push(`dist/index.html: inline script #1 failed ES2019 Acorn AST parse: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!EXPECTED_GLOBALTHIS_POLYFILL_RE.test(inlineBody)) {
+      errors.push('dist/index.html: invalid script order — script #1 must match the ES2019 globalThis polyfill')
+    }
   }
   if (!second || second.src !== '$WEBAPIS/webapis/webapis.js' || second.body.trim().length > 0) {
     errors.push('dist/index.html: invalid script order — script #2 must be external "$WEBAPIS/webapis/webapis.js"')

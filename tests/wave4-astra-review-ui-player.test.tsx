@@ -561,13 +561,92 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
         })
         await flushMicrotasks()
 
-        // PRE_CH MUST switch back to A (NEVER failed B!)
-        fireEvent.keyDown(document, { keyCode: KEY_CODES.PRE_CH })
-        await flushMicrotasks()
-        expect(openedUrls[openedUrls.length - 1]).toBe('https://cdn.test/av-A.m3u8')
+      // PRE_CH MUST switch back to A (NEVER failed B!)
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.PRE_CH })
+      await flushMicrotasks()
+      expect(openedUrls[openedUrls.length - 1]).toBe('https://cdn.test/av-A.m3u8')
       } finally {
         HlsMod.isSupported.mockReturnValue(true)
       }
+    })
+
+    it('Round 2 #4: unifies OSD label, drawer button, PRE_CH (10190), and 0 (48) when switching to a URL-less channel B', async () => {
+      vi.useFakeTimers()
+      vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+      vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+      vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+
+      const channels: kinopub.TVChannel[] = [
+        { id: 1, title: 'Channel A', url: 'https://cdn.test/A.m3u8' },
+        { id: 2, title: 'Channel B (No URL)', url: '' },
+        { id: 3, title: 'Channel C', url: 'https://cdn.test/C.m3u8' }
+      ]
+
+      function UrlLessLiveHarness({ startIndex }: { startIndex: number }) {
+        const [active, setActive] = useState({ channel: channels[startIndex], index: startIndex })
+        return (
+          <I18nProvider>
+            <SamsungLivePlayerScreen
+              url={active.channel.url!}
+              title={active.channel.title}
+              channelId={active.channel.id}
+              channels={channels}
+              channelIndex={active.index}
+              onSelectChannel={(ch, idx) => setActive({ channel: ch, index: idx })}
+              onBack={vi.fn()}
+            />
+          </I18nProvider>
+        )
+      }
+
+      // Case 1: Confirmed history [A] -> CH+ to URL-less B -> OSD shows A, PRE_CH and 0 both reload A and clear error!
+      const { unmount } = render(<UrlLessLiveHarness startIndex={0} />)
+      await flushMicrotasks()
+      await confirmMsePlaying()
+
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.CHANNEL_UP }) // -> B (no URL)
+      await act(async () => { await vi.advanceTimersByTimeAsync(310) })
+      await flushMicrotasks()
+      expect(document.querySelector('.samsung-message[role="alert"]')).not.toBeNull()
+      // Open toolbar to confirm OSD label matches PRE_CH target (Channel A)
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.UP })
+      expect(document.body.textContent).toContain('Channel A')
+
+      const countBeforePreCh = hlsInstances.length
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.PRE_CH })
+      await flushMicrotasks()
+      expect(hlsInstances.length).toBe(countBeforePreCh + 1)
+      expect(hlsInstances[hlsInstances.length - 1].loadSource).toHaveBeenCalledWith('https://cdn.test/A.m3u8')
+      expect(document.querySelector('.samsung-message[role="alert"]')).toBeNull()
+      unmount()
+
+      // Case 2: Confirmed history [C -> A] -> CH+ to URL-less B -> OSD promises A, and 0 / PRE_CH MUST load A (NOT C!)
+      hlsInstances.length = 0
+      render(<UrlLessLiveHarness startIndex={2} />) // Start on C
+      await flushMicrotasks()
+      expect(hlsInstances[0].loadSource).toHaveBeenCalledWith('https://cdn.test/C.m3u8')
+      await confirmMsePlaying()
+
+      // CH+ wraps C (index 2) -> A (index 0) and confirm A
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.CHANNEL_UP })
+      await act(async () => { await vi.advanceTimersByTimeAsync(310) })
+      await flushMicrotasks()
+      expect(hlsInstances[hlsInstances.length - 1].loadSource).toHaveBeenCalledWith('https://cdn.test/A.m3u8')
+      await confirmMsePlaying()
+
+      // CH+ moves A (index 0) -> B (index 1, no URL)
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.CHANNEL_UP })
+      await act(async () => { await vi.advanceTimersByTimeAsync(310) })
+      await flushMicrotasks()
+      expect(document.querySelector('.samsung-message[role="alert"]')).not.toBeNull()
+
+      // Pressing '0' (KEY_CODES.ZERO) MUST switch to A (matching the displayed Previous Channel label), NEVER C!
+      const countBeforeZero = hlsInstances.length
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ZERO })
+      await flushMicrotasks()
+      expect(hlsInstances.length).toBe(countBeforeZero + 1)
+      expect(hlsInstances[hlsInstances.length - 1].loadSource).toHaveBeenCalledWith('https://cdn.test/A.m3u8')
+      expect(document.querySelector('.samsung-message[role="alert"]')).toBeNull()
     })
   })
 
@@ -714,6 +793,194 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
       resolvePage2({ items: page2, pagination: { current: 2, total: 2, totalItems: 96, perpage: 48 } })
       await flushMicrotasks()
       expect(onFocus2).not.toHaveBeenCalledWith(65, 66)
+    })
+
+    it('Round 2 #2: pauses auto-load after 4 empty filtered pages on non-empty grid (never scanning 33 pages) and restores focus after empty/duplicate last-page Retry', async () => {
+      vi.spyOn(kinopub, 'getContentTypes').mockResolvedValue([])
+      const page1 = Array.from({ length: 48 }, (_, i) => makeMovie(i + 1, `Film ${i + 1}`))
+
+      // Case A: page 1 has 48 films, pages 2..33 are all filtered out ([]), total=33.
+      const searchSpy = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+        const page = params.page || 1
+        return {
+          items: page === 1 ? page1 : [],
+          pagination: { current: page, total: 33, totalItems: 33 * 48, perpage: 48 }
+        }
+      })
+
+      const { unmount } = render(
+        <I18nProvider>
+          <SearchScreen
+            onBack={vi.fn()}
+            onSelectItem={vi.fn()}
+            onNavigateToMenu={vi.fn()}
+            isActive={true}
+            initialQuery="test"
+          />
+        </I18nProvider>
+      )
+
+      await waitFor(() => {
+        expect(document.querySelectorAll('.search-results-grid .movie-card').length).toBeGreaterThan(0)
+      })
+      expect(searchSpy).toHaveBeenCalledTimes(1)
+
+      // Navigate to bottom row (id 43) and stop input -> must scan ONLY 1 bounded batch (pages 2..5), NOT all 33 pages!
+      // Default jsdom grid itemsPerRow = 6 -> 7 Down presses reaches row 7 (index 42, id 43).
+      for (let i = 0; i < 7; i += 1) {
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.DOWN })
+      }
+
+      await waitFor(() => {
+        expect(document.querySelector('.search-load-more-error .error-retry-button')).not.toBeNull()
+      })
+      await flushMicrotasks(12)
+      expect(searchSpy.mock.calls.map(c => c[0].page)).toEqual([1, 2, 3, 4, 5])
+
+      // Down moves focus onto the Load more button; OK triggers exactly ONE more bounded batch (pages 6..9)!
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.DOWN })
+      expect(document.querySelector('.search-load-more-error .error-retry-button.focused')).not.toBeNull()
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+      await waitFor(() => {
+        expect(searchSpy).toHaveBeenCalledTimes(9)
+      })
+      await flushMicrotasks(12)
+      expect(searchSpy.mock.calls.map(c => c[0].page)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
+      unmount()
+
+      // Case B: page 2 (last page, total=2) fails once, then Retry returns [] (and duplicate IDs in second sub-case).
+      // Focus MUST return immediately to saved id 43 so OK opens id 43!
+      for (const retryItems of [[], [page1[0], page1[1]]]) {
+        let page2Attempts = 0
+        searchSpy.mockReset()
+        searchSpy.mockImplementation(async (params) => {
+          if (params.page === 1) {
+            return { items: page1, pagination: { current: 1, total: 2, totalItems: 96, perpage: 48 } }
+          }
+          page2Attempts += 1
+          if (page2Attempts === 1) {
+            throw new Error('Temporary page 2 failure')
+          }
+          return { items: retryItems, pagination: { current: 2, total: 2, totalItems: 96, perpage: 48 } }
+        })
+
+        const onSelectItem = vi.fn()
+        const rendered = render(
+          <I18nProvider>
+            <SearchScreen
+              onBack={vi.fn()}
+              onSelectItem={onSelectItem}
+              onNavigateToMenu={vi.fn()}
+              isActive={true}
+              initialQuery="retry"
+            />
+          </I18nProvider>
+        )
+
+        await waitFor(() => {
+          expect(document.querySelectorAll('.search-results-grid .movie-card').length).toBeGreaterThan(0)
+        })
+        for (let i = 0; i < 7; i += 1) {
+          fireEvent.keyDown(document, { keyCode: KEY_CODES.DOWN })
+        }
+        await waitFor(() => {
+          expect(document.querySelector('.search-load-more-error .error-retry-button')).not.toBeNull()
+        })
+
+        // Down -> Retry button -> OK retries page 2 (empty or duplicates on final page)
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.DOWN })
+        expect(document.querySelector('.search-load-more-error .error-retry-button.focused')).not.toBeNull()
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+
+        await waitFor(() => {
+          expect(document.querySelector('.search-load-more-error')).toBeNull()
+          expect(document.querySelector('.search-results .movie-card.focused')).not.toBeNull()
+        })
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+        expect(onSelectItem).toHaveBeenCalledWith(43, expect.objectContaining({ id: 43 }))
+        rendered.unmount()
+      }
+    })
+
+    it('Round 2 #3: preserves initialFocusItemId=97 on page 3 across sorted remount (both isolated and with persisted reachedPage)', async () => {
+      vi.spyOn(kinopub, 'getContentTypes').mockResolvedValue([])
+      const makeYearMovie = (id: number, year: number): kinopub.MovieItem => ({
+        ...makeMovie(id, `Film ${id}`),
+        year
+      })
+      const p1 = Array.from({ length: 48 }, (_, i) => makeYearMovie(i + 1, 2023))
+      const p2 = Array.from({ length: 48 }, (_, i) => makeYearMovie(49 + i, 2023))
+      const p3 = Array.from({ length: 48 }, (_, i) => makeYearMovie(97 + i, i === 0 ? 2026 : 2023))
+
+      const searchSpy = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+        const page = params.page || 1
+        const items = page === 1 ? p1 : page === 2 ? p2 : p3
+        return { items, pagination: { current: page, total: 3, totalItems: 144, perpage: 48 } }
+      })
+
+      // Sub-case A: isolated remount with sortMode='year', initialFocusIndex=0, initialFocusItemId=97 (no reachedPage passed)
+      const onSelectA = vi.fn()
+      const onStateA = vi.fn()
+      const first = render(
+        <I18nProvider>
+          <SearchScreen
+            onBack={vi.fn()}
+            onSelectItem={onSelectA}
+            onNavigateToMenu={vi.fn()}
+            isActive={true}
+            initialState={{ query: 'sci', field: undefined, type: null, sortMode: 'year' }}
+            initialFocusIndex={0}
+            initialFocusItemId={97}
+            onStateChange={onStateA}
+          />
+        </I18nProvider>
+      )
+
+      await waitFor(() => {
+        expect(searchSpy.mock.calls.map(c => c[0].page)).toEqual([1, 2, 3])
+      })
+      await waitFor(() => {
+        expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+      })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+      expect(onSelectA).toHaveBeenCalledWith(97, expect.objectContaining({ id: 97 }))
+      // onStateChange persisted sortMode + reachedPage=3 for app.tsx navHistory!
+      await waitFor(() => {
+        expect(onStateA).toHaveBeenLastCalledWith({
+          query: 'sci',
+          field: undefined,
+          type: null,
+          sortMode: 'year',
+          reachedPage: 3
+        })
+      })
+      first.unmount()
+
+      // Sub-case B: remount with persisted reachedPage=3 restores item 97 cleanly without losing position!
+      searchSpy.mockClear()
+      const onSelectB = vi.fn()
+      render(
+        <I18nProvider>
+          <SearchScreen
+            onBack={vi.fn()}
+            onSelectItem={onSelectB}
+            onNavigateToMenu={vi.fn()}
+            isActive={true}
+            initialState={{ query: 'sci', field: undefined, type: null, sortMode: 'year', reachedPage: 3 }}
+            initialFocusIndex={0}
+            initialFocusItemId={97}
+          />
+        </I18nProvider>
+      )
+
+      await waitFor(() => {
+        expect(searchSpy.mock.calls.map(c => c[0].page)).toEqual([1, 2, 3])
+      })
+      await waitFor(() => {
+        expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+      })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+      expect(onSelectB).toHaveBeenCalledWith(97, expect.objectContaining({ id: 97 }))
     })
   })
 

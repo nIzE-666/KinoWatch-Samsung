@@ -21,6 +21,26 @@ import '../styles/samsung-player.css'
 
 export type LiveEngine = 'mse' | 'avplay'
 
+/**
+ * Resolve the single Previous Channel target ID shared across the OSD label,
+ * channel drawer button, toolbar button, `PRE_CH` (10190), and `0` (48) (#82).
+ * Uses only confirmed-playing channel IDs so failed or URL-less channels never
+ * enter history, while returning to the last confirmed channel from a failed/URL-less one.
+ */
+export function resolvePreviousChannelTarget(
+  activeChannelId: number | null,
+  confirmedCurrentId: number | null,
+  confirmedPreviousId: number | null
+): number | null {
+  if (confirmedCurrentId !== null && confirmedCurrentId !== activeChannelId) {
+    return confirmedCurrentId
+  }
+  if (confirmedPreviousId !== null && confirmedPreviousId !== activeChannelId) {
+    return confirmedPreviousId
+  }
+  return null
+}
+
 export interface SamsungLivePlayerProps {
   url: string
   title: string
@@ -125,6 +145,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     currentTitle: props.currentTitle
   }
   const [displayChannel, setDisplayChannel] = useState<ActiveChannel>(() => initialChannel)
+  const displayChannelRef = useRef<ActiveChannel>(initialChannel)
+  displayChannelRef.current = displayChannel
   const committedChannelRef = useRef<ActiveChannel>(initialChannel)
 
   const [displayIndex, setDisplayIndex] = useState(initialIndex)
@@ -132,6 +154,19 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   displayIndexRef.current = displayIndex
   const committedIndexRef = useRef(initialIndex)
   const pendingZapRef = useRef<{ channelId?: number; fallbackIndex: number; fallbackChannel: TVChannel } | null>(null)
+  const [hasPendingZap, setHasPendingZap] = useState(false)
+
+  const updateDisplayChannel = useCallback((next: ActiveChannel) => {
+    displayChannelRef.current = next
+    setDisplayChannel(next)
+  }, [])
+
+  const setPendingZap = useCallback((
+    next: { channelId?: number; fallbackIndex: number; fallbackChannel: TVChannel } | null
+  ) => {
+    pendingZapRef.current = next
+    setHasPendingZap(next !== null)
+  }, [])
   // Confirmed-playing channel ID pair strictly in memory (never persisted to storage) for instant Previous Channel (#82).
   // Separated from selected/attempted channels so a failed (e.g. 404) channel never enters history.
   const confirmedHistoryRef = useRef<{ currentId: number | null; previousId: number | null }>({
@@ -593,7 +628,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
           const updated = { ...channel, url: freshUrl }
           committedChannelRef.current = updated
           if (!pendingZapRef.current) {
-            setDisplayChannel(updated)
+            updateDisplayChannel(updated)
           }
         }
         let cachedSnapshot: TVChannel[] | null = null
@@ -1039,7 +1074,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     mountedRef.current = true
     window.clearTimeout(zapTimerRef.current)
     zapTimerRef.current = 0
-    pendingZapRef.current = null
+    setPendingZap(null)
     const currentProps = latestProps.current
     const nextChannel: ActiveChannel = {
       id: props.channelId,
@@ -1048,7 +1083,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       currentTitle: currentProps.currentTitle
     }
     committedChannelRef.current = nextChannel
-    setDisplayChannel(nextChannel)
+    updateDisplayChannel(nextChannel)
     if (currentProps.channelIndex !== undefined) {
       committedIndexRef.current = currentProps.channelIndex
       displayIndexRef.current = currentProps.channelIndex
@@ -1067,7 +1102,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       pendingZapRef.current = null
       teardownAll()
     }
-  }, [props.url, props.channelId, teardownAll])
+  }, [props.url, props.channelId, teardownAll, setPendingZap, updateDisplayChannel])
 
   // Lightweight metadata sync for OSD/EPG updates without tearing down decoder
   useEffect(() => {
@@ -1076,7 +1111,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       const updated = { ...cur, title: props.title, currentTitle: props.currentTitle }
       committedChannelRef.current = updated
       if (!pendingZapRef.current) {
-        setDisplayChannel(updated)
+        updateDisplayChannel(updated)
       }
     }
     if (props.channelIndex !== undefined && props.channelIndex !== committedIndexRef.current) {
@@ -1086,7 +1121,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         setDisplayIndex(props.channelIndex)
       }
     }
-  }, [props.title, props.currentTitle, props.channelIndex])
+  }, [props.title, props.currentTitle, props.channelIndex, updateDisplayChannel])
 
   // Phase-aware 12s stall watchdog: never aborts in-flight URL refresh or AVPlay's 20s/35s prepare
   useEffect(() => {
@@ -1127,10 +1162,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         window.clearTimeout(zapTimerRef.current)
         zapTimerRef.current = 0
         if (pendingZapRef.current || displayIndexRef.current !== committedIndexRef.current) {
-          pendingZapRef.current = null
+          setPendingZap(null)
           displayIndexRef.current = committedIndexRef.current
           setDisplayIndex(committedIndexRef.current)
-          setDisplayChannel(committedChannelRef.current)
+          updateDisplayChannel(committedChannelRef.current)
         }
         teardownAll()
       } else if (wasHiddenRef.current) {
@@ -1144,7 +1179,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
     document.addEventListener('visibilitychange', onVisibilityChange)
     return () => document.removeEventListener('visibilitychange', onVisibilityChange)
-  }, [teardownAll])
+  }, [teardownAll, setPendingZap, updateDisplayChannel])
 
   // Auto-hide overlay after inactivity when live stream is playing cleanly
   useEffect(() => {
@@ -1221,7 +1256,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       currentTitle: previewResolved.currentTitle
     }
     displayIndexRef.current = index
-    setDisplayChannel(previewActive)
+    updateDisplayChannel(previewActive)
     setDisplayIndex(index)
     setVisible(true)
     setToolbar(false)
@@ -1232,7 +1267,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
 
     const commit = () => {
       if (!mountedRef.current) return
-      pendingZapRef.current = null
+      setPendingZap(null)
       bannedLevelsRef.current.clear()
       forbiddenLevelsRef.current.clear()
       setError(null)
@@ -1254,9 +1289,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
 
       if (!freshChannel.url) {
         // Keep committedChannelRef/committedIndexRef synced with the last valid parent channel
-        // so hidden/visible never diverges from parent's channel selection.
+        // so hidden/visible never diverges from parent's channel selection, while displayChannelRef
+        // reflects this URL-less channel so Previous Channel targets the last confirmed channel (#82).
         displayIndexRef.current = freshIndex
-        setDisplayChannel(freshActive)
+        updateDisplayChannel(freshActive)
         setDisplayIndex(freshIndex)
         bufferingRef.current = false
         setBuffering(false)
@@ -1267,7 +1303,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       committedChannelRef.current = freshActive
       committedIndexRef.current = freshIndex
       displayIndexRef.current = freshIndex
-      setDisplayChannel(freshActive)
+      updateDisplayChannel(freshActive)
       setDisplayIndex(freshIndex)
       if (latestProps.current.onSelectChannel) {
         const sameExternalTarget = latestProps.current.url === freshChannel.url
@@ -1284,36 +1320,35 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
 
     if (debounceMs > 0) {
-      pendingZapRef.current = { channelId: targetId, fallbackIndex: index, fallbackChannel: rawChannel }
+      setPendingZap({ channelId: targetId, fallbackIndex: index, fallbackChannel: rawChannel })
       zapTimerRef.current = window.setTimeout(() => {
         zapTimerRef.current = 0
         commit()
       }, debounceMs)
     } else {
-      pendingZapRef.current = null
+      setPendingZap(null)
       commit()
     }
-  }, [teardownAll, resolveUpToDateChannel, resolveLatestChannelByTarget])
-
-  const getPreviousChannelTargetId = useCallback((activeId: number | null): number | null => {
-    const history = confirmedHistoryRef.current
-    if (history.currentId !== null && history.currentId !== activeId) {
-      return history.currentId
-    }
-    return history.previousId
-  }, [])
+  }, [teardownAll, resolveUpToDateChannel, resolveLatestChannelByTarget, updateDisplayChannel, setPendingZap])
 
   const switchToPreviousChannel = useCallback(() => {
-    const activeId = committedChannelRef.current.id ?? null
-    const targetId = getPreviousChannelTargetId(activeId)
+    const activeId = pendingZapRef.current
+      ? (committedChannelRef.current.id ?? null)
+      : (displayChannelRef.current.id ?? null)
+    const targetId = resolvePreviousChannelTarget(
+      activeId,
+      confirmedHistoryRef.current.currentId,
+      confirmedHistoryRef.current.previousId
+    )
     if (targetId === null) return
     const list = channelsRef.current
     const targetIndex = list.findIndex(ch => ch.id === targetId)
     if (targetIndex < 0) return
     const target = list[targetIndex]
     if (!target) return
-    switchToChannel(target, targetIndex, 0)
-  }, [getPreviousChannelTargetId, switchToChannel])
+    const { channel: resolvedTarget, index: resolvedIndex } = resolveLatestChannelByTarget(targetId, targetIndex, target)
+    switchToChannel(resolvedTarget, resolvedIndex, 0)
+  }, [resolveLatestChannelByTarget, switchToChannel])
 
   const zapChannel = useCallback((delta: 1 | -1) => {
     const list = latestProps.current.channels || []
@@ -1329,10 +1364,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     window.clearTimeout(zapTimerRef.current)
     zapTimerRef.current = 0
     if (pendingZapRef.current) {
-      pendingZapRef.current = null
+      setPendingZap(null)
       displayIndexRef.current = committedIndexRef.current
       setDisplayIndex(committedIndexRef.current)
-      setDisplayChannel(committedChannelRef.current)
+      updateDisplayChannel(committedChannelRef.current)
     }
     setToolbar(false)
     setVisible(true)
@@ -1340,16 +1375,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       forceRefresh: true,
       resetAttempts: true
     })
-  }, [])
+  }, [setPendingZap, updateDisplayChannel])
 
   const handleToggleEngine = useCallback(() => {
     window.clearTimeout(zapTimerRef.current)
     zapTimerRef.current = 0
     if (pendingZapRef.current) {
-      pendingZapRef.current = null
+      setPendingZap(null)
       displayIndexRef.current = committedIndexRef.current
       setDisplayIndex(committedIndexRef.current)
-      setDisplayChannel(committedChannelRef.current)
+      updateDisplayChannel(committedChannelRef.current)
     }
     const nextEngine: LiveEngine = engineRef.current === 'mse' ? 'avplay' : 'mse'
     const currentChan = committedChannelRef.current
@@ -1368,7 +1403,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     setVisible(true)
     setNotice(tRef.current.liveSwitchingEngine.replace('{engine}', nextEngine === 'mse' ? 'MSE' : 'AVPlay'))
     void startStreamRef.current(currentChan, nextEngine, { resetAttempts: true })
-  }, [])
+  }, [setPendingZap, updateDisplayChannel])
 
   const handlePause = useCallback(() => {
     pausedRef.current = true
@@ -1431,11 +1466,15 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   }, [])
 
   const overlayVisible = Boolean(visible || error || notice)
-  const activeChannelIdForPrev = displayChannel.id ?? null
-  const previousChannelId = confirmedCurrentId !== null && confirmedCurrentId !== activeChannelIdForPrev
-    ? confirmedCurrentId
-    : confirmedPreviousId
-  const previousChannel = previousChannelId !== null && previousChannelId !== activeChannelIdForPrev
+  const activeChannelIdForPrev = hasPendingZap
+    ? (committedChannelRef.current.id ?? null)
+    : (displayChannel.id ?? null)
+  const previousChannelId = resolvePreviousChannelTarget(
+    activeChannelIdForPrev,
+    confirmedCurrentId,
+    confirmedPreviousId
+  )
+  const previousChannel = previousChannelId !== null
     ? (channels.find(ch => ch.id === previousChannelId) || null)
     : null
   const toolbarButtonCount = 2 + (channels.length > 0 ? 1 : 0) + (previousChannel ? 1 : 0)

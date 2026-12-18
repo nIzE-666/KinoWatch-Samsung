@@ -51,6 +51,9 @@ function Get-ReferencedDistAssets {
         throw 'dist/index.html is missing.'
     }
     $html = Get-Content -LiteralPath $HtmlPath -Raw
+    if ($html -match '(?i)<script\b[^>]*/>') {
+        throw 'Self-closing <script ... /> tag is invalid in dist/index.html.'
+    }
     $assets = New-Object 'System.Collections.Generic.List[string]'
 
     $scriptMatches = [regex]::Matches($html, '<script\b[^>]*\bsrc\s*=\s*(?:"(\./assets/[^"]+)"|''(\./assets/[^'']+)''|(\./assets/[^\s>]+))', [Text.RegularExpressions.RegexOptions]::IgnoreCase)

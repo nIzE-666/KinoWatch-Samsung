@@ -92,7 +92,7 @@ describe('Wave 4 P3 (#72-#79): Version 0.3.0, ES2019/CSS AST Gate & Hardened Scr
         <script>if (typeof globalThis === 'undefined') window.globalThis = window;</script>
         <script src="$WEBAPIS/webapis/webapis.js"></script>
         <script defer src="./assets/index-abc123.js"></script>
-      </head><body></body></html>`
+      </head><body><div id="app"></div></body></html>`
       expect(verifyBuiltHtml(validHtml).errors).toEqual([])
 
       const badHtml = `<!DOCTYPE html><html><head>

@@ -78,15 +78,14 @@ function Test-TizenInstallOutput {
     }
 
     $confirmed = $false
-    $pkgcmdTargetStarted = $false
-    $pkgcmdEndOk = $false
+    $pkgcmdActiveInstall = $false
 
     foreach ($rawLine in $lines) {
         $line = $rawLine.Trim()
         if (-not $line) { continue }
 
-        # Format 1: `Installed the package: Id(KinoWatch1.App)` (or package Id)
-        if ($line -match '(?i)Installed\s+the\s+package:\s*Id\(([^)]+)\)') {
+        # Format 1: anchored `Installed the package: Id(KinoWatch1.App)` (whole-word Installed; rejects Uninstalled!)
+        if ($line -match '(?i)^(?:(?:tizen|sdb|cli)\s*:\s*)?\bInstalled\s+the\s+package:\s*Id\(([^)]+)\)') {
             $foundId = $Matches[1].Trim()
             if ($foundId -ceq $targetAppId -or $foundId -ceq $targetPkgId) {
                 $confirmed = $true
@@ -96,22 +95,31 @@ function Test-TizenInstallOutput {
             continue
         }
 
-        # Format 2: pkgcmd output `package [KinoWatch1] ... key[end] val[ok]`
+        # Format 2: pkgcmd install operation pairing `package [<pkg>] key[start] val[install]` -> `key[end] val[ok]`
+        # Rejects foreign packages and non-install operations such as `val[uninstall]`!
         if ($line -match '(?i)\bpackage\s+\[([^\]]+)\]') {
             $foundPkg = $Matches[1].Trim()
             if ($foundPkg -cne $targetPkgId -and $foundPkg -cne $targetAppId) {
                 return $false
             }
-            $pkgcmdTargetStarted = $true
+            if ($line -match '(?i)key\[start\]\s+val\[([^\]]+)\]') {
+                $op = $Matches[1].Trim().ToLowerInvariant()
+                $pkgcmdActiveInstall = ($op -eq 'install' -or $op -eq 'reinstall' -or $op -eq 'upgrade')
+            }
             if ($line -match '(?i)key\[end\]\s+val\[ok\]') {
-                $confirmed = $true
-                $pkgcmdEndOk = $true
+                if ($pkgcmdActiveInstall) {
+                    $confirmed = $true
+                }
+                $pkgcmdActiveInstall = $false
             }
             continue
         }
 
         if ($line -match '(?i)key\[end\]\s+val\[ok\]') {
-            $pkgcmdEndOk = $true
+            if ($pkgcmdActiveInstall) {
+                $confirmed = $true
+            }
+            $pkgcmdActiveInstall = $false
             continue
         }
 
@@ -141,10 +149,7 @@ function Test-TizenInstallOutput {
         }
     }
 
-    if ($confirmed) {
-        return $true
-    }
-    return ($pkgcmdTargetStarted -and $pkgcmdEndOk)
+    return $confirmed
 }
 
 function Test-TizenRunOutput {

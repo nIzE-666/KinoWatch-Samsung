@@ -496,15 +496,16 @@ CI AST Gate & Script Hardening (**#71–#83**, **2026-12-18**, PC-verified):
   `tv-diagnostics.mjs` / `diagnostics.ts` (strict per-event schema preserving
   switch fields, URL/header scrubbing, explicit origin allowlist, one-time
   session token, explicit local bind host).
-- Production bundle (`0.3.0`, `dist/assets/index-BdVta5tW.js`, including all 17
-  Astra Wave 4 review fixes): **930 796 B** (`908.98 KiB`) raw / **274 500 B**
-  (`268.07 KiB` zlib-9; `275.09 kB` Vite gzip) (`+16.20 KiB` / `+1.82%` raw,
-  `+4.92 KiB` / `+1.87%` gzip-9 vs Wave 3 `914 203 B` / `269 463 B`),
-  `verify:bundle` PASS (`762` CSS rules, `2 991` declarations, 0 Acorn ES2019
-  errors, strict character-level HTML parser + exact on-disk asset manifest,
+- Production bundle (`0.3.0`, `dist/assets/index-AVInDWLP.js`, including all 17
+  Round 1 and 5 Round 2 Astra Wave 4 review fixes): **931 897 B** (`910.06 KiB`)
+  raw / **274 964 B** (`268.52 KiB` zlib-9; `275.54 kB` Vite gzip)
+  (`+17.28 KiB` / `+1.94%` raw, `+5.37 KiB` / `+2.04%` gzip-9 vs Wave 3
+  `914 203 B` / `269 463 B`), `verify:bundle` PASS (`762` CSS rules, `2 991`
+  declarations, 0 Acorn ES2019 errors on bundle + inline `globalThis` polyfill,
+  HTML5 `<script>` / `#app` structural parser + exact on-disk asset manifest,
   port-independent diagnostics build markers blocked, 0 banned CSS features,
   0 `.remote-debug`, 0 webOS/diagnostics leakage). Automated PC baseline:
-  **1173 passing tests** across **93 test files** (`tsc --noEmit` 0 errors,
+  **1177 passing tests** across **93 test files** (`tsc --noEmit` 0 errors,
   `eslint` + Preact hooks including anonymous default exports 0 errors,
   `stylelint` 0 errors and 0 `flexbox-gap` warnings). Real-TV re-verification
   on UE43TU7090UXRU pending next device session.
