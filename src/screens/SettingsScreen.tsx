@@ -97,25 +97,144 @@ const ALL_SETTINGS: SettingItem[] = [
 
 const PROTECTED_MENU_SET = new Set(['home', 'settings', 'user'])
 
+const CLIENT_SETTING_KEYS: ReadonlyArray<keyof DeviceSettings> = [
+  'support4k',
+  'supportHevc',
+  'supportHdr',
+  'supportSsl',
+  'mixedPlaylist',
+  'serverLocation',
+  'streamingType'
+]
+
+interface ConfirmedDeviceSettingsEntry {
+  settings: DeviceSettings
+  revision: number
+  changedKeys?: ReadonlyArray<keyof DeviceSettings>
+}
+
+type ConfirmedDeviceSettingsListener = (entry: ConfirmedDeviceSettingsEntry) => void
+
 /**
- * Module-scoped serialized write queue keyed by `${authSessionGeneration}:${deviceId}`.
- * Survives SettingsScreen unmount/remount within the same auth session so a manual
- * setting POST and a subsequent "Apply recommended settings" preset never race (#35),
- * while pruning queues from previous auth sessions on logout/account switch (#02).
+ * Module-scoped serialized write queue and confirmed-state bus keyed by
+ * `${authSessionGeneration}:${deviceId}`.
+ * Survives SettingsScreen unmount/remount within the same auth session so:
+ * - manual writes and "Apply recommended settings" never race (#35),
+ * - a remounted screen immediately reflects confirmed writes from an earlier
+ *   instance and rolls back failed presets against the latest confirmed server
+ *   state instead of a stale cached snapshot,
+ * - all state and listeners from superseded auth sessions are pruned on
+ *   logout/account switch (#02).
  */
 const deviceSettingsSessionQueues = new Map<string, Promise<void>>()
+const deviceSettingsConfirmedState = new Map<string, ConfirmedDeviceSettingsEntry>()
+const deviceSettingsConfirmedListeners = new Map<string, Set<ConfirmedDeviceSettingsListener>>()
+let deviceSettingsConfirmedRevision = 0
+
+function pruneStaleDeviceSettingsSessionState(activeGeneration: number): void {
+  const genPrefix = `${activeGeneration}:`
+  for (const key of Array.from(deviceSettingsSessionQueues.keys())) {
+    if (!key.startsWith(genPrefix)) {
+      deviceSettingsSessionQueues.delete(key)
+    }
+  }
+  for (const key of Array.from(deviceSettingsConfirmedState.keys())) {
+    if (!key.startsWith(genPrefix)) {
+      deviceSettingsConfirmedState.delete(key)
+    }
+  }
+  for (const key of Array.from(deviceSettingsConfirmedListeners.keys())) {
+    if (!key.startsWith(genPrefix)) {
+      deviceSettingsConfirmedListeners.delete(key)
+    }
+  }
+}
+
+function getConfirmedDeviceSettingsEntry(
+  generation: number,
+  deviceId: number
+): ConfirmedDeviceSettingsEntry | null {
+  if (typeof getAuthSessionGeneration === 'function' && getAuthSessionGeneration() !== generation) {
+    return null
+  }
+  return deviceSettingsConfirmedState.get(`${generation}:${deviceId}`) ?? null
+}
+
+function seedConfirmedDeviceSettings(
+  generation: number,
+  deviceId: number,
+  settings: DeviceSettings,
+  loadStartRevision: number
+): ConfirmedDeviceSettingsEntry {
+  pruneStaleDeviceSettingsSessionState(generation)
+  const key = `${generation}:${deviceId}`
+  const existing = deviceSettingsConfirmedState.get(key)
+  if (existing && existing.revision > loadStartRevision) {
+    return existing
+  }
+  const entry: ConfirmedDeviceSettingsEntry = {
+    settings,
+    revision: ++deviceSettingsConfirmedRevision
+  }
+  deviceSettingsConfirmedState.set(key, entry)
+  return entry
+}
+
+function publishConfirmedDeviceSettings(
+  generation: number,
+  deviceId: number,
+  settings: DeviceSettings,
+  changedKeys?: ReadonlyArray<keyof DeviceSettings>
+): ConfirmedDeviceSettingsEntry | null {
+  if (typeof getAuthSessionGeneration === 'function' && getAuthSessionGeneration() !== generation) {
+    return null
+  }
+  pruneStaleDeviceSettingsSessionState(generation)
+  const key = `${generation}:${deviceId}`
+  const entry: ConfirmedDeviceSettingsEntry = {
+    settings,
+    revision: ++deviceSettingsConfirmedRevision,
+    changedKeys
+  }
+  deviceSettingsConfirmedState.set(key, entry)
+  const listeners = deviceSettingsConfirmedListeners.get(key)
+  if (listeners) {
+    for (const listener of Array.from(listeners)) {
+      listener(entry)
+    }
+  }
+  return entry
+}
+
+function subscribeConfirmedDeviceSettings(
+  generation: number,
+  deviceId: number,
+  listener: ConfirmedDeviceSettingsListener
+): () => void {
+  pruneStaleDeviceSettingsSessionState(generation)
+  const key = `${generation}:${deviceId}`
+  let set = deviceSettingsConfirmedListeners.get(key)
+  if (!set) {
+    set = new Set()
+    deviceSettingsConfirmedListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    const current = deviceSettingsConfirmedListeners.get(key)
+    if (!current) return
+    current.delete(listener)
+    if (current.size === 0) {
+      deviceSettingsConfirmedListeners.delete(key)
+    }
+  }
+}
 
 function enqueueDeviceSettingsWrite<T>(
   generation: number,
   deviceId: number,
   task: () => Promise<T>
 ): Promise<T> {
-  const genPrefix = `${generation}:`
-  for (const key of Array.from(deviceSettingsSessionQueues.keys())) {
-    if (!key.startsWith(genPrefix)) {
-      deviceSettingsSessionQueues.delete(key)
-    }
-  }
+  pruneStaleDeviceSettingsSessionState(generation)
   const queueKey = `${generation}:${deviceId}`
   const prev = deviceSettingsSessionQueues.get(queueKey) ?? Promise.resolve()
   const next = prev.catch(() => {}).then(task)
@@ -162,8 +281,11 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [statusIsError, setStatusIsError] = useState(false)
   const mountedRef = useRef(true)
+  const sessionGenRef = useRef<number>(typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0)
   const confirmedSettingsRef = useRef<DeviceSettings | null>(null)
+  const appliedConfirmedRevRef = useRef(0)
   const settingSeqRef = useRef<Map<string, number>>(new Map())
+  const optimisticPendingKeysRef = useRef<Map<keyof DeviceSettings, number>>(new Map())
   const activeSavesRef = useRef(0)
 
   // Menu sections visibility modal state
@@ -214,16 +336,48 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
   }, [])
 
+  const applyConfirmedUpdate = useCallback((entry: ConfirmedDeviceSettingsEntry) => {
+    if (!mountedRef.current) return
+    const sessionGen = sessionGenRef.current
+    if (typeof getAuthSessionGeneration === 'function' && getAuthSessionGeneration() !== sessionGen) {
+      return
+    }
+    if (entry.revision <= appliedConfirmedRevRef.current) return
+    appliedConfirmedRevRef.current = entry.revision
+    confirmedSettingsRef.current = entry.settings
+    const keysToSync = entry.changedKeys ?? CLIENT_SETTING_KEYS
+    setSettings(prev => {
+      if (!prev) return entry.settings
+      let changed = false
+      const next: DeviceSettings = { ...prev }
+      const syncKey = <K extends keyof DeviceSettings>(k: K) => {
+        if ((optimisticPendingKeysRef.current.get(k) || 0) > 0) return
+        if (next[k] !== entry.settings[k]) {
+          next[k] = entry.settings[k]
+          changed = true
+        }
+      }
+      for (const k of keysToSync) {
+        syncKey(k)
+      }
+      return changed ? next : prev
+    })
+  }, [])
+
   useEffect(() => {
     const loadGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+    sessionGenRef.current = loadGen
+    const loadStartRevision = deviceSettingsConfirmedRevision
     async function loadSettings() {
       try {
         const deviceInfo = await getDeviceInfo()
         if (!mountedRef.current) return
         if (typeof getAuthSessionGeneration === 'function' && getAuthSessionGeneration() !== loadGen) return
+        const seeded = seedConfirmedDeviceSettings(loadGen, deviceInfo.id, deviceInfo.settings, loadStartRevision)
+        appliedConfirmedRevRef.current = seeded.revision
+        confirmedSettingsRef.current = seeded.settings
         setDeviceId(deviceInfo.id)
-        confirmedSettingsRef.current = deviceInfo.settings
-        setSettings(deviceInfo.settings)
+        setSettings(seeded.settings)
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to load settings:', err)
       } finally {
@@ -232,6 +386,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
     loadSettings()
   }, [])
+
+  useEffect(() => {
+    if (deviceId === null) return
+    const sessionGen = sessionGenRef.current
+    const unsubscribe = subscribeConfirmedDeviceSettings(sessionGen, deviceId, applyConfirmedUpdate)
+    const latest = getConfirmedDeviceSettingsEntry(sessionGen, deviceId)
+    if (latest && latest.revision > appliedConfirmedRevRef.current) {
+      applyConfirmedUpdate(latest)
+    }
+    return unsubscribe
+  }, [deviceId, applyConfirmedUpdate])
 
   const saveSettingChange = useCallback((
     key: keyof DeviceSettings,
@@ -249,6 +414,18 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     )
     const seq = (settingSeqRef.current.get(key) || 0) + 1
     settingSeqRef.current.set(key, seq)
+    optimisticPendingKeysRef.current.set(key, (optimisticPendingKeysRef.current.get(key) || 0) + 1)
+    let optimisticReleased = false
+    const releaseOptimistic = () => {
+      if (optimisticReleased) return
+      optimisticReleased = true
+      const current = optimisticPendingKeysRef.current.get(key) || 0
+      if (current <= 1) {
+        optimisticPendingKeysRef.current.delete(key)
+      } else {
+        optimisticPendingKeysRef.current.set(key, current - 1)
+      }
+    }
     const applyField = (target: DeviceSettings): DeviceSettings => {
       if (options?.applyOptimistic) return options.applyOptimistic(target)
       return { ...target, [key]: value }
@@ -269,13 +446,20 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           ? runWithAuthSessionGeneration(capturedGen, invoke)
           : invoke())
         if (!isSameSession()) return false
-        if (confirmedSettingsRef.current) {
-          confirmedSettingsRef.current = applyField(confirmedSettingsRef.current)
+        const baseConfirmed = getConfirmedDeviceSettingsEntry(capturedGen, deviceId)?.settings ?? confirmedSettingsRef.current
+        const nextConfirmed = baseConfirmed ? applyField(baseConfirmed) : null
+        releaseOptimistic()
+        if (nextConfirmed) {
+          confirmedSettingsRef.current = nextConfirmed
+          const published = publishConfirmedDeviceSettings(capturedGen, deviceId, nextConfirmed, [key])
+          if (published && mountedRef.current) {
+            appliedConfirmedRevRef.current = published.revision
+          }
         }
         // Persist TU7000 HEVC user override strictly from the confirmed server HEVC/HDR
         // pair for this active session, independent of mounted UI and optimistic state (#35/#06).
         if ((key === 'supportHevc' || key === 'supportHdr') && typeof setHevcUserOverride === 'function') {
-          const confirmedPair = confirmedSettingsRef.current
+          const confirmedPair = nextConfirmed ?? confirmedSettingsRef.current
           const confirmedEnabled = confirmedPair
             ? Boolean(confirmedPair.supportHevc || confirmedPair.supportHdr)
             : Boolean(value)
@@ -283,7 +467,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         }
         if (!mountedRef.current) return true
         if (settingSeqRef.current.get(key) === seq) {
-          const confirmed = confirmedSettingsRef.current
+          const confirmed = nextConfirmed ?? confirmedSettingsRef.current
           if (confirmed) {
             setSettings(prev => (prev ? { ...prev, [key]: confirmed[key] } : prev))
           }
@@ -295,10 +479,16 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         return true
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to save setting:', err)
+        releaseOptimistic()
         if (!isSameSession()) return false
         if (!mountedRef.current) return false
+        const latestConfirmed = getConfirmedDeviceSettingsEntry(capturedGen, deviceId)
+        if (latestConfirmed) {
+          confirmedSettingsRef.current = latestConfirmed.settings
+          appliedConfirmedRevRef.current = Math.max(appliedConfirmedRevRef.current, latestConfirmed.revision)
+        }
         if (settingSeqRef.current.get(key) === seq) {
-          const confirmed = confirmedSettingsRef.current
+          const confirmed = latestConfirmed?.settings ?? confirmedSettingsRef.current
           if (confirmed) {
             setSettings(prev => (prev ? { ...prev, [key]: confirmed[key] } : prev))
           }
@@ -308,6 +498,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         }
         return false
       } finally {
+        releaseOptimistic()
         activeSavesRef.current = Math.max(0, activeSavesRef.current - 1)
         if (mountedRef.current && activeSavesRef.current === 0) {
           setSaving(false)
@@ -646,17 +837,8 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       const isSameSession = () => (
         typeof getAuthSessionGeneration !== 'function' || getAuthSessionGeneration() === capturedGen
       )
-      const clientKeys: Array<keyof DeviceSettings> = [
-        'support4k',
-        'supportHevc',
-        'supportHdr',
-        'supportSsl',
-        'mixedPlaylist',
-        'serverLocation',
-        'streamingType'
-      ]
       const presetSeqs = new Map<keyof DeviceSettings, number>()
-      for (const k of clientKeys) {
+      for (const k of CLIENT_SETTING_KEYS) {
         const nextSeq = (settingSeqRef.current.get(k) || 0) + 1
         settingSeqRef.current.set(k, nextSeq)
         presetSeqs.set(k, nextSeq)
@@ -677,6 +859,15 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           const deviceInfo = await getDeviceInfo()
           if (!isSameSession()) return
           confirmedSettingsRef.current = deviceInfo.settings
+          const published = publishConfirmedDeviceSettings(
+            capturedGen,
+            deviceInfo.id,
+            deviceInfo.settings,
+            CLIENT_SETTING_KEYS
+          )
+          if (published && mountedRef.current) {
+            appliedConfirmedRevRef.current = published.revision
+          }
           if (!mountedRef.current) return
           setDeviceId(deviceInfo.id)
           setSettings(prev => {
@@ -685,7 +876,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             const copyKey = <K extends keyof DeviceSettings>(k: K) => {
               next[k] = prev[k]
             }
-            for (const k of clientKeys) {
+            for (const k of CLIENT_SETTING_KEYS) {
               if (settingSeqRef.current.get(k) !== presetSeqs.get(k)) {
                 copyKey(k)
               }
@@ -697,7 +888,12 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         } catch (err) {
           if (import.meta.env.DEV) console.error('applyPreferredDeviceDefaults failed:', err)
           if (isSameSession() && mountedRef.current) {
-            const confirmed = confirmedSettingsRef.current
+            const latestConfirmed = getConfirmedDeviceSettingsEntry(capturedGen, targetDeviceId)
+            if (latestConfirmed) {
+              confirmedSettingsRef.current = latestConfirmed.settings
+              appliedConfirmedRevRef.current = Math.max(appliedConfirmedRevRef.current, latestConfirmed.revision)
+            }
+            const confirmed = latestConfirmed?.settings ?? confirmedSettingsRef.current
             if (confirmed) {
               setSettings(prev => {
                 if (!prev) return prev
@@ -709,7 +905,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
                     changed = true
                   }
                 }
-                for (const k of clientKeys) {
+                for (const k of CLIENT_SETTING_KEYS) {
                   if (settingSeqRef.current.get(k) === presetSeqs.get(k)) {
                     restoreKey(k)
                   }

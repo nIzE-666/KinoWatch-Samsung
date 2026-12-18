@@ -647,4 +647,197 @@ describe('Astra Wave 2 Round 2 Regressions (#1-#6)', () => {
     expect(deletePostCount).toBe(1)
     expect(document.querySelector('.error-state')).toBeNull()
   })
+
+  it('#7 R3 (#35): delayed 204 from unmounted SettingsScreen automatically updates remounted instance to confirmed 4K Support Off', async () => {
+    vi.spyOn(tizenPlatform, 'isTizen').mockReturnValue(false)
+    let serverSupport4k = 1
+    let resolveFirstPost!: (res: Response) => void
+    const postedSupport4k: number[] = []
+
+    global.fetch = vi.fn().mockImplementation((url: string | URL, init?: RequestInit) => {
+      const u = String(url)
+      if (u.includes('/v1/device/info')) {
+        return Promise.resolve(jsonResponse({
+          device: {
+            id: 77,
+            settings: {
+              support4k: { value: serverSupport4k },
+              supportHevc: { value: 1 },
+              supportHdr: { value: 1 },
+              supportSsl: { value: 1 },
+              mixedPlaylist: { value: 1 },
+              streamingType: { value: [{ id: 4, label: 'HLS4', selected: 1 }] },
+              serverLocation: { value: [{ id: 1, label: 'EU', selected: 1 }] }
+            }
+          }
+        }))
+      }
+      if (u.includes('/v1/device/77/settings')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, number>
+        if (body.support4k !== undefined) postedSupport4k.push(body.support4k)
+        return new Promise<Response>(resolve => {
+          resolveFirstPost = (res) => {
+            if (res.ok && body.support4k !== undefined) serverSupport4k = body.support4k
+            resolve(res)
+          }
+        })
+      }
+      return Promise.resolve(jsonResponse({ status: 200 }))
+    })
+
+    // Instance 1 disables 4K and unmounts while POST #1 is still in flight
+    const first = renderWithI18n(<SettingsScreen onNavigateToMenu={vi.fn()} isActive={true} />)
+    await waitFor(() => expect(screen.getByText('4K Support')).toBeDefined())
+    fireEvent.click(screen.getByText('4K Support').closest('.settings-item')!)
+    await waitFor(() => expect(postedSupport4k).toEqual([0]))
+    first.unmount()
+
+    // Instance 2 remounts in the same auth session and reads stale cached support4k=1 ("On")
+    renderWithI18n(<SettingsScreen onNavigateToMenu={vi.fn()} isActive={true} />)
+    await waitFor(() => expect(screen.getByText('4K Support')).toBeDefined())
+    const row4k = () => screen.getByText('4K Support').closest('.settings-item')!
+    expect(row4k().textContent).toContain('On')
+
+    // Confirm POST #1 with 204 -> Instance 2 MUST automatically flip to "Off" without reopening!
+    resolveFirstPost(new Response(null, { status: 204 }))
+    await waitFor(() => expect(row4k().textContent).toContain('Off'))
+    expect(postedSupport4k).toEqual([0])
+  })
+
+  it('#8 R3 (#35): remounted SettingsScreen with 204 -> 503 (delayed manual Off then failed Apply Recommended) rolls back to confirmed 4K Support Off', async () => {
+    vi.spyOn(tizenPlatform, 'isTizen').mockReturnValue(false)
+    let serverSupport4k = 1
+    let resolveFirstPost!: (res: Response) => void
+    let resolveSecondPost!: (res: Response) => void
+    const getSnapshots: number[] = []
+    const postedSupport4k: number[] = []
+
+    global.fetch = vi.fn().mockImplementation((url: string | URL, init?: RequestInit) => {
+      const u = String(url)
+      if (u.includes('/v1/device/info')) {
+        getSnapshots.push(serverSupport4k)
+        return Promise.resolve(jsonResponse({
+          device: {
+            id: 77,
+            settings: {
+              support4k: { value: serverSupport4k },
+              supportHevc: { value: 1 },
+              supportHdr: { value: 1 },
+              supportSsl: { value: 1 },
+              mixedPlaylist: { value: 1 },
+              streamingType: { value: [{ id: 4, label: 'HLS4', selected: 1 }] },
+              serverLocation: { value: [{ id: 1, label: 'EU', selected: 1 }] }
+            }
+          }
+        }))
+      }
+      if (u.includes('/v1/device/77/settings')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, number>
+        if (body.support4k !== undefined) postedSupport4k.push(body.support4k)
+        if (postedSupport4k.length === 1) {
+          return new Promise<Response>(resolve => {
+            resolveFirstPost = (res) => {
+              if (res.ok && body.support4k !== undefined) serverSupport4k = body.support4k
+              resolve(res)
+            }
+          })
+        }
+        return new Promise<Response>(resolve => {
+          resolveSecondPost = (res) => {
+            if (res.ok && body.support4k !== undefined) serverSupport4k = body.support4k
+            resolve(res)
+          }
+        })
+      }
+      return Promise.resolve(jsonResponse({ status: 200 }))
+    })
+
+    // Instance 1 disables 4K (POST #1 in flight) and unmounts
+    const first = renderWithI18n(<SettingsScreen onNavigateToMenu={vi.fn()} isActive={true} />)
+    await waitFor(() => expect(screen.getByText('4K Support')).toBeDefined())
+    fireEvent.click(screen.getByText('4K Support').closest('.settings-item')!)
+    await waitFor(() => expect(postedSupport4k).toEqual([0]))
+    first.unmount()
+
+    // Instance 2 remounts in the same auth session (cached On) and clicks Apply Recommended BEFORE POST #1 settles
+    renderWithI18n(<SettingsScreen onNavigateToMenu={vi.fn()} isActive={true} />)
+    await waitFor(() => expect(screen.getByText('Apply Recommended Device Settings')).toBeDefined())
+    const row4k = () => screen.getByText('4K Support').closest('.settings-item')!
+    expect(row4k().textContent).toContain('On')
+
+    fireEvent.click(screen.getByText('Apply Recommended Device Settings').closest('.settings-item')!)
+    expect(postedSupport4k).toEqual([0])
+
+    // Confirm POST #1 with 204 -> fresh GET sees support4k=0 -> POST #2 (support4k=1) dispatches
+    resolveFirstPost(new Response(null, { status: 204 }))
+    await waitFor(() => expect(postedSupport4k).toEqual([0, 1]))
+    expect(getSnapshots).toEqual([1, 0])
+
+    // Fail POST #2 with 503 -> MUST show save error alert AND keep confirmed "4K Support Off" (NOT stale "On")!
+    resolveSecondPost(new Response('Service Unavailable', { status: 503 }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeDefined()
+      expect(row4k().textContent).toContain('Off')
+    })
+  })
+
+  it('#9 R3 (#35/#02): delayed 204 from logged-out account A never bleeds confirmed state into account B SettingsScreen', async () => {
+    vi.spyOn(tizenPlatform, 'isTizen').mockReturnValue(false)
+    let resolveAccountAPost!: (res: Response) => void
+    const postedAuthHeaders: string[] = []
+
+    global.fetch = vi.fn().mockImplementation((url: string | URL, init?: RequestInit) => {
+      const u = String(url)
+      const headers = new Headers(init?.headers)
+      if (u.includes('/v1/device/info')) {
+        return Promise.resolve(jsonResponse({
+          device: {
+            id: 77,
+            settings: {
+              support4k: { value: 1 },
+              supportHevc: { value: 1 },
+              supportHdr: { value: 1 },
+              supportSsl: { value: 1 },
+              mixedPlaylist: { value: 1 },
+              streamingType: { value: [{ id: 4, label: 'HLS4', selected: 1 }] },
+              serverLocation: { value: [{ id: 1, label: 'EU', selected: 1 }] }
+            }
+          }
+        }))
+      }
+      if (u.includes('/v1/device/77/settings')) {
+        postedAuthHeaders.push(headers.get('Authorization') || '')
+        return new Promise<Response>(resolve => { resolveAccountAPost = resolve })
+      }
+      return Promise.resolve(jsonResponse({ status: 200 }))
+    })
+
+    // Account A disables 4K (POST delayed) and unmounts
+    const screenA = renderWithI18n(<SettingsScreen onNavigateToMenu={vi.fn()} isActive={true} />)
+    await waitFor(() => expect(screen.getByText('4K Support')).toBeDefined())
+    fireEvent.click(screen.getByText('4K Support').closest('.settings-item')!)
+    await waitFor(() => expect(postedAuthHeaders).toEqual(['Bearer token-r2']))
+    screenA.unmount()
+
+    // Logout Account A and sign in as Account B
+    cancelPendingMarkTime()
+    clearTokens()
+    invalidateCache()
+    saveTokens({
+      access: 'token-account-b',
+      refresh: 'refresh-account-b',
+      expiresAt: Date.now() + 3_600_000
+    }, { newSession: true })
+
+    // Account B opens SettingsScreen on device 77 with 4K Support On
+    renderWithI18n(<SettingsScreen onNavigateToMenu={vi.fn()} isActive={true} />)
+    await waitFor(() => expect(screen.getByText('4K Support')).toBeDefined())
+    const row4k = () => screen.getByText('4K Support').closest('.settings-item')!
+    expect(row4k().textContent).toContain('On')
+
+    // Account A's delayed POST finally resolves 204 -> Account B MUST remain untouched ("On")!
+    resolveAccountAPost(new Response(null, { status: 204 }))
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(row4k().textContent).toContain('On')
+  })
 })
