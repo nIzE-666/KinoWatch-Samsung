@@ -46,6 +46,11 @@ interface PlayOptions {
 interface ItemScreenProps {
   itemId: number
   preview?: MovieItem | null
+  refreshedItem?: {
+    nonce: number
+    item: ItemDetailsType
+    notice?: string
+  } | null
   onBack: () => void
   onPlay: (itemId: number, season?: number, episode?: number, options?: PlayOptions) => void
   onPlayTrailer: (url: string, title: string, options?: { files?: VideoFile[]; streamingType?: string }) => void
@@ -127,6 +132,7 @@ interface ItemScreenState {
 type ItemScreenAction =
   | { type: 'LOAD_START' }
   | { type: 'LOAD_SUCCESS'; item: ItemDetailsType; focusArea: FocusArea; selectedQuality: string | null; selectedVideoNumber: number }
+  | { type: 'REFRESH_ITEM'; item: ItemDetailsType; preferredQuality: string }
   | { type: 'UPDATE_MEDIA'; itemId: number; mediaId: number | string; files: VideoFile[]; subtitles: Subtitle[]; preferredQuality: string }
   | { type: 'LOAD_ERROR'; error: string }
   | { type: 'SET_SIMILAR_ITEMS'; items: MovieItem[] }
@@ -244,6 +250,45 @@ function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): It
         selectedQuality: action.selectedQuality,
         selectedVideoNumber: action.selectedVideoNumber
       }
+    case 'REFRESH_ITEM': {
+      const prevVideosById = new Map<number | string, NonNullable<ItemDetailsType['videos']>[number]>()
+      if (state.item?.id === action.item.id && state.item.videos?.length) {
+        for (const v of state.item.videos) {
+          if (v.id !== undefined) prevVideosById.set(v.id, v)
+        }
+      }
+      const mergedVideos = action.item.videos?.map(v => {
+        const prev = v.id !== undefined ? prevVideosById.get(v.id) : undefined
+        if (!prev) return v
+        return {
+          ...v,
+          files: (v.files?.length ?? 0) > 0 ? v.files : prev.files,
+          subtitles: (v.subtitles?.length ?? 0) > 0 ? v.subtitles : prev.subtitles
+        }
+      })
+      const mergedItem: ItemDetailsType = mergedVideos
+        ? { ...action.item, videos: mergedVideos }
+        : action.item
+      const hasSeries = Boolean(mergedItem.seasons && mergedItem.seasons.length > 0)
+      const defaultVideo = hasSeries ? undefined : (pickDefaultVideo(mergedItem.videos) || mergedItem.videos?.[0])
+      const available = getAvailableQualities(defaultVideo?.files)
+      let nextQuality: string | null = null
+      if (action.preferredQuality !== 'auto' && available.includes(action.preferredQuality)) {
+        nextQuality = action.preferredQuality
+      } else if (available.length > 0) {
+        nextQuality = available[0]
+      }
+      return {
+        ...state,
+        loading: false,
+        error: null,
+        item: mergedItem,
+        focusArea: 'play',
+        selectedVideoNumber: defaultVideo?.number || 1,
+        selectedQuality: nextQuality,
+        dropdownFocusIndex: 0
+      }
+    }
     case 'UPDATE_MEDIA': {
       if (!state.item || state.item.id !== action.itemId) return state
       const { item: nextItem, patchedFiles } = patchItemMediaById(
@@ -337,7 +382,7 @@ function itemScreenReducer(state: ItemScreenState, action: ItemScreenAction): It
   }
 }
 
-export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrailer, onSelectSeries, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, onNavigateToMenu, isActive }: ItemScreenProps) {
+export function ItemScreen({ itemId, preview = null, refreshedItem = null, onBack, onPlay, onPlayTrailer, onSelectSeries, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, onNavigateToMenu, isActive }: ItemScreenProps) {
   const { t, language } = useI18n()
   const [state, dispatch] = useReducer(itemScreenReducer, initialState)
   const { item, loading, error, focusArea, selectedQuality, selectedVideoNumber, dropdownFocusIndex, similarItems, similarFocusIndex, metaFocusIndex, watchlistLoading, showFolderDialog, folderDialogError, folders, itemFolderIds, folderFocusIndex, isWatching, watchingToggleLoading, detailsExpanded } = state
@@ -362,6 +407,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const lastRandomEpisodeRef = useRef<EpisodeNavigationTarget | null>(null)
   const commentsRequestSeqRef = useRef(0)
   const loadSeqRef = useRef(0)
+  const lastAppliedRefreshNonceRef = useRef(0)
   const actionGenRef = useRef(0)
   const folderDialogOpenGenRef = useRef(0)
   const activeItemIdRef = useRef(itemId)
@@ -555,6 +601,21 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       try { abortController?.abort() } catch { /* ignore */ }
     }
   }, [itemId, loadRetryToken, t.errorLoading])
+
+  useEffect(() => {
+    if (!refreshedItem || refreshedItem.nonce === lastAppliedRefreshNonceRef.current) return
+    if (refreshedItem.item.id !== itemId) return
+    lastAppliedRefreshNonceRef.current = refreshedItem.nonce
+    const { defaultQuality } = getLocalSettings()
+    dispatch({
+      type: 'REFRESH_ITEM',
+      item: refreshedItem.item,
+      preferredQuality: defaultQuality
+    })
+    if (refreshedItem.notice) {
+      showFeedback(refreshedItem.notice)
+    }
+  }, [refreshedItem, itemId, showFeedback])
 
   const continueAction = useMemo(
     () => (item?.seasons?.length ? getContinueAction(item.seasons) : null),

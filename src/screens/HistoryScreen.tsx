@@ -696,12 +696,14 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
 
   const showFullHubError = viewMode === 'hub' && Boolean(hubError) && hubItems.length === 0 && !loading
   const showFullListError = viewMode !== 'hub' && Boolean(listError) && listItems.length === 0 && !loading
+  const showEmptyRecoveryError = viewMode !== 'hub' && Boolean(loadMoreError) && listItems.length === 0 && !loading && !loadingMore
+  const showEmptyRecoveryLoading = viewMode !== 'hub' && listItems.length === 0 && !loading && loadingMore
 
   useKeyboardNavigation(
     clearTarget
       ? clearDialogHandlers
-      : (loading ? loadingHandlers : (viewMode === 'hub' ? hubHandlers : listHandlers)),
-    isActive && !showFullHubError && !showFullListError
+      : ((loading || showEmptyRecoveryLoading) ? loadingHandlers : (viewMode === 'hub' ? hubHandlers : listHandlers)),
+    isActive && !showFullHubError && !showFullListError && !showEmptyRecoveryError
   )
 
   useEffect(() => {
@@ -825,19 +827,38 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   ) : null
 
   if (viewMode !== 'hub') {
-    if (showFullListError) {
+    if (showFullListError || showEmptyRecoveryError) {
       return (
         <div class="category-screen" ref={containerRef}>
           <h1 class="category-title">
             {t.menuHistory} · {viewMode === 'series' ? t.categorySeries : t.categoryMovies}
           </h1>
           <ErrorState
-            message={listError || t.errorLoading}
-            onRetry={() => { void openFullList(viewMode) }}
+            message={(showFullListError ? listError : loadMoreError) || t.errorLoading}
+            onRetry={() => {
+              if (showFullListError) {
+                void openFullList(viewMode)
+              } else {
+                void loadMoreList()
+              }
+            }}
             onBack={backToHub}
             onNavigateToMenu={onNavigateToMenu}
             isActive={isActive}
           />
+          {clearDialog}
+        </div>
+      )
+    }
+
+    if (showEmptyRecoveryLoading) {
+      return (
+        <div class="category-screen" ref={containerRef}>
+          <h1 class="category-title">
+            {t.menuHistory} · {viewMode === 'series' ? t.categorySeries : t.categoryMovies}
+          </h1>
+          <LoadingState />
+          {clearDialog}
         </div>
       )
     }

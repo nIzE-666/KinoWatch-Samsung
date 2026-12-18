@@ -72,6 +72,7 @@ export interface Translations {
   episodes: string
   videoVersion: string
   videoVersions: string
+  versionUnavailableNotice: string
   previousEpisode: string
   nextEpisode: string
   toggleWatchedHint: string
@@ -433,6 +434,7 @@ const en: Translations = {
   episodes: 'Episodes',
   videoVersion: 'Version',
   videoVersions: 'Versions',
+  versionUnavailableNotice: 'Selected version is no longer available. Please confirm playback.',
   previousEpisode: 'Previous',
   nextEpisode: 'Next',
   toggleWatchedHint: 'Green — mark watched / unwatched',
@@ -771,6 +773,7 @@ const ru: Translations = {
   episodes: 'Серии',
   videoVersion: 'Версия',
   videoVersions: 'Версии',
+  versionUnavailableNotice: 'Выбранная версия больше недоступна. Подтвердите запуск доступной версии.',
   previousEpisode: 'Предыдущая',
   nextEpisode: 'Следующая',
   toggleWatchedHint: 'Зелёная — отметить просмотренным',
@@ -1109,6 +1112,7 @@ const de: Translations = {
   episodes: 'Folgen',
   videoVersion: 'Fassung',
   videoVersions: 'Fassungen',
+  versionUnavailableNotice: 'Die ausgewählte Fassung ist nicht mehr verfügbar. Bitte Wiedergabe bestätigen.',
   previousEpisode: 'Vorherige',
   nextEpisode: 'Nächste',
   toggleWatchedHint: 'Grün — gesehen / ungesehen',
@@ -1447,6 +1451,7 @@ const uk: Translations = {
   episodes: 'Серії',
   videoVersion: 'Версія',
   videoVersions: 'Версії',
+  versionUnavailableNotice: 'Вибрана версія більше недоступна. Підтвердьте запуск доступної версії.',
   previousEpisode: 'Попередня',
   nextEpisode: 'Наступна',
   toggleWatchedHint: 'Зелена — позначити переглянутим',

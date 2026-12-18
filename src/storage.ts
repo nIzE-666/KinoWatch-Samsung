@@ -874,6 +874,44 @@ export function clearPlaybackProgressForItem(itemId: number): void {
   if (changed) writePlaybackProgressMap(map)
 }
 
+/**
+ * Granular per-key progress deletion for a reset scope (video, season, or whole item),
+ * optionally preserving specific keys written strictly after the reset began (#30/#31).
+ */
+export function clearPlaybackProgressByScope(
+  scope: { itemId: number; season?: number; video?: number },
+  options?: { preserveKeys?: ReadonlySet<string> }
+): void {
+  if (scope.itemId <= 0) return
+  const preserveKeys = options?.preserveKeys
+  const map = readPlaybackProgressMap()
+  let changed = false
+  if (scope.video !== undefined) {
+    const key = playbackProgressKey(scope.itemId, scope.video, scope.season)
+    if (key in map && !preserveKeys?.has(key)) {
+      delete map[key]
+      changed = true
+    }
+  } else if (scope.season !== undefined) {
+    const prefix = `${scope.itemId}:${scope.season}:`
+    for (const key of Object.keys(map)) {
+      if (key.startsWith(prefix) && !preserveKeys?.has(key)) {
+        delete map[key]
+        changed = true
+      }
+    }
+  } else {
+    const prefix = `${scope.itemId}:`
+    for (const key of Object.keys(map)) {
+      if (key.startsWith(prefix) && !preserveKeys?.has(key)) {
+        delete map[key]
+        changed = true
+      }
+    }
+  }
+  if (changed) writePlaybackProgressMap(map)
+}
+
 export function clearAllPlaybackProgress(): void {
   removeStorage(PLAYBACK_PROGRESS_KEY)
 }

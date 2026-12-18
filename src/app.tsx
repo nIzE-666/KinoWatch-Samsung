@@ -23,7 +23,7 @@ import { getVisibleMenuCount, getMenuIdByIndex, getMenuIndexById } from './compo
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
 import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getLocalSettings, saveLocalSettings, revokeTrustedCustomApiOrigin, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, getLocalPlaybackProgressEntry, hasDurablePendingMarkTime, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
-import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, flushPendingMarkTime, getCurrentAuthOwnerTag, getCachedDeviceInfo, resetApiBaseState, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, flushPendingMarkTime, getCurrentAuthOwnerTag, getCachedDeviceInfo, resetApiBaseState, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel, type ItemDetails } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
 import { launchNativePlayer, getStreamUrl, getStreamUrlWithType, withHlsAudioIndex, getAvailableQualities } from './webos/player'
@@ -88,6 +88,11 @@ interface AppState {
   selectedMenuId: string
   itemId: number | null
   itemPreview: MovieItem | null
+  refreshedItem: {
+    nonce: number
+    item: ItemDetails
+    notice?: string
+  } | null
   seriesId: number | null
   focusArea: FocusArea
   menuFocusIndex: number
@@ -223,6 +228,7 @@ export function App() {
       selectedMenuId: 'home',
       itemId: null,
       itemPreview: null,
+      refreshedItem: null,
       seriesId: null,
       focusArea: 'content',
       menuFocusIndex: 0,
@@ -266,6 +272,7 @@ export function App() {
   const playCancelRef = useRef<(() => void) | null>(null)
   const selectedQualityRef = useRef<string | undefined>(undefined)
   const lastMarkTimeRef = useRef<{ promise: Promise<void>; generation: number; itemId: number } | null>(null)
+  const itemRefreshNonceRef = useRef(0)
 
   const checkAndRefreshToken = useCallback(async () => {
     setInitializing(true)
@@ -396,6 +403,7 @@ export function App() {
       selectedMenuId: 'home',
       itemId: null,
       itemPreview: null,
+      refreshedItem: null,
       seriesId: null,
       focusArea: 'content',
       menuFocusIndex: 0,
@@ -419,19 +427,19 @@ export function App() {
   }, [handleLogout])
 
   const handleSelectItem = useCallback((itemId: number, preview?: MovieItem) => {
-    setState(prev => ({ ...prev, itemId, itemPreview: preview ?? null }))
+    setState(prev => ({ ...prev, itemId, itemPreview: preview ?? null, refreshedItem: null }))
   }, [])
 
   const handleBackFromItem = useCallback(() => {
-    setState(prev => ({ ...prev, itemId: null, seriesId: null, itemPreview: null }))
+    setState(prev => ({ ...prev, itemId: null, seriesId: null, itemPreview: null, refreshedItem: null }))
   }, [])
 
   const handleSelectSeries = useCallback((seriesId: number) => {
-    setState(prev => ({ ...prev, seriesId, itemId: null, itemPreview: null }))
+    setState(prev => ({ ...prev, seriesId, itemId: null, itemPreview: null, refreshedItem: null }))
   }, [])
 
   const handleBackFromSeries = useCallback(() => {
-    setState(prev => ({ ...prev, itemId: prev.seriesId, seriesId: null, itemPreview: null }))
+    setState(prev => ({ ...prev, itemId: prev.seriesId, seriesId: null, itemPreview: null, refreshedItem: null }))
   }, [])
 
   const handleFocusChange = useCallback((screenId: string, row: number, col: number) => {
@@ -446,6 +454,7 @@ export function App() {
       focusArea: 'content',
       itemId: null,
       itemPreview: null,
+      refreshedItem: null,
       seriesId: null,
       // Drop search/category filters when leaving that section via the menu.
       searchState: menuId === 'search' ? prev.searchState : null,
@@ -463,6 +472,7 @@ export function App() {
       ...prev,
       itemId: null,
       itemPreview: null,
+      refreshedItem: null,
       seriesId: null,
       selectedMenuId: categoryId,
       menuFocusIndex: getMenuIndexById(categoryId),
@@ -512,6 +522,7 @@ export function App() {
         navHistory: shouldPush ? [...prev.navHistory, entry] : prev.navHistory,
         itemId: null,
         itemPreview: null,
+        refreshedItem: null,
         seriesId: null,
         selectedMenuId: 'search',
         menuFocusIndex: getMenuIndexById('search'),
@@ -542,6 +553,7 @@ export function App() {
           focusArea: 'content',
           itemId: null,
           itemPreview: null,
+          refreshedItem: null,
           seriesId: null,
           searchState: null,
           navHistory: [],
@@ -558,6 +570,7 @@ export function App() {
         menuFocusIndex: getMenuIndexById(target.selectedMenuId),
         itemId: target.itemId,
         itemPreview: target.itemPreview,
+        refreshedItem: null,
         seriesId: null,
         searchState: target.searchState,
         // Remount search when restoring a previous query from the stack.
@@ -844,11 +857,18 @@ export function App() {
             ? findExactVideoByNumber(item.videos, requestedVideo)
             : findVideoByNumber(item.videos, undefined)
           if (requestedVideo !== undefined && !video) {
-            // Explicit selected movie version no longer exists after refresh: return to ItemScreen
-            // for re-selection instead of silently playing version 1 with version 1's progress (#29).
+            // Explicit selected movie version no longer exists after refresh: update the
+            // mounted ItemScreen with the fresh item so obsolete version selection resets
+            // and the user can explicitly confirm playback of an available version (#29).
+            const nextNonce = ++itemRefreshNonceRef.current
             setState(prev => ({
               ...prev,
               itemId,
+              refreshedItem: {
+                nonce: nextNonce,
+                item,
+                notice: tRef.current.versionUnavailableNotice
+              },
               player: null,
               playerPreparing: false,
               playbackError: null
@@ -971,6 +991,7 @@ export function App() {
 
           setState(prev => ({
             ...prev,
+            refreshedItem: null,
             playerPreparing: false,
             playbackError: null,
             player: {
@@ -999,6 +1020,7 @@ export function App() {
           }))
           settle(true)
         } else {
+          setState(prev => (prev.refreshedItem ? { ...prev, refreshedItem: null } : prev))
           await launchNativePlayer({
             fullPath: streamUrl,
             fileName: title,
@@ -1492,6 +1514,7 @@ export function App() {
             key={state.itemId}
             itemId={state.itemId}
             preview={state.itemPreview}
+            refreshedItem={state.refreshedItem}
             onBack={handleBackFromItem}
             onPlay={handlePlay}
             onPlayTrailer={handlePlayTrailer}

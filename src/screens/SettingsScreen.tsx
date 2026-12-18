@@ -97,6 +97,38 @@ const ALL_SETTINGS: SettingItem[] = [
 
 const PROTECTED_MENU_SET = new Set(['home', 'settings', 'user'])
 
+/**
+ * Module-scoped serialized write queue keyed by `${authSessionGeneration}:${deviceId}`.
+ * Survives SettingsScreen unmount/remount within the same auth session so a manual
+ * setting POST and a subsequent "Apply recommended settings" preset never race (#35),
+ * while pruning queues from previous auth sessions on logout/account switch (#02).
+ */
+const deviceSettingsSessionQueues = new Map<string, Promise<void>>()
+
+function enqueueDeviceSettingsWrite<T>(
+  generation: number,
+  deviceId: number,
+  task: () => Promise<T>
+): Promise<T> {
+  const genPrefix = `${generation}:`
+  for (const key of Array.from(deviceSettingsSessionQueues.keys())) {
+    if (!key.startsWith(genPrefix)) {
+      deviceSettingsSessionQueues.delete(key)
+    }
+  }
+  const queueKey = `${generation}:${deviceId}`
+  const prev = deviceSettingsSessionQueues.get(queueKey) ?? Promise.resolve()
+  const next = prev.catch(() => {}).then(task)
+  const tail = next.then(() => undefined, () => undefined)
+  deviceSettingsSessionQueues.set(queueKey, tail)
+  void tail.finally(() => {
+    if (deviceSettingsSessionQueues.get(queueKey) === tail) {
+      deviceSettingsSessionQueues.delete(queueKey)
+    }
+  })
+  return next
+}
+
 function normalizeHiddenMenuList(items?: ReadonlyArray<string> | null): string[] {
   if (typeof sanitizeHiddenMenuItems === 'function') {
     return sanitizeHiddenMenuItems(items)
@@ -131,7 +163,6 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [statusIsError, setStatusIsError] = useState(false)
   const mountedRef = useRef(true)
   const confirmedSettingsRef = useRef<DeviceSettings | null>(null)
-  const deviceSettingsQueueRef = useRef<Promise<void>>(Promise.resolve())
   const settingSeqRef = useRef<Map<string, number>>(new Map())
   const activeSavesRef = useRef(0)
 
@@ -228,7 +259,6 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     activeSavesRef.current += 1
     setSaving(true)
 
-    const prevQueue = deviceSettingsQueueRef.current
     const run = async (): Promise<boolean> => {
       try {
         // Verify active session BEFORE dispatching so queued writes from a logged-out
@@ -285,9 +315,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       }
     }
 
-    const nextPromise = prevQueue.catch(() => {}).then(run)
-    deviceSettingsQueueRef.current = nextPromise.then(() => undefined)
-    return nextPromise
+    return enqueueDeviceSettingsWrite(capturedGen, deviceId, run)
   }, [deviceId, t.settingsSaveFailed])
 
   const servers = settings?.serverLocation || []
@@ -627,14 +655,17 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         'serverLocation',
         'streamingType'
       ]
+      const presetSeqs = new Map<keyof DeviceSettings, number>()
       for (const k of clientKeys) {
-        settingSeqRef.current.set(k, (settingSeqRef.current.get(k) || 0) + 1)
+        const nextSeq = (settingSeqRef.current.get(k) || 0) + 1
+        settingSeqRef.current.set(k, nextSeq)
+        presetSeqs.set(k, nextSeq)
       }
       activeSavesRef.current += 1
       setSaving(true)
       setStatusMessage(null)
       setStatusIsError(false)
-      const prevQueue = deviceSettingsQueueRef.current
+      const targetDeviceId = deviceId ?? 0
       const runRecommended = async () => {
         try {
           if (!isSameSession()) return
@@ -648,12 +679,44 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           confirmedSettingsRef.current = deviceInfo.settings
           if (!mountedRef.current) return
           setDeviceId(deviceInfo.id)
-          setSettings(deviceInfo.settings)
+          setSettings(prev => {
+            if (!prev) return deviceInfo.settings
+            const next: DeviceSettings = { ...deviceInfo.settings }
+            const copyKey = <K extends keyof DeviceSettings>(k: K) => {
+              next[k] = prev[k]
+            }
+            for (const k of clientKeys) {
+              if (settingSeqRef.current.get(k) !== presetSeqs.get(k)) {
+                copyKey(k)
+              }
+            }
+            return next
+          })
           setStatusIsError(false)
           setStatusMessage(t.recommendedSettingsApplied)
         } catch (err) {
           if (import.meta.env.DEV) console.error('applyPreferredDeviceDefaults failed:', err)
           if (isSameSession() && mountedRef.current) {
+            const confirmed = confirmedSettingsRef.current
+            if (confirmed) {
+              setSettings(prev => {
+                if (!prev) return prev
+                let changed = false
+                const next: DeviceSettings = { ...prev }
+                const restoreKey = <K extends keyof DeviceSettings>(k: K) => {
+                  if (next[k] !== confirmed[k]) {
+                    next[k] = confirmed[k]
+                    changed = true
+                  }
+                }
+                for (const k of clientKeys) {
+                  if (settingSeqRef.current.get(k) === presetSeqs.get(k)) {
+                    restoreKey(k)
+                  }
+                }
+                return changed ? next : prev
+              })
+            }
             setStatusIsError(true)
             setStatusMessage(t.settingsSaveFailed)
           }
@@ -664,7 +727,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           }
         }
       }
-      deviceSettingsQueueRef.current = prevQueue.catch(() => {}).then(runRecommended)
+      void enqueueDeviceSettingsWrite(capturedGen, targetDeviceId, runRecommended)
       return
     }
     if (item.type === 'toggle' && item.id === 'preferAc3') {
@@ -725,7 +788,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setSelectFocusIndex(Math.max(0, selectedIdx))
       setExpandedSelect('language')
     }
-  }, [settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied, t.settingsSaveFailed])
+  }, [deviceId, settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied, t.settingsSaveFailed])
 
   const handleActivateItem = useCallback(() => {
     const currentItem = columns[focusedCol]?.[focusedRow]
