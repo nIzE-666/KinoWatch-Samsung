@@ -1,6 +1,30 @@
 # Pure Tizen SDK / SDB output validation helpers (#77).
-# Checked line-by-line: explicit failure patterns are always rejected BEFORE
-# looking for exact positive confirmation for the target serial or app ID.
+# Checked line-by-line: explicit failure patterns, negations, and prefixed errors
+# are always rejected BEFORE looking for exact, target-bound positive confirmation.
+
+$script:CommonFailurePatterns = @(
+    '(?i)\b(?:disconnected|unsuccessful|failed|failure|offline)\b',
+    '(?i)\bnot\s+(?:successfully\s+)?(?:connected|installed|launched|found|ready)\b',
+    '(?i)\b(?:cannot|unable\s+to|failed\s+to)\s+(?:connect|install|launch|run|find)\b',
+    '(?i)\b(?:connection\s+refused|timed?\s*out|no\s+target|no\s+device|device\s+not\s+found)\b',
+    '(?i)(?:^|[:\s])Error(?:\s+code)?\s*:',
+    '(?i)\bFAIL\b',
+    '(?i)val\[fail\]'
+)
+
+function Test-HasTizenFailureLine {
+    param([string[]]$Lines)
+    foreach ($rawLine in $Lines) {
+        $line = $rawLine.Trim()
+        if (-not $line) { continue }
+        foreach ($pattern in $script:CommonFailurePatterns) {
+            if ($line -match $pattern) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
 
 function Test-TizenSdbConnectOutput {
     param(
@@ -13,24 +37,21 @@ function Test-TizenSdbConnectOutput {
         return $false
     }
 
-    $escapedSerial = [regex]::Escape($Serial.Trim())
+    $targetSerial = $Serial.Trim()
     $lines = $Output -split "`r?`n"
 
-    foreach ($rawLine in $lines) {
-        $line = $rawLine.Trim()
-        if (-not $line) { continue }
-        if ($line -match '(?i)\b(disconnected|unsuccessful|failed|offline)\b' -or
-            $line -match '(?i)\b(cannot\s+connect|unable\s+to\s+connect|connection\s+refused|timed?\s*out)\b' -or
-            $line -match '(?i)^\s*(Error:|Error code:|FAIL\b)') {
-            return $false
-        }
+    if (Test-HasTizenFailureLine -Lines $lines) {
+        return $false
     }
 
     foreach ($rawLine in $lines) {
         $line = $rawLine.Trim()
         if (-not $line) { continue }
-        if ($line -match "(?i)^(?:already\s+connected|connected)\s+to\s+$escapedSerial(?:\s|$|[.,;:])") {
-            return $true
+        if ($line -match '(?i)^(?:already\s+connected|connected)\s+to\s+([^\s,;]+)(?:\s|$|[.,;:])') {
+            $foundSerial = $Matches[1].Trim()
+            if ($foundSerial -ceq $targetSerial) {
+                return $true
+            }
         }
     }
 
@@ -48,52 +69,82 @@ function Test-TizenInstallOutput {
         return $false
     }
 
-    $escapedAppId = [regex]::Escape($AppId.Trim())
-    $pkgId = ($AppId.Trim() -split '\.')[0]
-    $escapedPkgId = [regex]::Escape($pkgId)
+    $targetAppId = $AppId.Trim()
+    $targetPkgId = ($targetAppId -split '\.')[0]
     $lines = $Output -split "`r?`n"
 
-    $sawExplicitAppId = $false
-    $sawOtherAppId = $false
-    $sawPositiveInstall = $false
-
-    foreach ($rawLine in $lines) {
-        $line = $rawLine.Trim()
-        if (-not $line) { continue }
-        if ($line -match '(?i)\b(unsuccessful|disconnected|failed)\b' -or
-            $line -match '(?i)\b(cannot\s+install|no\s+target|not\s+installed)\b' -or
-            $line -match '(?i)^\s*(Error:|Error code:|FAIL\b)' -or
-            $line -match '(?i)\bFAIL\b') {
-            return $false
-        }
-    }
-
-    foreach ($rawLine in $lines) {
-        $line = $rawLine.Trim()
-        if (-not $line) { continue }
-        if ($line -match '(?i)Installed\s+the\s+package:\s*Id\(([^)]+)\)') {
-            $foundId = $Matches[1].Trim()
-            if ($foundId -eq $AppId.Trim() -or $foundId -eq $pkgId) {
-                $sawExplicitAppId = $true
-                $sawPositiveInstall = $true
-            } else {
-                $sawOtherAppId = $true
-            }
-        } elseif ($line -match "(?i)\b$escapedAppId\b" -or $line -match "(?i)\bpackage\s*\[?$escapedPkgId\]?\b") {
-            $sawExplicitAppId = $true
-        }
-
-        if ($line -match '(?i)\bsuccessfully\s+installed\b' -or
-            $line -match '(?i)key\[end\]\s+val\[ok\]') {
-            $sawPositiveInstall = $true
-        }
-    }
-
-    if ($sawOtherAppId) {
+    if (Test-HasTizenFailureLine -Lines $lines) {
         return $false
     }
 
-    return ($sawPositiveInstall -and $sawExplicitAppId)
+    $confirmed = $false
+    $pkgcmdTargetStarted = $false
+    $pkgcmdEndOk = $false
+
+    foreach ($rawLine in $lines) {
+        $line = $rawLine.Trim()
+        if (-not $line) { continue }
+
+        # Format 1: `Installed the package: Id(KinoWatch1.App)` (or package Id)
+        if ($line -match '(?i)Installed\s+the\s+package:\s*Id\(([^)]+)\)') {
+            $foundId = $Matches[1].Trim()
+            if ($foundId -ceq $targetAppId -or $foundId -ceq $targetPkgId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
+        }
+
+        # Format 2: pkgcmd output `package [KinoWatch1] ... key[end] val[ok]`
+        if ($line -match '(?i)\bpackage\s+\[([^\]]+)\]') {
+            $foundPkg = $Matches[1].Trim()
+            if ($foundPkg -cne $targetPkgId -and $foundPkg -cne $targetAppId) {
+                return $false
+            }
+            $pkgcmdTargetStarted = $true
+            if ($line -match '(?i)key\[end\]\s+val\[ok\]') {
+                $confirmed = $true
+                $pkgcmdEndOk = $true
+            }
+            continue
+        }
+
+        if ($line -match '(?i)key\[end\]\s+val\[ok\]') {
+            $pkgcmdEndOk = $true
+            continue
+        }
+
+        # Format 3: target-bound `<id> successfully installed` or `successfully installed <id>`
+        # Ignore generic summary phrasing like `Tizen application is successfully installed.`
+        if ($line -match '(?i)(?:^|[\s(\[''"])([A-Za-z0-9_.-]+)[''"\])]?\s+(?:is\s+|was\s+)?successfully\s+installed(?=$|[\s,.!)\]])') {
+            $found = $Matches[1].Trim()
+            if ($found -in @('application', 'package', 'widget', 'app')) {
+                continue
+            }
+            if ($found -ceq $targetAppId -or $found -ceq $targetPkgId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
+        }
+
+        if ($line -match '(?i)\bsuccessfully\s+installed\s+(?:the\s+(?:package|application)\s+)?[''"]?([A-Za-z0-9_.-]+)[''"]?(?=$|[\s,.!)\]])') {
+            $found = $Matches[1].Trim()
+            if ($found -ceq $targetAppId -or $found -ceq $targetPkgId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
+        }
+    }
+
+    if ($confirmed) {
+        return $true
+    }
+    return ($pkgcmdTargetStarted -and $pkgcmdEndOk)
 }
 
 function Test-TizenRunOutput {
@@ -107,29 +158,137 @@ function Test-TizenRunOutput {
         return $false
     }
 
-    $escapedAppId = [regex]::Escape($AppId.Trim())
+    $targetAppId = $AppId.Trim()
     $lines = $Output -split "`r?`n"
 
-    foreach ($rawLine in $lines) {
-        $line = $rawLine.Trim()
-        if (-not $line) { continue }
-        if ($line -match '(?i)\b(unsuccessful|disconnected|failed)\b' -or
-            $line -match '(?i)\b(cannot\s+launch|not\s+found|not\s+installed)\b' -or
-            $line -match '(?i)^\s*(Error:|Error code:|FAIL\b)' -or
-            $line -match '(?i)\bFAIL\b') {
-            return $false
-        }
+    if (Test-HasTizenFailureLine -Lines $lines) {
+        return $false
     }
+
+    $confirmed = $false
 
     foreach ($rawLine in $lines) {
         $line = $rawLine.Trim()
         if (-not $line) { continue }
-        if ($line -match "(?i)\bsuccessfully\s+launched\b" -or
-            $line -match "(?i)\blaunched\s+the\s+application\b.*$escapedAppId" -or
-            $line -match "(?i)$escapedAppId.*\bsuccessfully\s+launched\b") {
-            return $true
+
+        # Format 1: `Launched the application KinoWatch1.App` / `Launched the application: KinoWatch1.App`
+        if ($line -match '(?i)\blaunched\s+the\s+application(?:\s+with\s+id)?\s*[:=]?\s*[''"]?([A-Za-z0-9_.-]+)[''"]?(?=$|[\s,.!)\]])') {
+            $found = $Matches[1].Trim()
+            if ($found -ceq $targetAppId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
+        }
+
+        # Format 2: `... app_id[KinoWatch1.App] ... successfully launched` or `Application KinoWatch1.App is successfully launched`
+        if ($line -match '(?i)\b(?:app(?:_id|lication)?\s*[\[:=\s]\s*)[''"]?([A-Za-z0-9_.-]+)[''"]?[\]\s].*\bsuccessfully\s+launched(?=$|[\s,.!)\]])') {
+            $found = $Matches[1].Trim()
+            if ($found -in @('is', 'was', 'has', 'been', 'will')) {
+                continue
+            }
+            if ($found -ceq $targetAppId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
+        }
+
+        # Format 3: `KinoWatch1.App successfully launched` / `KinoWatch1.App is successfully launched`
+        # Generic `application is successfully launched` alone never confirms without target AppId.
+        if ($line -match '(?i)(?:^|[\s(\[''"])([A-Za-z0-9_.-]+)[''"\])]?\s+(?:is\s+|was\s+)?successfully\s+launched(?=$|[\s,.!)\]])') {
+            $found = $Matches[1].Trim()
+            if ($found -in @('application', 'package', 'widget', 'app')) {
+                continue
+            }
+            if ($found -ceq $targetAppId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
+        }
+
+        # Format 4: `successfully launched KinoWatch1.App`
+        if ($line -match '(?i)\bsuccessfully\s+launched\s+(?:the\s+application\s+)?[''"]?([A-Za-z0-9_.-]+)[''"]?(?=$|[\s,.!)\]])') {
+            $found = $Matches[1].Trim()
+            if ($found -ceq $targetAppId) {
+                $confirmed = $true
+            } else {
+                return $false
+            }
+            continue
         }
     }
 
-    return $false
+    return $confirmed
+}
+
+function Read-WidgetConfigMetadata {
+    param([Parameter(Mandatory = $true)][string]$XmlText)
+    [xml]$doc = $XmlText
+    $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('w', 'http://www.w3.org/ns/widgets')
+    $ns.AddNamespace('tizen', 'http://tizen.org/ns/widgets')
+    $widgetNode = $doc.SelectSingleNode('/w:widget', $ns)
+    if (-not $widgetNode) { $widgetNode = $doc.widget }
+    $appNode = $doc.SelectSingleNode('//tizen:application', $ns)
+    if (-not $widgetNode -or -not $appNode) {
+        throw 'Invalid config.xml: missing <widget> or <tizen:application>.'
+    }
+    return [pscustomobject]@{
+        Version = [string]$widgetNode.GetAttribute('version')
+        AppId = [string]$appNode.GetAttribute('id')
+        Package = [string]$appNode.GetAttribute('package')
+        RequiredVersion = [string]$appNode.GetAttribute('required_version')
+    }
+}
+
+function Resolve-VerifiedWgtArtifact {
+    param(
+        [Parameter(Mandatory = $true)][string]$TempDir,
+        [Parameter(Mandatory = $true)][pscustomobject]$ExpectedMeta
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    # Enumerate with -Force so a hidden second .wgt cannot bypass the count === 1 check (#76).
+    $widgets = @(Get-ChildItem -LiteralPath $TempDir -Filter '*.wgt' -File -Force)
+    if ($widgets.Count -ne 1) {
+        throw ("Samsung packaging expected exactly 1 .wgt in isolated temp dir, found " + $widgets.Count + '.')
+    }
+    $widget = $widgets[0]
+    if (($widget.Attributes -band [IO.FileAttributes]::Hidden) -or ($widget.Attributes -band [IO.FileAttributes]::System)) {
+        throw 'Produced .wgt has Hidden or System attribute; refusing to update artifacts\KinoWatch.wgt.'
+    }
+
+    $zip = [IO.Compression.ZipFile]::OpenRead($widget.FullName)
+    try {
+        $cfgEntry = $zip.GetEntry('config.xml')
+        if (-not $cfgEntry) { throw 'Produced .wgt does not contain config.xml.' }
+        $reader = New-Object System.IO.StreamReader($cfgEntry.Open())
+        try {
+            $wgtXml = $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    $actualMeta = Read-WidgetConfigMetadata -XmlText $wgtXml
+    # Case-sensitive ordinal comparison (-cne) so kinowatch1.app cannot pass for KinoWatch1.App (#76).
+    if ($actualMeta.AppId -cne $ExpectedMeta.AppId -or
+        $actualMeta.Package -cne $ExpectedMeta.Package -or
+        $actualMeta.Version -cne $ExpectedMeta.Version -or
+        $actualMeta.RequiredVersion -cne $ExpectedMeta.RequiredVersion) {
+        throw 'Produced .wgt config.xml metadata does not match dist\config.xml; refusing to update artifacts\KinoWatch.wgt.'
+    }
+
+    return [pscustomobject]@{
+        File = $widget
+        Metadata = $actualMeta
+    }
 }

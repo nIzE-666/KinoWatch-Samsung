@@ -42,6 +42,7 @@ type FocusArea = 'menu' | 'content'
 interface ScreenFocusState {
   row: number
   col: number
+  itemId?: number | null
 }
 
 interface PlayerState {
@@ -79,6 +80,7 @@ interface NavHistoryEntry {
   itemPreview: MovieItem | null
   selectedMenuId: string
   searchState: SearchScreenState | null
+  searchFocus?: ScreenFocusState
   categoryGenreId: number | null
   categoryFilters: CategoryFilters | null
 }
@@ -445,11 +447,16 @@ export function App() {
     setState(prev => ({ ...prev, itemId: prev.seriesId, seriesId: null, itemPreview: null, refreshedItem: null }))
   }, [])
 
-  const handleFocusChange = useCallback((screenId: string, row: number, col: number) => {
-    screenFocusRef.current[screenId] = { row, col }
+  const handleFocusChange = useCallback((screenId: string, row: number, col: number, itemId?: number | null) => {
+    screenFocusRef.current[screenId] = itemId !== undefined
+      ? { row, col, itemId }
+      : { row, col }
   }, [])
 
   const handleMenuSelect = useCallback((menuId: string) => {
+    if (menuId !== 'search') {
+      screenFocusRef.current['search'] = { row: 0, col: 0, itemId: null }
+    }
     setState(prev => ({
       ...prev,
       selectedMenuId: menuId,
@@ -510,12 +517,17 @@ export function App() {
   }, [])
 
   const pushPersonSearch = useCallback((name: string, field: 'actor' | 'director') => {
+    const savedSearchFocus = screenFocusRef.current['search']
+      ? { ...screenFocusRef.current['search'] }
+      : { row: 0, col: 0, itemId: null }
+    screenFocusRef.current['search'] = { row: 0, col: 0, itemId: null }
     setState(prev => {
       const entry: NavHistoryEntry = {
         itemId: prev.itemId,
         itemPreview: prev.itemPreview,
         selectedMenuId: prev.selectedMenuId,
         searchState: prev.searchState,
+        searchFocus: prev.selectedMenuId === 'search' ? savedSearchFocus : undefined,
         categoryGenreId: prev.categoryGenreId,
         categoryFilters: prev.categoryFilters
       }
@@ -550,6 +562,7 @@ export function App() {
   const handleBackFromSearch = useCallback(() => {
     setState(prev => {
       if (prev.navHistory.length === 0) {
+        screenFocusRef.current['search'] = { row: 0, col: 0, itemId: null }
         return {
           ...prev,
           selectedMenuId: 'home',
@@ -568,6 +581,11 @@ export function App() {
 
       const navHistory = prev.navHistory.slice(0, -1)
       const target = prev.navHistory[prev.navHistory.length - 1]
+      if (target.selectedMenuId === 'search') {
+        screenFocusRef.current['search'] = target.searchFocus
+          ? { ...target.searchFocus }
+          : { row: 0, col: 0, itemId: null }
+      }
       return {
         ...prev,
         selectedMenuId: target.selectedMenuId,
@@ -1447,7 +1465,7 @@ export function App() {
         )
       }
       case 'search': {
-        const searchFocus = screenFocusRef.current['search'] || { row: 0, col: 0 }
+        const searchFocus = screenFocusRef.current['search'] || { row: 0, col: 0, itemId: null }
         return (
           <SearchScreen
             key={`search-${state.searchInstance}`}
@@ -1458,8 +1476,9 @@ export function App() {
             isActive={baseActive}
             initialState={state.searchState}
             initialFocusIndex={searchFocus.row}
+            initialFocusItemId={searchFocus.itemId ?? null}
             onStateChange={handleSearchStateChange}
-            onFocusChange={(index) => handleFocusChange('search', index, 0)}
+            onFocusChange={(index, itemId) => handleFocusChange('search', index, 0, itemId ?? null)}
           />
         )
       }

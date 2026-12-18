@@ -85,6 +85,10 @@ const EVENT_SCHEMAS: Record<string, Record<string, FieldSpec>> = {
     stage: { kind: 'enum', values: STARTUP_STAGES },
     elapsedMs: { kind: 'number', min: 0, max: 600000 }
   },
+  'vod-engine-switch': {
+    from: { kind: 'enum', values: LIVE_ENGINES },
+    to: { kind: 'enum', values: LIVE_ENGINES }
+  },
   'vod-mse-load': {
     resume: { kind: 'number', min: 0, max: 86400 },
     paused: { kind: 'boolean' }
@@ -140,8 +144,11 @@ const EVENT_SCHEMAS: Record<string, Record<string, FieldSpec>> = {
 
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i
 const URL_IN_TEXT_RE = /\b(?:https?|rtmp|rtsp|ws|wss|file):\/\/\S+/gi
-const HEADER_SECRET_RE = /\b(?:authorization|cookie|set-cookie|x-api-key)\s*:\s*[^\r\n;,]+/gi
+// Redact sensitive headers all the way to the end of the line BEFORE control-char stripping (#79).
+const HEADER_SECRET_RE = /\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-kinowatch-diag-token)\s*:[^\r\n]*/gi
 const BEARER_OR_QUERY_SECRET_RE = /\b(?:bearer\s+\S+|(?:access_token|refresh_token|token|sig|signature|key|password)=[^&\s]+)/gi
+const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/
+const AVPLAY_METHOD_CODE_RE = /^AVPlay\(([A-Za-z0-9_]{1,24})\):\s*([A-Za-z0-9_.:-]{1,40})$/
 
 function stripControlChars(text: string): string {
   let out = ''
@@ -152,15 +159,25 @@ function stripControlChars(text: string): string {
   return out.replace(/\s+/g, ' ').trim()
 }
 
-/** Strip URLs, auth headers, and query secrets from diagnostic strings before transmission (#79). */
+/** Strip URLs, full-line auth/cookie headers, and query secrets from diagnostic strings before transmission (#79). */
 export function scrubDiagnosticText(input: string, maxLen = 80): string {
-  const cleaned = stripControlChars(
-    input
-      .replace(URL_IN_TEXT_RE, '[redacted-url]')
-      .replace(HEADER_SECRET_RE, '[redacted-header]')
-      .replace(BEARER_OR_QUERY_SECRET_RE, '[redacted]')
-  )
-  return cleaned.slice(0, maxLen)
+  // Run header & URL redaction BEFORE stripping CR/LF so multi-value Cookie/Authorization lines redact to EOL.
+  const redacted = input
+    .replace(HEADER_SECRET_RE, '[redacted-header]')
+    .replace(URL_IN_TEXT_RE, '[redacted-url]')
+    .replace(BEARER_OR_QUERY_SECRET_RE, '[redacted]')
+  return stripControlChars(redacted).slice(0, maxLen)
+}
+
+function normalizeSafeErrorCode(raw: string): string | undefined {
+  const scrubbed = scrubDiagnosticText(raw, 120)
+  if (!scrubbed || scrubbed.includes('[redacted')) return undefined
+  const avplayMatch = AVPLAY_METHOD_CODE_RE.exec(scrubbed)
+  if (avplayMatch) {
+    const normalized = `AVPlay.${avplayMatch[1]}:${avplayMatch[2]}`
+    return SAFE_CODE_RE.test(normalized) ? normalized : undefined
+  }
+  return SAFE_CODE_RE.test(scrubbed) ? scrubbed : undefined
 }
 
 function validateField(spec: FieldSpec, value: unknown): DiagnosticPrimitive | undefined {
@@ -187,8 +204,7 @@ function validateField(spec: FieldSpec, value: unknown): DiagnosticPrimitive | u
       return Math.max(0, Math.min(9999, Math.round(value)))
     }
     if (typeof value === 'string') {
-      const scrubbed = scrubDiagnosticText(value, 80)
-      return scrubbed || undefined
+      return normalizeSafeErrorCode(value)
     }
     return undefined
   }
@@ -237,13 +253,17 @@ function parseDiagnosticEndpoint(rawUrl: string): { endpoint: string; token: str
   }
 }
 
-/** Temporary development probe. Release builds compile this to a no-op. */
+/** Temporary development probe. Release builds compile this to a no-op (zero markers retained). */
 export function playerDiagnostic(event: string, fields: DiagnosticFields = {}): void {
   if (!__TV_DIAGNOSTICS_URL__) return
   const payload = sanitizeDiagnosticPayload(event, fields)
   if (!payload) return
   const { endpoint, token } = parseDiagnosticEndpoint(__TV_DIAGNOSTICS_URL__)
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  // Port-independent diagnostic-build marker retained ONLY when __TV_DIAGNOSTICS_URL__ is non-empty (#75/#79).
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Kinowatch-Diag-Build': '__KINOWATCH_DIAGNOSTICS_ENABLED__'
+  }
   if (token) {
     headers['X-Kinowatch-Diag-Token'] = token
   }

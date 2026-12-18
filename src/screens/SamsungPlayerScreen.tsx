@@ -1620,7 +1620,12 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
           .replace('{total}', String(MAX_RECOVERY_ATTEMPTS))
       )
       setVisible(true)
-      playerDiagnostic('reconnect', { attempt: recoveryAttempts.current, resume: time.current })
+      playerDiagnostic('reconnect', {
+        attempt: recoveryAttempts.current,
+        resume: time.current,
+        engine: activeEngineRef.current,
+        refresh: true
+      })
       recoveryTimer.current = window.setTimeout(() => {
         // Read live userPausedIntentRef at retry boundary and preserve Pause pressed during
         // backoff wait or link refresh all the way through HTML MP4 handoff.
@@ -1717,6 +1722,9 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       }
       pendingEngineSwitchRef.current = null
       session.current = nextPlayer
+      if (prevEngine !== nextEngine) {
+        playerDiagnostic('vod-engine-switch', { from: prevEngine, to: nextEngine })
+      }
       nextPlayer.setDisplayMode(displayModeRef.current)
       let targetUrl = overrideUrl || stream.current
       if (!overrideUrl) {
@@ -2254,6 +2262,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   }
 
   const toggle = () => {
+    resetSeekAcceleration()
     setVisible(true)
     try {
       const switchTimerActive = Boolean(engineSwitchTimerRef.current || engineSwitchRafRef.current)
@@ -3084,6 +3093,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     else if (key === 53) openPanel('settings')
     else if (key === KEY_CODES.PLAY_PAUSE || key === KEY_CODES.TIZEN_PLAY_PAUSE || key === 32) toggle()
     else if (key === KEY_CODES.PLAY) {
+      resetSeekAcceleration()
       userPausedIntentRef.current = false
       if (restoreFailed.current || pendingEngineSwitchRef.current) {
         resumeFromPendingOrFailed()
@@ -3094,6 +3104,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       }
     }
     else if (key === KEY_CODES.PAUSE) {
+      resetSeekAcceleration()
       userPausedIntentRef.current = true
       try { session.current?.pause(); flush() } catch (pauseError) { reportError(pauseError) }
     }

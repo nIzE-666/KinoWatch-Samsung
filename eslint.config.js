@@ -51,10 +51,26 @@ const preactHooksPlugin = {
           'TryStatement'
         ])
 
+        function isAnonymousDefaultExportComponent(node) {
+          const parent = node.parent
+          if (!parent) return false
+          if (parent.type === 'ExportDefaultDeclaration') return true
+          if (
+            parent.type === 'CallExpression' &&
+            parent.parent &&
+            parent.parent.type === 'ExportDefaultDeclaration'
+          ) {
+            return true
+          }
+          return false
+        }
+
         function enterFunction(node) {
           const name = resolveFunctionName(node)
           const parentScope = stack.length > 0 ? stack[stack.length - 1] : null
-          const isHookOrComponent = Boolean(name && (isHookName(name) || isComponentName(name))) && !parentScope
+          const isNamedHookOrComponent = Boolean(name && (isHookName(name) || isComponentName(name)))
+          const isAnonDefaultExport = !name && isAnonymousDefaultExportComponent(node)
+          const isHookOrComponent = (isNamedHookOrComponent || isAnonDefaultExport) && !parentScope
           stack.push({
             node,
             isHookOrComponent,

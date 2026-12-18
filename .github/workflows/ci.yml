@@ -38,10 +38,10 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") {
-            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild -ExpectedTag "${{ github.ref_name }}" -ExpectedCommit "${{ github.sha }}"
           } else {
             $sha = "${{ github.sha }}".Substring(0, 7)
-            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild -CommitSha $sha
+            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild -CommitSha $sha -ExpectedCommit "${{ github.sha }}"
           }
       - name: Upload build and checksum
         uses: actions/upload-artifact@v7

@@ -112,6 +112,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   latestProps.current = props
 
   const channels = props.channels || []
+  const channelsRef = useRef<TVChannel[]>(channels)
+  channelsRef.current = channels
   const initialIndex = props.channelIndex !== undefined
     ? props.channelIndex
     : (props.channelId !== undefined ? Math.max(0, channels.findIndex(ch => ch.id === props.channelId)) : 0)
@@ -129,13 +131,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const displayIndexRef = useRef(initialIndex)
   displayIndexRef.current = displayIndex
   const committedIndexRef = useRef(initialIndex)
-  const pendingZapRef = useRef<{ channel: TVChannel; index: number } | null>(null)
-  // Confirmed channel ID pair strictly in memory (never persisted to storage) for instant Previous Channel (#82).
-  const channelHistoryRef = useRef<{ currentId: number | null; previousId: number | null }>({
-    currentId: initialChannel.id ?? null,
+  const pendingZapRef = useRef<{ channelId?: number; fallbackIndex: number; fallbackChannel: TVChannel } | null>(null)
+  // Confirmed-playing channel ID pair strictly in memory (never persisted to storage) for instant Previous Channel (#82).
+  // Separated from selected/attempted channels so a failed (e.g. 404) channel never enters history.
+  const confirmedHistoryRef = useRef<{ currentId: number | null; previousId: number | null }>({
+    currentId: null,
     previousId: null
   })
-  const [previousChannelId, setPreviousChannelId] = useState<number | null>(null)
+  const confirmedSeqRef = useRef(-1)
+  const [confirmedCurrentId, setConfirmedCurrentId] = useState<number | null>(null)
+  const [confirmedPreviousId, setConfirmedPreviousId] = useState<number | null>(null)
   const refreshedChannelsRef = useRef<Map<number, { channel: TVChannel; replacedUrl?: string }>>(new Map())
 
   const [engine, setEngine] = useState<LiveEngine>(() => pickDefaultEngine(props.url, props.channelId))
@@ -352,6 +357,23 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     })
   }, [cancelEngineTransition])
 
+  const confirmPlayingChannel = useCallback((seq: number, channelId: number | undefined) => {
+    if (channelId === undefined) return
+    if (confirmedSeqRef.current === seq) return
+    confirmedSeqRef.current = seq
+    const history = confirmedHistoryRef.current
+    if (history.currentId === null) {
+      confirmedHistoryRef.current = { currentId: channelId, previousId: null }
+      setConfirmedCurrentId(channelId)
+      setConfirmedPreviousId(null)
+    } else if (history.currentId !== channelId) {
+      const prevId = history.currentId
+      confirmedHistoryRef.current = { currentId: channelId, previousId: prevId }
+      setConfirmedCurrentId(channelId)
+      setConfirmedPreviousId(prevId)
+    }
+  }, [])
+
   const recordMediaClockTick = useCallback((
     seq: number,
     activeEng: LiveEngine,
@@ -393,6 +415,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     lastMediaTimeRef.current = seconds
     lastClockAdvanceAtRef.current = now
     playbackClockStartedRef.current = true
+    confirmPlayingChannel(seq, channelId)
 
     if (bufferingRef.current) {
       bufferingRef.current = false
@@ -422,7 +445,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
         channelEngineCache.set(channelId, activeEng)
       }
     }
-  }, [])
+  }, [confirmPlayingChannel])
 
   const startStreamRef = useRef<(channel: ActiveChannel, targetEngine: LiveEngine, options?: { forceRefresh?: boolean; resetAttempts?: boolean; preservePaused?: boolean }) => Promise<void>>(async () => {})
 
@@ -1026,16 +1049,6 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
     committedChannelRef.current = nextChannel
     setDisplayChannel(nextChannel)
-    if (props.channelId !== undefined && props.url) {
-      const history = channelHistoryRef.current
-      if (history.currentId === null) {
-        channelHistoryRef.current = { currentId: props.channelId, previousId: null }
-      } else if (history.currentId !== props.channelId) {
-        const prevId = history.currentId
-        channelHistoryRef.current = { currentId: props.channelId, previousId: prevId }
-        setPreviousChannelId(prevId)
-      }
-    }
     if (currentProps.channelIndex !== undefined) {
       committedIndexRef.current = currentProps.channelIndex
       displayIndexRef.current = currentProps.channelIndex
@@ -1180,16 +1193,35 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     return channel
   }, [])
 
+  const resolveLatestChannelByTarget = useCallback((
+    targetId: number | undefined,
+    fallbackIndex: number,
+    fallbackChannel: TVChannel
+  ): { channel: TVChannel; index: number } => {
+    const list = channelsRef.current
+    if (targetId !== undefined) {
+      const foundIndex = list.findIndex(ch => ch.id === targetId)
+      if (foundIndex >= 0 && list[foundIndex]) {
+        return { channel: resolveUpToDateChannel(list[foundIndex]), index: foundIndex }
+      }
+    }
+    if (fallbackIndex >= 0 && fallbackIndex < list.length && list[fallbackIndex]) {
+      return { channel: resolveUpToDateChannel(list[fallbackIndex]), index: fallbackIndex }
+    }
+    return { channel: resolveUpToDateChannel(fallbackChannel), index: fallbackIndex }
+  }, [resolveUpToDateChannel])
+
   const switchToChannel = useCallback((rawChannel: TVChannel, index: number, debounceMs: number) => {
-    const channel = resolveUpToDateChannel(rawChannel)
-    const next: ActiveChannel = {
-      id: channel.id,
-      title: channel.title,
-      url: channel.url || '',
-      currentTitle: channel.currentTitle
+    const targetId = rawChannel.id
+    const previewResolved = resolveUpToDateChannel(rawChannel)
+    const previewActive: ActiveChannel = {
+      id: previewResolved.id,
+      title: previewResolved.title,
+      url: previewResolved.url || '',
+      currentTitle: previewResolved.currentTitle
     }
     displayIndexRef.current = index
-    setDisplayChannel(next)
+    setDisplayChannel(previewActive)
     setDisplayIndex(index)
     setVisible(true)
     setToolbar(false)
@@ -1206,53 +1238,53 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       setError(null)
       setNotice(null)
 
+      // Re-resolve the target channel by id against the LATEST channels list & refreshed URLs
+      // right at commit time so refreshes finishing during the 300ms zap debounce are always used (#82).
+      const { channel: freshChannel, index: freshIndex } = resolveLatestChannelByTarget(targetId, index, rawChannel)
+      const freshActive: ActiveChannel = {
+        id: freshChannel.id,
+        title: freshChannel.title,
+        url: freshChannel.url || '',
+        currentTitle: freshChannel.currentTitle
+      }
+
       // Bump generation once on commit and tear down the previous channel before switching.
       sessionSeqRef.current += 1
       teardownAll()
 
-      if (!channel.url) {
+      if (!freshChannel.url) {
         // Keep committedChannelRef/committedIndexRef synced with the last valid parent channel
         // so hidden/visible never diverges from parent's channel selection.
-        displayIndexRef.current = index
-        setDisplayChannel(next)
-        setDisplayIndex(index)
+        displayIndexRef.current = freshIndex
+        setDisplayChannel(freshActive)
+        setDisplayIndex(freshIndex)
         bufferingRef.current = false
         setBuffering(false)
         setError(tRef.current.liveChannelUnavailable)
         setVisible(true)
         return
       }
-      committedChannelRef.current = next
-      committedIndexRef.current = index
-      displayIndexRef.current = index
-      setDisplayChannel(next)
-      setDisplayIndex(index)
-      if (channel.id !== undefined) {
-        const history = channelHistoryRef.current
-        if (history.currentId === null) {
-          channelHistoryRef.current = { currentId: channel.id, previousId: null }
-        } else if (history.currentId !== channel.id) {
-          const prevId = history.currentId
-          channelHistoryRef.current = { currentId: channel.id, previousId: prevId }
-          setPreviousChannelId(prevId)
-        }
-      }
+      committedChannelRef.current = freshActive
+      committedIndexRef.current = freshIndex
+      displayIndexRef.current = freshIndex
+      setDisplayChannel(freshActive)
+      setDisplayIndex(freshIndex)
       if (latestProps.current.onSelectChannel) {
-        const sameExternalTarget = latestProps.current.url === channel.url
-          && latestProps.current.channelId === channel.id
-        latestProps.current.onSelectChannel(channel, index)
+        const sameExternalTarget = latestProps.current.url === freshChannel.url
+          && latestProps.current.channelId === freshChannel.id
+        latestProps.current.onSelectChannel(freshChannel, freshIndex)
         if (sameExternalTarget) {
-          const nextEng = pickDefaultEngine(channel.url, channel.id)
-          void startStreamRef.current(next, nextEng, { resetAttempts: true })
+          const nextEng = pickDefaultEngine(freshChannel.url, freshChannel.id)
+          void startStreamRef.current(freshActive, nextEng, { resetAttempts: true })
         }
       } else {
-        const nextEng = pickDefaultEngine(channel.url, channel.id)
-        void startStreamRef.current(next, nextEng, { resetAttempts: true })
+        const nextEng = pickDefaultEngine(freshChannel.url, freshChannel.id)
+        void startStreamRef.current(freshActive, nextEng, { resetAttempts: true })
       }
     }
 
     if (debounceMs > 0) {
-      pendingZapRef.current = { channel, index }
+      pendingZapRef.current = { channelId: targetId, fallbackIndex: index, fallbackChannel: rawChannel }
       zapTimerRef.current = window.setTimeout(() => {
         zapTimerRef.current = 0
         commit()
@@ -1261,18 +1293,27 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       pendingZapRef.current = null
       commit()
     }
-  }, [teardownAll, resolveUpToDateChannel])
+  }, [teardownAll, resolveUpToDateChannel, resolveLatestChannelByTarget])
+
+  const getPreviousChannelTargetId = useCallback((activeId: number | null): number | null => {
+    const history = confirmedHistoryRef.current
+    if (history.currentId !== null && history.currentId !== activeId) {
+      return history.currentId
+    }
+    return history.previousId
+  }, [])
 
   const switchToPreviousChannel = useCallback(() => {
-    const targetId = channelHistoryRef.current.previousId
+    const activeId = committedChannelRef.current.id ?? null
+    const targetId = getPreviousChannelTargetId(activeId)
     if (targetId === null) return
-    const list = latestProps.current.channels || []
+    const list = channelsRef.current
     const targetIndex = list.findIndex(ch => ch.id === targetId)
     if (targetIndex < 0) return
     const target = list[targetIndex]
     if (!target) return
     switchToChannel(target, targetIndex, 0)
-  }, [switchToChannel])
+  }, [getPreviousChannelTargetId, switchToChannel])
 
   const zapChannel = useCallback((delta: 1 | -1) => {
     const list = latestProps.current.channels || []
@@ -1390,7 +1431,11 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   }, [])
 
   const overlayVisible = Boolean(visible || error || notice)
-  const previousChannel = previousChannelId !== null && previousChannelId !== displayChannel.id
+  const activeChannelIdForPrev = displayChannel.id ?? null
+  const previousChannelId = confirmedCurrentId !== null && confirmedCurrentId !== activeChannelIdForPrev
+    ? confirmedCurrentId
+    : confirmedPreviousId
+  const previousChannel = previousChannelId !== null && previousChannelId !== activeChannelIdForPrev
     ? (channels.find(ch => ch.id === previousChannelId) || null)
     : null
   const toolbarButtonCount = 2 + (channels.length > 0 ? 1 : 0) + (previousChannel ? 1 : 0)

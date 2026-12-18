@@ -1,5 +1,7 @@
 param(
     [string]$CommitSha = $env:KINOWATCH_BUILD_SHA,
+    [string]$ExpectedTag = $(if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:KINOWATCH_EXPECTED_TAG }),
+    [string]$ExpectedCommit = $env:KINOWATCH_EXPECTED_COMMIT,
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -7,7 +9,7 @@ $kwProject = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $kwDiagnostics = [Environment]::GetEnvironmentVariable('KINOWATCH_DIAGNOSTICS_URL', 'Process')
 
 $kwForbiddenEntryRe = '(?i)(?:^|/)(\.[^/]+|profiles\.xml|author-signature\.xml|signature[^/]*\.xml|\.manifest\.tmp|\.env(?:\.[^/]+)?|\.kpuppy-tokens\.json)$|\.(p12|pfx|pem|key|wgt|crt|jks|keystore)$'
-$kwDiagLeakRe = '(?i)https?://[^\s''"`]+:8767/event\b|__TV_DIAGNOSTICS_URL__'
+$kwDiagLeakRe = '(?i)__KINOWATCH_DIAGNOSTICS_ENABLED__|X-Kinowatch-Diag-Token|X-Kinowatch-Diag-Build|__TV_DIAGNOSTICS_URL__|https?://(?:127\.0\.0\.1|localhost|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?/event\b|https?://[^\s''"`]+/event\?[^\s''"`]*\btoken='
 
 function Get-FileSha256Hex {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -31,6 +33,10 @@ function Copy-AllowlistedFile {
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "Required release file missing: $RelativePath"
     }
+    $srcItem = Get-Item -LiteralPath $src -Force
+    if (($srcItem.Attributes -band [IO.FileAttributes]::Hidden) -or ($srcItem.Attributes -band [IO.FileAttributes]::System)) {
+        throw "Required release file has Hidden or System attribute: $RelativePath"
+    }
     $dst = Join-Path $StageRoot $RelativePath
     $dstDir = Split-Path -Parent $dst
     if (-not (Test-Path -LiteralPath $dstDir)) {
@@ -39,27 +45,56 @@ function Copy-AllowlistedFile {
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
+function Get-ReferencedDistAssets {
+    param([Parameter(Mandatory = $true)][string]$HtmlPath)
+    if (-not (Test-Path -LiteralPath $HtmlPath -PathType Leaf)) {
+        throw 'dist/index.html is missing.'
+    }
+    $html = Get-Content -LiteralPath $HtmlPath -Raw
+    $assets = New-Object 'System.Collections.Generic.List[string]'
+
+    $scriptMatches = [regex]::Matches($html, '<script\b[^>]*\bsrc\s*=\s*(?:"(\./assets/[^"]+)"|''(\./assets/[^'']+)''|(\./assets/[^\s>]+))', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    foreach ($m in $scriptMatches) {
+        $raw = if ($m.Groups[1].Success) { $m.Groups[1].Value } elseif ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+        $name = $raw.Substring('./assets/'.Length)
+        if ($name -notmatch '^index-[A-Za-z0-9_-]+\.js$') {
+            throw "Unexpected script asset referenced in dist/index.html: $raw"
+        }
+        if (-not $assets.Contains($name)) { [void]$assets.Add($name) }
+    }
+    if ($assets.Count -ne 1) {
+        throw ("Expected exactly 1 ./assets/index-*.js script reference in dist/index.html, found " + $assets.Count + '.')
+    }
+
+    $cssMatches = [regex]::Matches($html, '<link\b[^>]*\bhref\s*=\s*(?:"(\./assets/[^"]+\.css)"|''(\./assets/[^'']+\.css)''|(\./assets/[^\s>]+\.css))', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    foreach ($m in $cssMatches) {
+        $raw = if ($m.Groups[1].Success) { $m.Groups[1].Value } elseif ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+        $name = $raw.Substring('./assets/'.Length)
+        if ($name -notmatch '^[A-Za-z0-9._-]+\.css$') {
+            throw "Unexpected stylesheet asset referenced in dist/index.html: $raw"
+        }
+        if (-not $assets.Contains($name)) { [void]$assets.Add($name) }
+    }
+
+    return @($assets)
+}
+
 Push-Location $kwProject
 try {
-    # Public archives always contain the normal build, even after a diagnostic session.
-    [Environment]::SetEnvironmentVariable('KINOWATCH_DIAGNOSTICS_URL', $null, 'Process')
-    if (-not $SkipBuild) {
-        & npm.cmd run build
-        if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
-    }
-    & npm.cmd run verify:bundle
-    if ($LASTEXITCODE -ne 0) { throw 'Production bundle verification failed.' }
-
     $kwPackage = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
     if ($kwPackage.version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw 'Invalid release version.' }
 
-    [xml]$kwSrcConfig = Get-Content -LiteralPath 'tizen-meta\config.xml' -Raw
-    if ($kwSrcConfig.widget.version -ne $kwPackage.version) { throw 'tizen-meta/config.xml and package.json versions differ.' }
-
-    [xml]$kwDistConfig = Get-Content -LiteralPath 'dist\config.xml' -Raw
-    if ($kwDistConfig.widget.version -ne $kwPackage.version) { throw 'dist/config.xml and package.json versions differ.' }
+    # Enforce tag/version binding when preparing a tagged release (#72).
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedTag)) {
+        $trimmedTag = $ExpectedTag.Trim()
+        $requiredTag = 'v' + $kwPackage.version
+        if ($trimmedTag -cne $requiredTag) {
+            throw "Release tag '$trimmedTag' does not match package.json version '$($kwPackage.version)' (expected '$requiredTag')."
+        }
+    }
 
     $kwShaSuffix = ''
+    $trimmedSha = ''
     if (-not [string]::IsNullOrWhiteSpace($CommitSha)) {
         $trimmedSha = $CommitSha.Trim().ToLowerInvariant()
         if ($trimmedSha -notmatch '^[0-9a-f]{7,40}$') {
@@ -68,6 +103,41 @@ try {
         $kwShaSuffix = '-' + $trimmedSha.Substring(0, 7)
     }
 
+    # Verify checkout commit matches target SHA when provided (#72).
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedCommit)) {
+        $trimmedExpectedCommit = $ExpectedCommit.Trim().ToLowerInvariant()
+        if ($trimmedExpectedCommit -notmatch '^[0-9a-f]{7,40}$') {
+            throw 'ExpectedCommit must be a 7-40 character hexadecimal git SHA.'
+        }
+        $headSha = (& git rev-parse HEAD 2>&1 | Out-String).Trim().ToLowerInvariant()
+        if ($LASTEXITCODE -ne 0 -or $headSha -notmatch '^[0-9a-f]{40}$') {
+            throw 'Unable to resolve git HEAD commit while verifying ExpectedCommit.'
+        }
+        if (-not $headSha.StartsWith($trimmedExpectedCommit, [StringComparison]::Ordinal)) {
+            throw "Git HEAD '$headSha' does not match ExpectedCommit '$trimmedExpectedCommit'."
+        }
+        if ($trimmedSha -and -not $headSha.StartsWith($trimmedSha, [StringComparison]::Ordinal)) {
+            throw "CommitSha '$trimmedSha' does not match Git HEAD '$headSha'."
+        }
+    }
+
+    # Public archives always contain the normal build, even after a diagnostic session.
+    [Environment]::SetEnvironmentVariable('KINOWATCH_DIAGNOSTICS_URL', $null, 'Process')
+    if (-not $SkipBuild) {
+        & npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+    }
+
+    $kwVerifyScript = Join-Path $kwProject 'scripts\verify-bundle.mjs'
+    & node $kwVerifyScript --dist (Join-Path $kwProject 'dist') --root $kwProject
+    if ($LASTEXITCODE -ne 0) { throw 'Production bundle verification failed.' }
+
+    [xml]$kwSrcConfig = Get-Content -LiteralPath 'tizen-meta\config.xml' -Raw
+    if ($kwSrcConfig.widget.version -cne $kwPackage.version) { throw 'tizen-meta/config.xml and package.json versions differ.' }
+
+    [xml]$kwDistConfig = Get-Content -LiteralPath 'dist\config.xml' -Raw
+    if ($kwDistConfig.widget.version -cne $kwPackage.version) { throw 'dist/config.xml and package.json versions differ.' }
+
     $kwOutput = Join-Path $kwProject 'artifacts'
     New-Item -ItemType Directory -Path $kwOutput -Force | Out-Null
     $kwStage = Join-Path $kwOutput ('release-stage-' + [Guid]::NewGuid().ToString('N'))
@@ -75,8 +145,10 @@ try {
     New-Item -ItemType Directory -Path $kwStage | Out-Null
 
     try {
-        # Strict allowlist staging (#75): NEVER copy .cursor, hidden dotfiles, .env, or stray files.
-        $allowlistedRootFiles = @(
+        # Exact fixed allowlist of root, scripts, docs, licenses, and dist metadata (#75).
+        # NEVER wildcard-copy docs/*.md, licenses/*.txt, or dist/assets/* so stray/unapproved files cannot enter the ZIP.
+        $allowlistedFiles = New-Object 'System.Collections.Generic.List[string]'
+        $fixedAllowlist = @(
             'README.md',
             'LICENSE',
             'THIRD_PARTY_NOTICES.md',
@@ -85,6 +157,14 @@ try {
             'scripts\package-tizen.ps1',
             'scripts\install-tizen.ps1',
             'scripts\tizen-sdk-parsers.ps1',
+            'docs\COMPATIBILITY.md',
+            'docs\INSTALL.md',
+            'docs\PERFORMANCE.md',
+            'docs\RELEASE.md',
+            'docs\RELEASE_NOTES_0.2.2.md',
+            'docs\TIZEN_VALIDATION.md',
+            'docs\USAGE.md',
+            'licenses\APACHE-2.0.txt',
             'dist\config.xml',
             'dist\index.html',
             'dist\icon.png',
@@ -94,45 +174,58 @@ try {
             'dist\licenses\hls.js.txt',
             'dist\licenses\APACHE-2.0.txt'
         )
-        foreach ($rel in $allowlistedRootFiles) {
-            Copy-AllowlistedFile -SourceRoot $kwProject -StageRoot $kwStage -RelativePath $rel
+        foreach ($rel in $fixedAllowlist) {
+            [void]$allowlistedFiles.Add($rel)
         }
 
-        # Allowlisted built assets inside dist/assets (non-hidden, allowed media/bundle extensions only).
+        # Derive exact dist/assets/ files from dist/index.html and verify on-disk dist/assets/ with -Force (#74/#75).
+        $referencedAssets = Get-ReferencedDistAssets -HtmlPath (Join-Path $kwProject 'dist\index.html')
         $assetDir = Join-Path $kwProject 'dist\assets'
-        $assetFiles = @(Get-ChildItem -LiteralPath $assetDir -File | Where-Object {
-            $_.Name -notmatch '^\.' -and $_.Extension -match '^\.(js|css|svg|png|jpg|jpeg|webp|woff|woff2)$'
-        })
-        if ($assetFiles.Count -eq 0) { throw 'No built assets found in dist\assets.' }
-        foreach ($asset in $assetFiles) {
-            Copy-AllowlistedFile -SourceRoot $kwProject -StageRoot $kwStage -RelativePath ('dist\assets\' + $asset.Name)
+        $diskAssets = @(Get-ChildItem -LiteralPath $assetDir -Force)
+        $expectedAssetNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($assetName in $referencedAssets) {
+            [void]$expectedAssetNames.Add($assetName)
+        }
+        foreach ($diskEntry in $diskAssets) {
+            if ($diskEntry.PSIsContainer) {
+                throw "Unexpected directory inside dist\assets: $($diskEntry.Name)"
+            }
+            if (($diskEntry.Attributes -band [IO.FileAttributes]::Hidden) -or ($diskEntry.Attributes -band [IO.FileAttributes]::System)) {
+                throw "Hidden or System file detected in dist\assets: $($diskEntry.Name)"
+            }
+            if (-not $expectedAssetNames.Contains($diskEntry.Name)) {
+                throw "Unreferenced or stray file detected in dist\assets: $($diskEntry.Name)"
+            }
+        }
+        foreach ($assetName in $referencedAssets) {
+            [void]$allowlistedFiles.Add('dist\assets\' + $assetName)
         }
 
-        # Allowlisted markdown documentation in docs/.
-        $docFiles = @(Get-ChildItem -LiteralPath (Join-Path $kwProject 'docs') -File -Filter '*.md' | Where-Object { $_.Name -notmatch '^\.' })
-        foreach ($doc in $docFiles) {
-            Copy-AllowlistedFile -SourceRoot $kwProject -StageRoot $kwStage -RelativePath ('docs\' + $doc.Name)
+        $expectedZipEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($rel in $allowlistedFiles) {
+            Copy-AllowlistedFile -SourceRoot $kwProject -StageRoot $kwStage -RelativePath $rel
+            [void]$expectedZipEntries.Add($rel.Replace('\', '/'))
         }
 
-        # Allowlisted text license files in licenses/.
-        $licenseFiles = @(Get-ChildItem -LiteralPath (Join-Path $kwProject 'licenses') -File -Filter '*.txt' | Where-Object { $_.Name -notmatch '^\.' })
-        foreach ($lic in $licenseFiles) {
-            Copy-AllowlistedFile -SourceRoot $kwProject -StageRoot $kwStage -RelativePath ('licenses\' + $lic.Name)
-        }
-
-        # Full stage scan with -Force to catch any hidden/system files, secrets, signatures, or diagnostic URLs (#75).
+        # Full stage scan with -Force to verify exact membership and zero secrets/signatures/diagnostic markers (#75).
         $allStaged = @(Get-ChildItem -LiteralPath $kwStage -Recurse -Force -File)
         foreach ($file in $allStaged) {
             $relPosix = $file.FullName.Substring($kwStage.Length + 1).Replace('\', '/')
             if ($relPosix -match $kwForbiddenEntryRe) {
                 throw "Forbidden file detected in release stage: $relPosix"
             }
+            if (-not $expectedZipEntries.Contains($relPosix)) {
+                throw "Unapproved file detected in release stage: $relPosix"
+            }
             if ($relPosix -match '^dist/(?:assets/.*\.(?:js|css)|index\.html|config\.xml)$') {
                 $content = Get-Content -LiteralPath $file.FullName -Raw
                 if ($content -match $kwDiagLeakRe) {
-                    throw "Diagnostic endpoint leaked into staged build file: $relPosix"
+                    throw "Diagnostic marker or endpoint leaked into staged build file: $relPosix"
                 }
             }
+        }
+        if ($allStaged.Count -ne $expectedZipEntries.Count) {
+            throw ("Release stage file count mismatch: expected " + $expectedZipEntries.Count + ", got " + $allStaged.Count + '.')
         }
 
         $kwArchiveName = 'KinoWatch-' + $kwPackage.version + $kwShaSuffix + '-build.zip'
@@ -151,22 +244,7 @@ try {
             $kwZip.Dispose()
         }
 
-        # Post-ZIP verification: inspect entries, reject forbidden/dot/traversal paths, unpack, verify config.xml & SHA256 (#75).
-        $requiredEntries = @(
-            'dist/config.xml',
-            'dist/index.html',
-            'dist/icon.png',
-            'dist/LICENSE',
-            'dist/THIRD_PARTY_NOTICES.md',
-            'dist/licenses/preact.txt',
-            'dist/licenses/hls.js.txt',
-            'dist/licenses/APACHE-2.0.txt',
-            'scripts/package-tizen.ps1',
-            'scripts/install-tizen.ps1',
-            'scripts/tizen-sdk-parsers.ps1',
-            'docs/INSTALL.md',
-            'README.md'
-        )
+        # Post-ZIP exact membership verification (#75).
         $entrySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
         $kwReadZip = [IO.Compression.ZipFile]::OpenRead($kwArchive)
         try {
@@ -178,22 +256,43 @@ try {
                 if ($name -match $kwForbiddenEntryRe) {
                     throw "Forbidden entry in release ZIP: $name"
                 }
-                [void]$entrySet.Add($name)
+                if (-not $expectedZipEntries.Contains($name)) {
+                    throw "Unexpected entry in release ZIP: $name"
+                }
+                if (-not $entrySet.Add($name)) {
+                    throw "Duplicate entry in release ZIP: $name"
+                }
             }
         } finally {
             $kwReadZip.Dispose()
         }
 
-        foreach ($req in $requiredEntries) {
+        foreach ($req in $expectedZipEntries) {
             if (-not $entrySet.Contains($req)) {
                 throw "Required entry missing from release ZIP: $req"
             }
         }
 
+        # Unpack ZIP and run full verify-bundle.mjs (ES2019 AST + PostCSS AST + HTML manifest + diag check) on unpacked dist (#74/#75).
         [IO.Compression.ZipFile]::ExtractToDirectory($kwArchive, $kwVerifyDir)
-        [xml]$unpackedCfg = Get-Content -LiteralPath (Join-Path $kwVerifyDir 'dist\config.xml') -Raw
-        if ($unpackedCfg.widget.version -ne $kwPackage.version) {
+        $unpackedDist = Join-Path $kwVerifyDir 'dist'
+        [xml]$unpackedCfg = Get-Content -LiteralPath (Join-Path $unpackedDist 'config.xml') -Raw
+        if ($unpackedCfg.widget.version -cne $kwPackage.version) {
             throw 'Unpacked ZIP dist/config.xml version mismatch.'
+        }
+        & node $kwVerifyScript --dist $unpackedDist --root $kwProject
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Unpacked ZIP bundle verification failed.'
+        }
+        $unpackedFiles = @(Get-ChildItem -LiteralPath $unpackedDist -Recurse -Force -File)
+        foreach ($uf in $unpackedFiles) {
+            $uRel = $uf.FullName.Substring($kwVerifyDir.Length + 1).Replace('\', '/')
+            if ($uRel -match '^dist/(?:assets/.*\.(?:js|css)|index\.html|config\.xml)$') {
+                $uContent = Get-Content -LiteralPath $uf.FullName -Raw
+                if ($uContent -match $kwDiagLeakRe) {
+                    throw "Diagnostic marker or endpoint leaked into unpacked ZIP file: $uRel"
+                }
+            }
         }
 
         $kwHash = Get-FileSha256Hex -Path $kwArchive
@@ -203,7 +302,7 @@ try {
         # Read back .sha256 and recompute hash to confirm integrity (#72/#75).
         $shaLine = (Get-Content -LiteralPath $kwShaPath -Raw).Trim()
         $recomputed = Get-FileSha256Hex -Path $kwArchive
-        if ($shaLine -ne ($recomputed + '  ' + $kwArchiveName)) {
+        if ($shaLine -cne ($recomputed + '  ' + $kwArchiveName)) {
             throw 'SHA256 checksum verification failed after writing .sha256 file.'
         }
 

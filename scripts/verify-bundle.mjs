@@ -4,15 +4,19 @@
  *
  * Verifies:
  *  1. Single built JS bundle parses cleanly as ES2019 classic script via Acorn AST,
- *     wraps code in a single IIFE, and contains zero webOS/dev-debug/diagnostics leakage.
- *  2. dist/index.html has 0 crossorigin, 0 type="module", and valid script order
- *     (globalThis polyfill -> $WEBAPIS/webapis/webapis.js -> single defer ./assets/ script).
+ *     wraps code in a single IIFE, and contains zero webOS/dev-debug/diagnostics leakage
+ *     (including port-independent diagnostics build markers).
+ *  2. dist/index.html is parsed with a strict HTML tag/attribute parser:
+ *     0 crossorigin, 0 type=module (quoted or unquoted), exact 3-script sequence
+ *     (globalThis polyfill -> $WEBAPIS/webapis/webapis.js -> single defer ./assets/index-*.js),
+ *     and every referenced local asset matches the exact on-disk manifest with zero stray files.
  *  3. All bundled CSS (external .css, inline <style>, and JS-injected <style> strings)
  *     parses cleanly via PostCSS AST with 0 aspect-ratio, 0 gap/row-gap/column-gap,
  *     0 :has(), 0 inset, 0 overflow-wrap: anywhere, and 0 .remote-debug selectors.
  *  4. dist/config.xml and tizen-meta/config.xml match package.json version and keep
  *     KinoWatch1.App / KinoWatch1 / required_version="5.5" intact.
- *  5. Required license artifacts exist and raw/gzip bundle metrics are reported.
+ *  5. Exact dist/ and dist/licenses/ allowlists match with zero missing or extra files,
+ *     and raw/gzip bundle metrics + delta vs baseline are reported.
  */
 import { existsSync, readdirSync, readFileSync, appendFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -21,15 +25,23 @@ import { gzipSync } from 'node:zlib'
 import * as acorn from 'acorn'
 import postcss from 'postcss'
 
+/** Wave 3 verified production baseline from docs/PERFORMANCE.md (914,203 B raw / 269,463 B gzip-9). */
+export const DEFAULT_BASELINE_RAW_BYTES = 914203
+export const DEFAULT_BASELINE_GZIP_BYTES = 269463
+
 const FORBIDDEN_JS_TOKENS = [
   'PalmSystem',
   'launchNativePlayer',
   'luna://',
   '.remote-debug',
-  '__TV_DIAGNOSTICS_URL__'
+  '__TV_DIAGNOSTICS_URL__',
+  '__KINOWATCH_DIAGNOSTICS_ENABLED__',
+  'X-Kinowatch-Diag-Token',
+  'X-Kinowatch-Diag-Build'
 ]
 
-const DIAGNOSTICS_URL_RE = /https?:\/\/[^'"`\s]+:8767\/event\b/i
+// Port-independent diagnostic endpoint patterns (any IPv4/localhost port /event or /event?token=...).
+const DIAGNOSTICS_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\/event\b|https?:\/\/[^'"`\s]+\/event\?[^'"`\s]*\btoken=/i
 
 const FORBIDDEN_CSS_PROPS = new Set([
   'aspect-ratio',
@@ -46,6 +58,22 @@ const FORBIDDEN_CSS_PROPS = new Set([
   'inset-inline',
   'inset-inline-start',
   'inset-inline-end'
+])
+
+const ALLOWED_DIST_ROOT_FILES = new Set([
+  'config.xml',
+  'icon.png',
+  'index.html',
+  'LICENSE',
+  'THIRD_PARTY_NOTICES.md'
+])
+
+const ALLOWED_DIST_ROOT_DIRS = new Set(['assets', 'licenses'])
+
+const ALLOWED_DIST_LICENSE_FILES = new Set([
+  'APACHE-2.0.txt',
+  'hls.js.txt',
+  'preact.txt'
 ])
 
 function walkAst(node, visit) {
@@ -96,6 +124,126 @@ function isIifeExpression(expr) {
     callee &&
     (callee.type === 'FunctionExpression' || callee.type === 'ArrowFunctionExpression')
   )
+}
+
+/**
+ * Character-level HTML tag & attribute parser supporting quoted, single-quoted,
+ * unquoted (e.g. `type=module`), and boolean attributes (e.g. `defer`, `crossorigin`).
+ */
+export function parseHtmlTags(htmlSource) {
+  const tags = []
+  const len = htmlSource.length
+  let i = 0
+
+  const isWs = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'
+
+  while (i < len) {
+    const lt = htmlSource.indexOf('<', i)
+    if (lt < 0) break
+    i = lt
+
+    if (htmlSource.startsWith('<!--', i)) {
+      const endComment = htmlSource.indexOf('-->', i + 4)
+      i = endComment < 0 ? len : endComment + 3
+      continue
+    }
+
+    if (htmlSource[i + 1] === '!' || htmlSource[i + 1] === '?' || htmlSource[i + 1] === '/') {
+      const gt = htmlSource.indexOf('>', i + 2)
+      i = gt < 0 ? len : gt + 1
+      continue
+    }
+
+    let nameStart = i + 1
+    let nameEnd = nameStart
+    while (nameEnd < len && /[A-Za-z0-9:-]/.test(htmlSource[nameEnd])) {
+      nameEnd += 1
+    }
+    if (nameEnd === nameStart) {
+      i += 1
+      continue
+    }
+
+    const tagName = htmlSource.slice(nameStart, nameEnd).toLowerCase()
+    const attrs = new Map()
+    const rawAttrs = []
+    let pos = nameEnd
+    let selfClosing = false
+
+    while (pos < len) {
+      while (pos < len && isWs(htmlSource[pos])) pos += 1
+      if (pos >= len) break
+      if (htmlSource[pos] === '>') {
+        pos += 1
+        break
+      }
+      if (htmlSource[pos] === '/' && htmlSource[pos + 1] === '>') {
+        selfClosing = true
+        pos += 2
+        break
+      }
+
+      const attrStart = pos
+      while (pos < len && !isWs(htmlSource[pos]) && htmlSource[pos] !== '=' && htmlSource[pos] !== '>' && htmlSource[pos] !== '/') {
+        pos += 1
+      }
+      const attrName = htmlSource.slice(attrStart, pos).toLowerCase()
+      if (!attrName) {
+        pos += 1
+        continue
+      }
+
+      while (pos < len && isWs(htmlSource[pos])) pos += 1
+      let attrValue = ''
+      if (htmlSource[pos] === '=') {
+        pos += 1
+        while (pos < len && isWs(htmlSource[pos])) pos += 1
+        if (htmlSource[pos] === '"' || htmlSource[pos] === "'") {
+          const quote = htmlSource[pos]
+          pos += 1
+          const valStart = pos
+          const valEnd = htmlSource.indexOf(quote, pos)
+          if (valEnd < 0) {
+            attrValue = htmlSource.slice(valStart)
+            pos = len
+          } else {
+            attrValue = htmlSource.slice(valStart, valEnd)
+            pos = valEnd + 1
+          }
+        } else {
+          const valStart = pos
+          while (pos < len && !isWs(htmlSource[pos]) && htmlSource[pos] !== '>') {
+            pos += 1
+          }
+          attrValue = htmlSource.slice(valStart, pos)
+        }
+      }
+
+      rawAttrs.push({ name: attrName, value: attrValue })
+      if (!attrs.has(attrName)) {
+        attrs.set(attrName, attrValue)
+      }
+    }
+
+    let body = ''
+    if (!selfClosing && (tagName === 'script' || tagName === 'style')) {
+      const closeRe = new RegExp(`</${tagName}\\s*>`, 'i')
+      const remaining = htmlSource.slice(pos)
+      const closeMatch = closeRe.exec(remaining)
+      if (closeMatch) {
+        body = remaining.slice(0, closeMatch.index)
+        pos += closeMatch.index + closeMatch[0].length
+      } else {
+        body = remaining
+        pos = len
+      }
+    }
+
+    tags.push({ tagName, attrs, rawAttrs, body, selfClosing })
+    i = pos
+  }
+
+  return tags
 }
 
 /**
@@ -225,63 +373,95 @@ export function verifyBuiltCss(cssSource, fileName = 'bundle.css') {
 }
 
 /**
- * Verify dist/index.html for Chrome 69 / Tizen 5.5 compatibility and strict script order.
- * Returns { errors: string[], inlineStyles: string[], scriptSrcs: string[] }.
+ * Verify dist/index.html using a real tag/attribute parser for Chrome 69 / Tizen 5.5 compatibility,
+ * exact 3-script order, and strict asset reference allowlisting (#74/#75).
  */
 export function verifyBuiltHtml(htmlSource) {
   const errors = []
   const inlineStyles = []
   const scriptSrcs = []
+  const stylesheetHrefs = []
+  let appScriptSrc = null
 
-  if (/\bcrossorigin\b/i.test(htmlSource)) {
-    errors.push('dist/index.html: contains forbidden "crossorigin" attribute')
-  }
-  if (/\btype\s*=\s*["']module["']/i.test(htmlSource)) {
-    errors.push('dist/index.html: contains forbidden type="module" attribute')
-  }
-
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
+  const tags = parseHtmlTags(htmlSource)
   const scripts = []
-  let match
-  while ((match = scriptRe.exec(htmlSource)) !== null) {
-    const attrs = match[1] || ''
-    const body = match[2] || ''
-    const srcMatch = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i)
-    const hasDefer = /\bdefer\b/i.test(attrs)
-    scripts.push({ attrs, body, src: srcMatch ? srcMatch[1] : null, hasDefer })
-    if (srcMatch) scriptSrcs.push(srcMatch[1])
+
+  for (const tag of tags) {
+    for (const attr of tag.rawAttrs) {
+      if (attr.name === 'crossorigin') {
+        errors.push(`dist/index.html: <${tag.tagName}> contains forbidden "crossorigin" attribute`)
+      }
+    }
+
+    if (tag.tagName === 'style') {
+      if (tag.body && tag.body.trim()) inlineStyles.push(tag.body)
+      continue
+    }
+
+    if (tag.tagName === 'link') {
+      const relTokens = (tag.attrs.get('rel') || '').toLowerCase().split(/\s+/).filter(Boolean)
+      if (relTokens.includes('modulepreload')) {
+        errors.push('dist/index.html: contains forbidden rel="modulepreload" link')
+      }
+      if (relTokens.includes('stylesheet')) {
+        const href = (tag.attrs.get('href') || '').trim()
+        if (!/^\.\/assets\/[A-Za-z0-9._-]+\.css$/.test(href)) {
+          errors.push(`dist/index.html: unexpected stylesheet href "${href}"`)
+        } else {
+          stylesheetHrefs.push(href)
+        }
+      }
+      continue
+    }
+
+    if (tag.tagName === 'script') {
+      for (const attr of tag.rawAttrs) {
+        if (attr.name === 'type') {
+          const lowered = attr.value.trim().toLowerCase()
+          if (lowered === 'module') {
+            errors.push('dist/index.html: contains forbidden type="module" attribute')
+          } else if (lowered && lowered !== 'text/javascript' && lowered !== 'application/javascript') {
+            errors.push(`dist/index.html: unexpected script type "${attr.value}"`)
+          }
+        }
+        if (attr.name === 'nomodule' || attr.name === 'async') {
+          errors.push(`dist/index.html: <script> contains forbidden "${attr.name}" attribute`)
+        }
+      }
+      const src = tag.attrs.has('src') ? tag.attrs.get('src').trim() : null
+      if (src) scriptSrcs.push(src)
+      scripts.push({
+        src,
+        hasDefer: tag.attrs.has('defer'),
+        body: tag.body
+      })
+    }
   }
 
-  const globalThisIdx = scripts.findIndex(s => !s.src && /\bglobalThis\b/.test(s.body))
-  const webapisIdx = scripts.findIndex(s => s.src === '$WEBAPIS/webapis/webapis.js')
-  const assetScripts = scripts
-    .map((s, idx) => ({ ...s, idx }))
-    .filter(s => s.src && /^\.\/assets\/index-[^"']+\.js$/i.test(s.src))
+  if (scripts.length !== 3) {
+    errors.push(`dist/index.html: expected exactly 3 <script> tags (globalThis polyfill, $WEBAPIS, defer app bundle), found ${scripts.length}`)
+  }
 
-  if (globalThisIdx < 0) {
-    errors.push('dist/index.html: missing inline globalThis polyfill script')
+  const [first, second, third] = scripts
+  if (!first || first.src || !/\bglobalThis\b/.test(first.body)) {
+    errors.push('dist/index.html: invalid script order — script #1 must be the inline globalThis polyfill')
   }
-  if (webapisIdx < 0) {
-    errors.push('dist/index.html: missing $WEBAPIS/webapis/webapis.js script')
+  if (!second || second.src !== '$WEBAPIS/webapis/webapis.js' || second.body.trim().length > 0) {
+    errors.push('dist/index.html: invalid script order — script #2 must be external "$WEBAPIS/webapis/webapis.js"')
   }
-  if (assetScripts.length !== 1) {
-    errors.push(`dist/index.html: expected exactly 1 local ./assets/index-*.js script, found ${assetScripts.length}`)
+  if (!third || !third.src || !/^\.\/assets\/index-[A-Za-z0-9_-]+\.js$/.test(third.src)) {
+    errors.push(`dist/index.html: invalid script order — script #3 must be a single local ./assets/index-*.js bundle, got "${third ? (third.src || '<inline>') : '<missing>'}"`)
   } else {
-    const appScript = assetScripts[0]
-    if (!appScript.hasDefer) {
-      errors.push(`dist/index.html: app script "${appScript.src}" must include the defer attribute`)
+    appScriptSrc = third.src
+    if (!third.hasDefer) {
+      errors.push(`dist/index.html: app script "${third.src}" must include the defer attribute`)
     }
-    if (globalThisIdx >= 0 && webapisIdx >= 0 && !(globalThisIdx < webapisIdx && webapisIdx < appScript.idx)) {
-      errors.push('dist/index.html: script order must be globalThis polyfill -> $WEBAPIS/webapis/webapis.js -> defer app bundle')
+    if (third.body.trim().length > 0) {
+      errors.push(`dist/index.html: app script "${third.src}" must not contain inline body`)
     }
   }
 
-  const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi
-  while ((match = styleRe.exec(htmlSource)) !== null) {
-    if (match[1] && match[1].trim()) inlineStyles.push(match[1])
-  }
-
-  return { errors, inlineStyles, scriptSrcs }
+  return { errors, inlineStyles, scriptSrcs, appScriptSrc, stylesheetHrefs }
 }
 
 /**
@@ -340,12 +520,24 @@ export function verifyWidgetConfig(distConfigXml, sourceConfigXml, expectedVersi
   return { errors, distMeta, srcMeta }
 }
 
+function resolveBaselineBytes(envVar, fallback) {
+  const raw = process.env[envVar]
+  if (raw && /^\d+$/.test(raw.trim())) {
+    return Number(raw.trim())
+  }
+  return fallback
+}
+
 /**
  * Run all production bundle verification checks against distDir + rootDir.
  */
-export function verifyDistBundle(rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)))) {
-  const distDir = join(rootDir, 'dist')
+export function verifyDistBundle(
+  rootDir = resolve(fileURLToPath(new URL('..', import.meta.url))),
+  options = {}
+) {
+  const distDir = options.distDir ? resolve(options.distDir) : join(rootDir, 'dist')
   const assetsDir = join(distDir, 'assets')
+  const licensesDir = join(distDir, 'licenses')
   const errors = []
 
   const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'))
@@ -359,14 +551,55 @@ export function verifyDistBundle(rootDir = resolve(fileURLToPath(new URL('..', i
     }
   }
 
-  const assetFiles = readdirSync(assetsDir)
-  const jsFiles = assetFiles.filter(f => /^index-.*\.js$/i.test(f))
-  const cssFiles = assetFiles.filter(f => /\.css$/i.test(f))
-
-  if (jsFiles.length !== 1) {
-    errors.push(`dist/assets: expected exactly 1 index-*.js bundle, found ${jsFiles.length} (${jsFiles.join(', ')})`)
+  // Verify exact top-level dist/ entries (no stray files, dotfiles, or unapproved dirs).
+  const rootEntries = readdirSync(distDir, { withFileTypes: true })
+  const seenRootFiles = new Set()
+  for (const entry of rootEntries) {
+    if (entry.name.startsWith('.')) {
+      errors.push(`dist/${entry.name}: hidden dotfile is forbidden in dist/`)
+      continue
+    }
+    if (entry.isDirectory()) {
+      if (!ALLOWED_DIST_ROOT_DIRS.has(entry.name)) {
+        errors.push(`dist/${entry.name}/: unexpected directory in dist/`)
+      }
+    } else if (entry.isFile()) {
+      if (!ALLOWED_DIST_ROOT_FILES.has(entry.name)) {
+        errors.push(`dist/${entry.name}: unexpected file in dist/`)
+      } else {
+        seenRootFiles.add(entry.name)
+      }
+    } else {
+      errors.push(`dist/${entry.name}: unexpected non-regular entry in dist/`)
+    }
+  }
+  for (const requiredFile of ALLOWED_DIST_ROOT_FILES) {
+    if (!seenRootFiles.has(requiredFile)) {
+      errors.push(`dist/${requiredFile} is missing`)
+    }
   }
 
+  // Verify exact dist/licenses/ entries (no missing or unapproved extra license files).
+  if (!existsSync(licensesDir)) {
+    errors.push('dist/licenses directory is missing')
+  } else {
+    const licEntries = readdirSync(licensesDir, { withFileTypes: true })
+    const seenLicenses = new Set()
+    for (const entry of licEntries) {
+      if (!entry.isFile() || entry.name.startsWith('.') || !ALLOWED_DIST_LICENSE_FILES.has(entry.name)) {
+        errors.push(`dist/licenses/${entry.name}: unexpected entry in dist/licenses/`)
+      } else {
+        seenLicenses.add(entry.name)
+      }
+    }
+    for (const requiredLic of ALLOWED_DIST_LICENSE_FILES) {
+      if (!seenLicenses.has(requiredLic)) {
+        errors.push(`dist/licenses/${requiredLic} is missing`)
+      }
+    }
+  }
+
+  // Parse dist/index.html FIRST so on-disk dist/assets/ files are cross-checked against HTML manifest (#74/#75).
   let jsBytes = 0
   let jsGzipBytes = 0
   let cssBytes = 0
@@ -375,9 +608,56 @@ export function verifyDistBundle(rootDir = resolve(fileURLToPath(new URL('..', i
   let totalCssDecls = 0
   let jsFileName = ''
   const cssPayloads = []
+  let expectedJsName = null
+  const expectedCssNames = []
 
-  if (jsFiles.length === 1) {
-    jsFileName = jsFiles[0]
+  const htmlPath = join(distDir, 'index.html')
+  if (existsSync(htmlPath)) {
+    const htmlSource = readFileSync(htmlPath, 'utf8')
+    const htmlCheck = verifyBuiltHtml(htmlSource)
+    errors.push(...htmlCheck.errors)
+    htmlCheck.inlineStyles.forEach((css, i) => {
+      cssPayloads.push({ label: `dist/index.html#style[${i}]`, source: css, external: false })
+    })
+    if (htmlCheck.appScriptSrc) {
+      expectedJsName = htmlCheck.appScriptSrc.slice('./assets/'.length)
+    }
+    for (const href of htmlCheck.stylesheetHrefs) {
+      expectedCssNames.push(href.slice('./assets/'.length))
+    }
+  }
+
+  // Exact dist/assets/ verification against HTML-referenced manifest (no missing ref, no stray/orphan JS).
+  const assetEntries = readdirSync(assetsDir, { withFileTypes: true })
+  const onDiskAssets = new Set()
+  for (const entry of assetEntries) {
+    if (!entry.isFile() || entry.name.startsWith('.')) {
+      errors.push(`dist/assets/${entry.name}: unexpected non-file or dotfile in dist/assets/`)
+      continue
+    }
+    onDiskAssets.add(entry.name)
+  }
+
+  const expectedAssetSet = new Set()
+  if (expectedJsName) expectedAssetSet.add(expectedJsName)
+  for (const cssName of expectedCssNames) expectedAssetSet.add(cssName)
+
+  if (expectedJsName && !onDiskAssets.has(expectedJsName)) {
+    errors.push(`dist/assets/${expectedJsName}: referenced by dist/index.html but missing on disk`)
+  }
+  for (const cssName of expectedCssNames) {
+    if (!onDiskAssets.has(cssName)) {
+      errors.push(`dist/assets/${cssName}: referenced stylesheet missing on disk`)
+    }
+  }
+  for (const diskFile of onDiskAssets) {
+    if (!expectedAssetSet.has(diskFile)) {
+      errors.push(`dist/assets/${diskFile}: unreferenced/stray asset file is forbidden in dist/assets/`)
+    }
+  }
+
+  if (expectedJsName && onDiskAssets.has(expectedJsName)) {
+    jsFileName = expectedJsName
     const jsBuf = readFileSync(join(assetsDir, jsFileName))
     const jsSource = jsBuf.toString('utf8')
     jsBytes = jsBuf.length
@@ -390,23 +670,12 @@ export function verifyDistBundle(rootDir = resolve(fileURLToPath(new URL('..', i
     })
   }
 
-  for (const cssFile of cssFiles) {
+  for (const cssFile of expectedCssNames) {
+    if (!onDiskAssets.has(cssFile)) continue
     const cssBuf = readFileSync(join(assetsDir, cssFile))
     cssBytes += cssBuf.length
     cssGzipBytes += gzipSync(cssBuf, { level: 9 }).length
     cssPayloads.push({ label: `dist/assets/${cssFile}`, source: cssBuf.toString('utf8'), external: true })
-  }
-
-  const htmlPath = join(distDir, 'index.html')
-  if (!existsSync(htmlPath)) {
-    errors.push('dist/index.html is missing')
-  } else {
-    const htmlSource = readFileSync(htmlPath, 'utf8')
-    const htmlCheck = verifyBuiltHtml(htmlSource)
-    errors.push(...htmlCheck.errors)
-    htmlCheck.inlineStyles.forEach((css, i) => {
-      cssPayloads.push({ label: `dist/index.html#style[${i}]`, source: css, external: false })
-    })
   }
 
   if (cssPayloads.length === 0) {
@@ -437,22 +706,22 @@ export function verifyDistBundle(rootDir = resolve(fileURLToPath(new URL('..', i
     errors.push(...cfgCheck.errors)
   }
 
-  const requiredFiles = [
-    'icon.png',
-    'LICENSE',
-    'THIRD_PARTY_NOTICES.md',
-    join('licenses', 'preact.txt'),
-    join('licenses', 'hls.js.txt'),
-    join('licenses', 'APACHE-2.0.txt')
-  ]
-  for (const rel of requiredFiles) {
-    if (!existsSync(join(distDir, rel))) {
-      errors.push(`dist/${rel.replace(/\\/g, '/')} is missing`)
-    }
-  }
-
   const totalRawBytes = jsBytes + cssBytes
   const totalGzipBytes = jsGzipBytes + cssGzipBytes
+  const baselineRawBytes = typeof options.baselineRawBytes === 'number'
+    ? options.baselineRawBytes
+    : resolveBaselineBytes('KINOWATCH_BUNDLE_BASELINE_RAW', DEFAULT_BASELINE_RAW_BYTES)
+  const baselineGzipBytes = typeof options.baselineGzipBytes === 'number'
+    ? options.baselineGzipBytes
+    : resolveBaselineBytes('KINOWATCH_BUNDLE_BASELINE_GZIP', DEFAULT_BASELINE_GZIP_BYTES)
+  const rawDeltaBytes = totalRawBytes - baselineRawBytes
+  const gzipDeltaBytes = totalGzipBytes - baselineGzipBytes
+
+  const manifestFiles = [
+    ...Array.from(ALLOWED_DIST_ROOT_FILES).map(f => `dist/${f}`),
+    ...Array.from(ALLOWED_DIST_LICENSE_FILES).map(f => `dist/licenses/${f}`),
+    ...Array.from(expectedAssetSet).map(f => `dist/assets/${f}`)
+  ].sort()
 
   return {
     ok: errors.length === 0,
@@ -462,14 +731,19 @@ export function verifyDistBundle(rootDir = resolve(fileURLToPath(new URL('..', i
       jsFileName,
       jsBytes,
       jsGzipBytes,
-      cssFiles: cssFiles.length,
+      cssFiles: expectedCssNames.length,
       cssPayloads: cssPayloads.length,
       cssBytes,
       cssGzipBytes,
       totalRawBytes,
       totalGzipBytes,
+      baselineRawBytes,
+      baselineGzipBytes,
+      rawDeltaBytes,
+      gzipDeltaBytes,
       totalCssRules,
-      totalCssDecls
+      totalCssDecls,
+      manifestFiles
     }
   }
 }
@@ -478,16 +752,43 @@ function formatKb(bytes) {
   return `${(bytes / 1024).toFixed(2)} KiB (${bytes.toLocaleString('en-US')} B)`
 }
 
+export function formatDelta(deltaBytes, baselineBytes) {
+  const sign = deltaBytes >= 0 ? '+' : '-'
+  const absBytes = Math.abs(deltaBytes)
+  const pct = baselineBytes > 0 ? ((deltaBytes / baselineBytes) * 100).toFixed(2) : '0.00'
+  const pctSign = deltaBytes > 0 ? '+' : ''
+  return `${sign}${(absBytes / 1024).toFixed(2)} KiB (${sign}${absBytes.toLocaleString('en-US')} B, ${pctSign}${pct}%)`
+}
+
+function parseCliArgs(argv) {
+  let rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  let distDir = null
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--dist' && argv[i + 1]) {
+      distDir = resolve(argv[i + 1])
+      i += 1
+    } else if (argv[i] === '--root' && argv[i + 1]) {
+      rootDir = resolve(argv[i + 1])
+      i += 1
+    }
+  }
+  return { rootDir, distDir }
+}
+
 function main() {
-  const result = verifyDistBundle()
+  const { rootDir, distDir } = parseCliArgs(process.argv.slice(2))
+  const result = verifyDistBundle(rootDir, distDir ? { distDir } : {})
   if (result.metrics) {
     const m = result.metrics
-    console.log(`Bundle verification — KinoWatch v${m.version} (${m.jsFileName})`)
+    const rawDelta = formatDelta(m.rawDeltaBytes, m.baselineRawBytes)
+    const gzipDelta = formatDelta(m.gzipDeltaBytes, m.baselineGzipBytes)
+    console.log(`Bundle verification — KinoWatch v${m.version} (${m.jsFileName || 'missing'})`)
     console.log(`  JS raw / gzip-9:   ${formatKb(m.jsBytes)} / ${formatKb(m.jsGzipBytes)}`)
     if (m.cssBytes > 0) {
       console.log(`  CSS raw / gzip-9:  ${formatKb(m.cssBytes)} / ${formatKb(m.cssGzipBytes)}`)
     }
     console.log(`  Total raw / gzip:  ${formatKb(m.totalRawBytes)} / ${formatKb(m.totalGzipBytes)}`)
+    console.log(`  Delta vs baseline: raw ${rawDelta} | gzip-9 ${gzipDelta}`)
     console.log(`  CSS AST verified:  ${m.totalCssRules} rules, ${m.totalCssDecls} declarations (${m.cssPayloads} payload(s))`)
 
     const summaryPath = process.env.GITHUB_STEP_SUMMARY
@@ -495,13 +796,13 @@ function main() {
       const lines = [
         `### Production Bundle Verification (v${m.version})`,
         '',
-        `| Metric | Value |`,
-        `| --- | --- |`,
-        `| Bundle | \`dist/assets/${m.jsFileName}\` |`,
-        `| Raw size | ${formatKb(m.totalRawBytes)} |`,
-        `| Gzip-9 size | ${formatKb(m.totalGzipBytes)} |`,
-        `| CSS AST | ${m.totalCssRules} rules / ${m.totalCssDecls} declarations |`,
-        `| Status | ${result.ok ? 'PASS (ES2019 AST + Chrome 69 CSS AST)' : `FAIL (${result.errors.length} error(s))`} |`,
+        `| Metric | Value | Delta vs baseline |`,
+        `| --- | --- | --- |`,
+        `| Bundle | \`dist/assets/${m.jsFileName}\` | — |`,
+        `| Raw size | ${formatKb(m.totalRawBytes)} | ${rawDelta} |`,
+        `| Gzip-9 size | ${formatKb(m.totalGzipBytes)} | ${gzipDelta} |`,
+        `| CSS AST | ${m.totalCssRules} rules / ${m.totalCssDecls} declarations | — |`,
+        `| Status | ${result.ok ? 'PASS (ES2019 AST + Chrome 69 CSS AST)' : `FAIL (${result.errors.length} error(s))`} | — |`,
         ''
       ]
       try {
@@ -520,7 +821,7 @@ function main() {
     process.exit(1)
   }
 
-  console.log('Bundle verification PASSED (ES2019 AST, PostCSS Chrome 69 AST, HTML, config.xml, licenses).')
+  console.log('Bundle verification PASSED (ES2019 AST, PostCSS Chrome 69 AST, HTML manifest, config.xml, licenses).')
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

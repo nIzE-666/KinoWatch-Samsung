@@ -14,7 +14,6 @@
  *   npm run capture:screenshots
  *   KPUPPY_REAL_AUTH=1 KPUPPY_BASE_URL=http://127.0.0.1:4173 npm run capture:screenshots
  */
-import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -325,47 +324,65 @@ async function waitForServer(url, timeoutMs = 60_000) {
   throw new Error(`Server not ready: ${url}`)
 }
 
-function startPreviewServer() {
-  if (process.env.KPUPPY_BASE_URL) return null
-  const hasDist = existsSync(resolve(ROOT, 'dist/index.html'))
-  const start = () => {
-    console.log('Starting vite preview on 127.0.0.1:4173...')
-    const child = spawn(
-      process.platform === 'win32' ? 'npm.cmd' : 'npm',
-      ['run', 'preview', '--', '--host', '127.0.0.1', '--port', '4173'],
-      {
-        cwd: ROOT,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env },
-      }
-    )
-    child.stdout.on('data', (d) => {
-      if (process.env.DEBUG) process.stdout.write(d)
+/**
+ * Start an in-process Vite preview server via the programmatic Vite API (#78).
+ * Avoids spawning `npm.cmd` directly (which fails with `spawn EINVAL` on Windows Node 24+),
+ * enforces `strictPort: true` so we never attach to an unrelated server, and guarantees the
+ * returned handle is our own listening server.
+ */
+export async function startPreviewServer(options = {}) {
+  const {
+    baseUrl = process.env.KPUPPY_BASE_URL || DEFAULT_BASE_URL,
+    externalServer = Boolean(process.env.KPUPPY_BASE_URL),
+    forceBuild = process.env.KPUPPY_FORCE_BUILD === '1',
+    rootDir = ROOT
+  } = options
+  if (externalServer) return null
+
+  const parsed = new URL(baseUrl)
+  const host = parsed.hostname === '[::1]' ? '::1' : parsed.hostname
+  const port = parsed.port ? Number(parsed.port) : 4173
+  const hasDist = existsSync(resolve(rootDir, 'dist/index.html'))
+  const { build: viteBuild, preview: vitePreview } = await import('vite')
+
+  if (!hasDist || forceBuild) {
+    console.log('Building production bundle for screenshots...')
+    await viteBuild({
+      root: rootDir,
+      configFile: resolve(rootDir, 'vite.config.ts'),
+      logLevel: process.env.DEBUG ? 'info' : 'warn'
     })
-    child.stderr.on('data', (d) => {
-      if (process.env.DEBUG) process.stderr.write(d)
-    })
-    return child
-  }
-  if (hasDist && process.env.KPUPPY_FORCE_BUILD !== '1') {
+  } else {
     console.log('Using existing dist/ for screenshots')
-    return Promise.resolve(start())
   }
-  console.log('Building production bundle for screenshots...')
-  const build = spawn(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build'], {
-    cwd: ROOT,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env },
+
+  console.log(`Starting Vite preview on ${host}:${port} (strictPort)...`)
+  const server = await vitePreview({
+    root: rootDir,
+    configFile: resolve(rootDir, 'vite.config.ts'),
+    preview: {
+      host,
+      port,
+      strictPort: true,
+      open: false
+    },
+    logLevel: process.env.DEBUG ? 'info' : 'silent'
   })
-  return new Promise((resolvePromise, reject) => {
-    build.on('exit', (code) => {
-      if (code !== 0) {
-        reject(new Error(`npm run build failed with ${code}`))
-        return
-      }
-      resolvePromise(start())
-    })
-  })
+
+  const addr = server.httpServer && typeof server.httpServer.address === 'function'
+    ? server.httpServer.address()
+    : null
+  const actualPort = addr && typeof addr === 'object' ? addr.port : port
+  const actualHost = host.includes(':') ? `[${host}]` : host
+  const resolvedUrl = `http://${actualHost}:${actualPort}`
+
+  return {
+    url: resolvedUrl,
+    server,
+    async close() {
+      await server.close()
+    }
+  }
 }
 
 async function injectScopedAuth(page, expectedOrigin, tokens) {
@@ -485,7 +502,7 @@ async function capturePlayer(page) {
 
 async function run() {
   const baseUrl = process.env.KPUPPY_BASE_URL || DEFAULT_BASE_URL
-  const expectedOrigin = assertLoopbackBaseUrl(baseUrl)
+  assertLoopbackBaseUrl(baseUrl)
   const useRealAuth = process.env.KPUPPY_REAL_AUTH === '1'
   const tokens = useRealAuth
     ? await ensureRealTokens()
@@ -495,9 +512,11 @@ async function run() {
     console.log('Using synthetic offline API fixtures (set KPUPPY_REAL_AUTH=1 to opt into real account capture).')
   }
 
-  const server = await startPreviewServer()
+  const previewHandle = await startPreviewServer({ baseUrl })
+  const effectiveUrl = previewHandle ? previewHandle.url : baseUrl
+  const effectiveOrigin = assertLoopbackBaseUrl(effectiveUrl)
   try {
-    await waitForServer(baseUrl)
+    await waitForServer(effectiveUrl)
     const browser = await chromium.launch({
       headless: true,
       args: ['--autoplay-policy=no-user-gesture-required'],
@@ -510,8 +529,8 @@ async function run() {
     if (!useRealAuth) {
       await installSyntheticRoutes(page)
     }
-    await injectScopedAuth(page, expectedOrigin, tokens)
-    await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+    await injectScopedAuth(page, effectiveOrigin, tokens)
+    await page.goto(effectiveUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 })
     await waitForHome(page)
 
     const only = (process.env.KPUPPY_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean)
@@ -538,8 +557,8 @@ async function run() {
     await browser.close()
     console.log('Done.')
   } finally {
-    if (server) {
-      server.kill('SIGTERM')
+    if (previewHandle) {
+      await previewHandle.close()
     }
   }
 }

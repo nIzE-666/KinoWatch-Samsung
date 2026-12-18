@@ -893,20 +893,30 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       return
     }
     if (item.type === 'action' && item.id === 'disableExternalMetadata') {
-      setEnableIntroSkip(false)
-      setAutoSkipIntro(false)
-      setShowEpisodeSchedule(false)
-      saveLocalSettings({
-        enableIntroSkip: false,
-        autoSkipIntro: false,
-        showEpisodeSchedule: false
-      })
+      // 1. Cancel in-flight external requests and clear ONLY external metadata caches first
+      //    so freed space is available before writing settings and KinoPub progress is never evicted (#80).
       abortActiveIntroDbRequests()
       abortActiveTvMazeRequests()
       clearIntroDbCache()
       clearTvMazeCache()
-      setStatusIsError(false)
-      setStatusMessage(t.externalMetadataDisabled)
+      setEnableIntroSkip(false)
+      setAutoSkipIntro(false)
+      setShowEpisodeSchedule(false)
+      const saved = saveLocalSettings(
+        {
+          enableIntroSkip: false,
+          autoSkipIntro: false,
+          showEpisodeSchedule: false
+        },
+        { skipCacheEviction: true }
+      )
+      if (saved === false) {
+        setStatusIsError(true)
+        setStatusMessage(t.settingsSaveFailed)
+      } else {
+        setStatusIsError(false)
+        setStatusMessage(t.externalMetadataDisabled)
+      }
       return
     }
     if (item.type === 'action' && item.id === 'applyRecommended') {

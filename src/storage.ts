@@ -380,7 +380,10 @@ export function getLocalSettings(): LocalSettings {
   return { ...resolved }
 }
 
-export function saveLocalSettings(settings: Partial<LocalSettings>): boolean {
+export function saveLocalSettings(
+  settings: Partial<LocalSettings>,
+  options?: { skipCacheEviction?: boolean }
+): boolean {
   const current = getLocalSettings()
   const next: LocalSettings = { ...current, ...settings }
   if ('apiBaseUrl' in settings) {
@@ -414,7 +417,9 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): boolean {
     cachedSettingsValue = next
     return true
   }
-  const persisted = writeStorageWithRecovery(SETTINGS_KEY, raw, true)
+  const persisted = options?.skipCacheEviction
+    ? (writeStorage(SETTINGS_KEY, raw) && readStorage(SETTINGS_KEY) === raw)
+    : writeStorageWithRecovery(SETTINGS_KEY, raw, true)
   if (persisted) {
     memoryFallbackSettings = null
     fallbackObservedSettingsRaw = undefined

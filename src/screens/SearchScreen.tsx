@@ -28,6 +28,7 @@ export interface SearchScreenState {
   query: string
   field: SearchField
   type: string | null
+  sortMode?: MovieSortMode
 }
 
 export const DEFAULT_SEARCH_STATE: SearchScreenState = {
@@ -46,8 +47,9 @@ interface SearchScreenProps {
   initialField?: 'title' | 'director' | 'actor'
   initialState?: SearchScreenState | null
   initialFocusIndex?: number
+  initialFocusItemId?: number | null
   onStateChange?: (state: SearchScreenState) => void
-  onFocusChange?: (index: number) => void
+  onFocusChange?: (index: number, itemId?: number | null) => void
 }
 
 type FocusArea = 'query' | 'filter' | 'field' | 'results' | 'retry' | 'loadMoreRetry'
@@ -59,6 +61,8 @@ const SEARCH_FIELDS: { id: SearchField; labelKey: 'searchFieldAny' | 'searchFiel
   { id: 'actor', labelKey: 'searchFieldActor' },
   { id: 'director', labelKey: 'searchFieldDirector' },
 ]
+
+const MAX_EMPTY_FILTERED_SCAN_PAGES = 4
 
 function buildSearchQueryKey(query: string, type: string | null, field: SearchField): string {
   return `${query.trim()}\u0000${type || ''}\u0000${field || ''}`
@@ -94,16 +98,18 @@ export function SearchScreen({
   initialField,
   initialState = null,
   initialFocusIndex = 0,
+  initialFocusItemId = null,
   onStateChange,
   onFocusChange
 }: SearchScreenProps) {
   const { t } = useI18n()
   const resolved = resolveInitialState(initialState, initialQuery, initialField)
+  const initialSortMode: MovieSortMode = resolved.sortMode || 'default'
   const [query, setQuery] = useState(resolved.query)
   const [searchField, setSearchField] = useState<SearchField>(resolved.field)
   const [results, setResults] = useState<MovieItem[]>([])
   const [resultsQueryKey, setResultsQueryKey] = useState<string | null>(null)
-  const [sortMode, setSortMode] = useState<MovieSortMode>('default')
+  const [sortMode, setSortMode] = useState<MovieSortMode>(initialSortMode)
   const [loading, setLoading] = useState(false)
   const [searchFailed, setSearchFailed] = useState(false)
   const [currentPage, setCurrentPage] = useState(0)
@@ -111,7 +117,8 @@ export function SearchScreen({
   const [loadingMore, setLoadingMore] = useState(false)
   const [loadMoreError, setLoadMoreError] = useState(false)
   const [focusArea, setFocusArea] = useState<FocusArea>(resolved.query.trim().length >= 2 ? 'results' : 'query')
-  const [resultIndex, setResultIndex] = useState(initialFocusIndex)
+  const hasPendingRestoreOnMount = (initialFocusIndex > 0 || initialFocusItemId != null) && resolved.query.trim().length >= 2
+  const [resultIndex, setResultIndex] = useState(hasPendingRestoreOnMount ? 0 : initialFocusIndex)
   const [hasSearched, setHasSearched] = useState(false)
   /** Pointer hover must not auto-scroll — near the edge it cascades endlessly. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
@@ -127,6 +134,15 @@ export function SearchScreen({
   const sortModeRef = useRef<MovieSortMode>(sortMode)
   sortModeRef.current = sortMode
   const focusedItemIdRef = useRef<number | null>(null)
+  const initialQueryKey = buildSearchQueryKey(resolved.query, resolved.type, resolved.field)
+  const pendingRestoreRef = useRef<{ index: number; itemId: number | null; queryKey: string; sortMode: MovieSortMode } | null>(
+    hasPendingRestoreOnMount
+      ? { index: Math.max(0, initialFocusIndex), itemId: initialFocusItemId ?? null, queryKey: initialQueryKey, sortMode: initialSortMode }
+      : null
+  )
+  const cancelPendingRestore = useCallback(() => {
+    pendingRestoreRef.current = null
+  }, [])
   const skipDebounceRef = useRef(resolved.query.trim().length >= 2)
   const resultsContainerRef = useRef<HTMLDivElement>(null)
   const loadMoreRetryRef = useRef<HTMLButtonElement>(null)
@@ -159,7 +175,7 @@ export function SearchScreen({
   focusAreaRef.current = focusArea
 
   useEffect(() => {
-    if (focusArea === 'results') {
+    if (focusArea === 'results' && !pendingRestoreRef.current) {
       const focusedItem = displayedResults[resultIndex]
       if (focusedItem) {
         focusedItemIdRef.current = focusedItem.id
@@ -173,15 +189,17 @@ export function SearchScreen({
     if (focusAreaRef.current === 'query' || document.activeElement === queryInputRef.current) {
       return
     }
+    cancelPendingRestore()
     setFocusArea('results')
     setResultIndex(index)
-  }, [])
+  }, [cancelPendingRestore])
 
   const handleSelectResult = useCallback((index: number) => {
     if (resultsQueryKeyRef.current !== currentQueryKeyRef.current) return
+    cancelPendingRestore()
     const item = displayedResultsRef.current[index]
     if (item) onSelectItem(item.id, item)
-  }, [onSelectItem])
+  }, [onSelectItem, cancelPendingRestore])
   const { itemsPerRow: resultsPerRow, cardWidth } = useGridLayout(
     '.search-results-grid',
     240,
@@ -190,21 +208,23 @@ export function SearchScreen({
   )
 
   const setResultsSort = useCallback((mode: MovieSortMode) => {
+    cancelPendingRestore()
     setSortMode(prev => (prev === mode ? 'default' : mode))
     setResultIndex(0)
-  }, [])
+  }, [cancelPendingRestore])
 
   useEffect(() => {
-    onStateChangeRef.current?.({
-      query,
-      field: searchField,
-      type: selectedType
-    })
-  }, [query, searchField, selectedType])
+    const nextState: SearchScreenState = sortMode === 'default'
+      ? { query, field: searchField, type: selectedType }
+      : { query, field: searchField, type: selectedType, sortMode }
+    onStateChangeRef.current?.(nextState)
+  }, [query, searchField, selectedType, sortMode])
 
   useEffect(() => {
-    onFocusChangeRef.current?.(resultIndex)
-  }, [resultIndex])
+    if (pendingRestoreRef.current) return
+    const item = displayedResults[resultIndex]
+    onFocusChangeRef.current?.(resultIndex, item ? item.id : null)
+  }, [resultIndex, displayedResults])
 
   useEffect(() => {
     const cached = getContentTypesCache()
@@ -261,6 +281,7 @@ export function SearchScreen({
     const queryKey = buildSearchQueryKey(searchQuery, type, field)
     resetPaginationState()
     if (!searchQuery.trim()) {
+      cancelPendingRestore()
       loadingRef.current = false
       setResults([])
       setResultsQueryKey(null)
@@ -274,43 +295,130 @@ export function SearchScreen({
     setLoading(true)
     setHasSearched(true)
     setSearchFailed(false)
+    let lastConfirmedPage = 0
+    let lastConfirmedTotal = 1
     try {
-      const response = await searchItems({
-        q: searchQuery,
-        page: 1,
-        perpage: 48,
-        type: type || undefined,
-        field
-      })
-      if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
-      const pageNum = Math.max(1, response.pagination?.current || 1)
-      const pagesTotal = Math.max(pageNum, response.pagination?.total || pageNum)
+      let nextPage = 1
+      let scanned = 0
+      let foundItems: MovieItem[] = []
+      let pageNum = 1
+      let pagesTotal = 1
+      let more = false
+
+      // Sequentially scan empty filtered pages (e.g. hideAnime filtering all 48 items on page 1)
+      // up to a bounded batch cap so later pages remain reachable (#81).
+      while (scanned < MAX_EMPTY_FILTERED_SCAN_PAGES) {
+        const response = await searchItems({
+          q: searchQuery,
+          page: nextPage,
+          perpage: 48,
+          type: type || undefined,
+          field
+        })
+        if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
+        scanned += 1
+        pageNum = Math.max(nextPage, response.pagination?.current || nextPage)
+        pagesTotal = Math.max(pageNum, response.pagination?.total || pageNum)
+        lastConfirmedPage = pageNum
+        lastConfirmedTotal = pagesTotal
+        more = pageNum < pagesTotal
+        if (response.items.length > 0) {
+          foundItems = response.items
+          break
+        }
+        if (!more) break
+        nextPage = pageNum + 1
+      }
+
       currentPageRef.current = pageNum
       totalPagesRef.current = pagesTotal
-      hasMoreRef.current = pageNum < pagesTotal
+      hasMoreRef.current = more
       setCurrentPage(pageNum)
       setTotalPages(pagesTotal)
       setLoadMoreError(false)
-      setResults(response.items)
+      setResults(foundItems)
       setResultsQueryKey(queryKey)
       setSearchFailed(false)
-      setResultIndex(prev => {
-        if (response.items.length === 0) return 0
-        return Math.min(prev, response.items.length - 1)
-      })
-      if (focusAreaRef.current === 'retry' || focusAreaRef.current === 'loadMoreRetry') {
-        setFocusArea(response.items.length > 0 ? 'results' : 'query')
-      } else if (focusAreaRef.current === 'results' && response.items.length === 0) {
-        setFocusArea('query')
+
+      const pendingRestore = pendingRestoreRef.current
+      const matchesRestore = Boolean(
+        pendingRestore &&
+        pendingRestore.queryKey === queryKey &&
+        pendingRestore.sortMode === sortModeRef.current
+      )
+      if (matchesRestore && pendingRestore) {
+        const sortedFound = sortMovieItems(foundItems, sortModeRef.current)
+        const itemIdx = pendingRestore.itemId != null
+          ? sortedFound.findIndex(item => item.id === pendingRestore.itemId)
+          : -1
+        if (itemIdx >= 0) {
+          pendingRestoreRef.current = null
+          setResultIndex(itemIdx)
+          focusedItemIdRef.current = sortedFound[itemIdx]?.id ?? null
+          setFocusArea('results')
+        } else if (
+          (pendingRestore.itemId == null && sortedFound.length > pendingRestore.index) ||
+          (pendingRestore.itemId != null && sortedFound.length > pendingRestore.index + 48)
+        ) {
+          pendingRestoreRef.current = null
+          const targetIdx = Math.min(pendingRestore.index, sortedFound.length - 1)
+          setResultIndex(targetIdx)
+          focusedItemIdRef.current = sortedFound[targetIdx]?.id ?? null
+          setFocusArea('results')
+        } else if (more) {
+          // Keep pendingRestore target intact until subsequent pages are fetched without setting an out-of-bounds index (#81).
+          if (foundItems.length > 0) {
+            setFocusArea('results')
+          }
+        } else {
+          pendingRestoreRef.current = null
+          const clamped = sortedFound.length === 0 ? 0 : Math.min(pendingRestore.index, sortedFound.length - 1)
+          setResultIndex(clamped)
+          focusedItemIdRef.current = sortedFound[clamped]?.id ?? null
+          setFocusArea(sortedFound.length > 0 ? 'results' : 'query')
+        }
+      } else {
+        pendingRestoreRef.current = null
+        setResultIndex(prev => {
+          if (foundItems.length === 0) return 0
+          return Math.min(prev, foundItems.length - 1)
+        })
+        if (foundItems.length > 0) {
+          if (focusAreaRef.current === 'retry' || focusAreaRef.current === 'loadMoreRetry') {
+            setFocusArea('results')
+          }
+        } else if (more) {
+          if (focusAreaRef.current === 'results' || focusAreaRef.current === 'retry') {
+            setFocusArea('loadMoreRetry')
+          }
+        } else if (focusAreaRef.current === 'results' || focusAreaRef.current === 'retry' || focusAreaRef.current === 'loadMoreRetry') {
+          setFocusArea('query')
+        }
       }
     } catch (err) {
       if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
       if (import.meta.env.DEV) console.error('Search failed:', err)
-      setResults([])
-      setResultsQueryKey(null)
-      setSearchFailed(true)
-      if (focusAreaRef.current === 'results' || focusAreaRef.current === 'loadMoreRetry') {
-        setFocusArea('retry')
+      if (lastConfirmedPage > 0 && lastConfirmedPage < lastConfirmedTotal) {
+        // Earlier page(s) succeeded with 0 filtered items; preserve cursor and offer Retry for next page (#81).
+        currentPageRef.current = lastConfirmedPage
+        totalPagesRef.current = lastConfirmedTotal
+        hasMoreRef.current = true
+        setCurrentPage(lastConfirmedPage)
+        setTotalPages(lastConfirmedTotal)
+        setResults([])
+        setResultsQueryKey(queryKey)
+        setSearchFailed(false)
+        setLoadMoreError(true)
+        if (focusAreaRef.current === 'results' || focusAreaRef.current === 'retry') {
+          setFocusArea('loadMoreRetry')
+        }
+      } else {
+        setResults([])
+        setResultsQueryKey(null)
+        setSearchFailed(true)
+        if (focusAreaRef.current === 'results' || focusAreaRef.current === 'loadMoreRetry') {
+          setFocusArea('retry')
+        }
       }
     } finally {
       if (requestIdRef.current === requestId) {
@@ -318,7 +426,7 @@ export function SearchScreen({
         setLoading(false)
       }
     }
-  }, [resetPaginationState])
+  }, [resetPaginationState, cancelPendingRestore])
 
   const loadMoreSearch = useCallback(async () => {
     if (loadingRef.current || loadingMoreRef.current || !hasMoreRef.current) return
@@ -329,52 +437,111 @@ export function SearchScreen({
     if (trimmed.length < 2) return
 
     const requestId = requestIdRef.current
-    const nextPage = currentPageRef.current + 1
     loadingMoreRef.current = true
     setLoadingMore(true)
     setLoadMoreError(false)
     try {
-      const response = await searchItems({
-        q: query,
-        page: nextPage,
-        perpage: 48,
-        type: selectedType || undefined,
-        field: searchField
-      })
-      if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
-      const existing = resultsRef.current
+      let existing = resultsRef.current
       const seenIds = new Set(existing.map(item => item.id))
-      const freshItems = response.items.filter(item => {
-        if (seenIds.has(item.id)) return false
-        seenIds.add(item.id)
-        return true
-      })
-      const merged = freshItems.length > 0 ? [...existing, ...freshItems] : existing
-      const pageNum = Math.max(nextPage, response.pagination?.current || nextPage)
-      const pagesTotal = Math.max(pageNum, response.pagination?.total || pageNum)
-      currentPageRef.current = pageNum
-      totalPagesRef.current = pagesTotal
-      hasMoreRef.current = pageNum < pagesTotal
-      setCurrentPage(pageNum)
-      setTotalPages(pagesTotal)
-      setResults(merged)
-      setLoadMoreError(false)
+      let scanned = 0
+      let addedAny = false
+      let pageNum = currentPageRef.current
+      let pagesTotal = totalPagesRef.current
+      let more = pageNum < pagesTotal
 
-      const sortedMerged = sortMovieItems(merged, sortModeRef.current)
-      const targetId = focusedItemIdRef.current
-      if (targetId !== null) {
-        const restoredIdx = sortedMerged.findIndex(item => item.id === targetId)
-        if (restoredIdx >= 0) {
-          setResultIndex(restoredIdx)
+      while (scanned < MAX_EMPTY_FILTERED_SCAN_PAGES && more) {
+        const nextPage = pageNum + 1
+        const response = await searchItems({
+          q: query,
+          page: nextPage,
+          perpage: 48,
+          type: selectedType || undefined,
+          field: searchField
+        })
+        if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
+        scanned += 1
+        const freshItems = response.items.filter(item => {
+          if (seenIds.has(item.id)) return false
+          seenIds.add(item.id)
+          return true
+        })
+        pageNum = Math.max(nextPage, response.pagination?.current || nextPage)
+        pagesTotal = Math.max(pageNum, response.pagination?.total || pageNum)
+        more = pageNum < pagesTotal
+        currentPageRef.current = pageNum
+        totalPagesRef.current = pagesTotal
+        hasMoreRef.current = more
+        if (freshItems.length > 0) {
+          existing = [...existing, ...freshItems]
+          addedAny = true
+          break
         }
       }
-      if (focusAreaRef.current === 'loadMoreRetry' && sortedMerged.length > 0) {
-        setFocusArea('results')
+
+      setCurrentPage(pageNum)
+      setTotalPages(pagesTotal)
+      if (addedAny) {
+        setResults(existing)
+      }
+      setLoadMoreError(false)
+
+      const sortedMerged = sortMovieItems(existing, sortModeRef.current)
+      const pendingRestore = pendingRestoreRef.current
+      const matchesRestore = Boolean(
+        pendingRestore &&
+        pendingRestore.queryKey === queryKey &&
+        pendingRestore.sortMode === sortModeRef.current
+      )
+      if (matchesRestore && pendingRestore) {
+        const itemIdx = pendingRestore.itemId != null
+          ? sortedMerged.findIndex(item => item.id === pendingRestore.itemId)
+          : -1
+        if (itemIdx >= 0) {
+          pendingRestoreRef.current = null
+          setResultIndex(itemIdx)
+          focusedItemIdRef.current = sortedMerged[itemIdx]?.id ?? null
+          setScrollWithFocus(true)
+          setFocusArea('results')
+        } else if (
+          (pendingRestore.itemId == null && sortedMerged.length > pendingRestore.index) ||
+          (pendingRestore.itemId != null && sortedMerged.length > pendingRestore.index + 48)
+        ) {
+          pendingRestoreRef.current = null
+          const targetIdx = Math.min(pendingRestore.index, sortedMerged.length - 1)
+          setResultIndex(targetIdx)
+          focusedItemIdRef.current = sortedMerged[targetIdx]?.id ?? null
+          setScrollWithFocus(true)
+          setFocusArea('results')
+        } else if (!more) {
+          pendingRestoreRef.current = null
+          const clamped = sortedMerged.length === 0 ? 0 : Math.min(pendingRestore.index, sortedMerged.length - 1)
+          setResultIndex(clamped)
+          focusedItemIdRef.current = sortedMerged[clamped]?.id ?? null
+          setFocusArea(sortedMerged.length > 0 ? 'results' : 'query')
+        }
+      } else {
+        const targetId = focusedItemIdRef.current
+        if (targetId !== null) {
+          const restoredIdx = sortedMerged.findIndex(item => item.id === targetId)
+          if (restoredIdx >= 0) {
+            setResultIndex(restoredIdx)
+          }
+        }
+        if (focusAreaRef.current === 'loadMoreRetry') {
+          if (sortedMerged.length > 0 && addedAny) {
+            setFocusArea('results')
+          } else if (!more && sortedMerged.length === 0) {
+            setFocusArea('query')
+          }
+        }
       }
     } catch (err) {
       if (requestIdRef.current !== requestId || currentQueryKeyRef.current !== queryKey) return
       if (import.meta.env.DEV) console.error('Search loadMore failed:', err)
       setLoadMoreError(true)
+      if (pendingRestoreRef.current) {
+        setFocusArea('loadMoreRetry')
+      }
     } finally {
       if (requestIdRef.current === requestId) {
         loadingMoreRef.current = false
@@ -396,6 +563,9 @@ export function SearchScreen({
     // Invalidate any in-flight search immediately whenever query or filters change,
     // before the 500ms debounce timer fires, so slow responses for a superseded query are discarded.
     requestIdRef.current += 1
+    if (pendingRestoreRef.current && pendingRestoreRef.current.queryKey !== currentQueryKey) {
+      pendingRestoreRef.current = null
+    }
     resetPaginationState()
 
     if (query.trim().length >= 2) {
@@ -405,6 +575,7 @@ export function SearchScreen({
         void performSearch(query, selectedType, searchField)
       }, delay)
     } else {
+      pendingRestoreRef.current = null
       loadingRef.current = false
       setLoading(false)
       setSearchFailed(false)
@@ -418,12 +589,26 @@ export function SearchScreen({
         clearTimeout(searchTimeoutRef.current)
       }
     }
-  }, [query, selectedType, searchField, performSearch, resetPaginationState])
+  }, [query, selectedType, searchField, currentQueryKey, performSearch, resetPaginationState])
 
-  // Auto-load next page (one page at a time) when user reaches the bottom row of results (#81).
+  // Auto-load next page when restoring a deep focus index beyond page 1 OR when user reaches the bottom row (#81).
   useEffect(() => {
-    if (focusArea !== 'results' || !resultsMatchCurrentQuery) return
+    if (!resultsMatchCurrentQuery) return
     if (loading || loadingMore || !hasMore || loadMoreError) return
+    const pendingRestore = pendingRestoreRef.current
+    if (
+      pendingRestore &&
+      pendingRestore.queryKey === currentQueryKey &&
+      pendingRestore.sortMode === sortMode &&
+      (
+        (pendingRestore.itemId != null && !displayedResults.some(item => item.id === pendingRestore.itemId)) ||
+        (pendingRestore.itemId == null && displayedResults.length <= pendingRestore.index)
+      )
+    ) {
+      void loadMoreSearch()
+      return
+    }
+    if (focusArea !== 'results') return
     if (displayedResults.length === 0) return
     const safePerRow = Math.max(1, resultsPerRow)
     const totalRows = Math.ceil(displayedResults.length / safePerRow)
@@ -431,7 +616,7 @@ export function SearchScreen({
     if (focusedRow >= totalRows - 1) {
       void loadMoreSearch()
     }
-  }, [focusArea, resultsMatchCurrentQuery, loading, loadingMore, hasMore, loadMoreError, displayedResults.length, resultsPerRow, resultIndex, loadMoreSearch])
+  }, [focusArea, resultsMatchCurrentQuery, currentQueryKey, sortMode, loading, loadingMore, hasMore, loadMoreError, displayedResults.length, resultsPerRow, resultIndex, loadMoreSearch])
 
   useEffect(() => {
     if (focusArea !== 'loadMoreRetry') return
@@ -542,6 +727,7 @@ export function SearchScreen({
 
     if (focusArea === 'loadMoreRetry') {
       const returnToResults = () => {
+        cancelPendingRestore()
         const list = displayedResultsRef.current
         if (list.length === 0) {
           setFocusArea('query')
@@ -550,7 +736,13 @@ export function SearchScreen({
         const targetId = focusedItemIdRef.current
         if (targetId !== null) {
           const idx = list.findIndex(item => item.id === targetId)
-          if (idx >= 0) setResultIndex(idx)
+          if (idx >= 0) {
+            setResultIndex(idx)
+          } else {
+            setResultIndex(Math.min(resultIndex, list.length - 1))
+          }
+        } else {
+          setResultIndex(Math.min(resultIndex, list.length - 1))
         }
         setScrollWithFocus(true)
         setFocusArea('results')
@@ -586,11 +778,14 @@ export function SearchScreen({
         onRight: moveToFirstFilter,
         onUp: moveToFirstFilter,
         onDown: () => {
+          cancelPendingRestore()
           if (searchFailed && !loading) {
             leaveQueryForNavigation('retry')
           } else if (displayedResults.length > 0 && resultsMatchCurrentQuery) {
             leaveQueryForNavigation('results')
             setResultIndex(0)
+          } else if (displayedResults.length === 0 && resultsMatchCurrentQuery && !loading && (hasMore || loadMoreError)) {
+            leaveQueryForNavigation('loadMoreRetry')
           } else if (isQueryInputFocused()) {
             queryInputRef.current?.blur()
           }
@@ -602,25 +797,37 @@ export function SearchScreen({
       }
     }
 
+    const safeGridFocusIndex = displayedResults.length > 0
+      ? Math.max(0, Math.min(resultIndex, displayedResults.length - 1))
+      : 0
     return {
       ...createGridNavigationHandlers({
         itemCount: displayedResults.length,
         itemsPerRow: resultsPerRow,
-        focusedIndex: resultIndex,
+        focusedIndex: safeGridFocusIndex,
         setFocusedIndex: (index) => {
+          cancelPendingRestore()
           setScrollWithFocus(true)
           setResultIndex(index)
         },
         onSelect: (index) => {
           if (!resultsMatchCurrentQuery) return
+          if (pendingRestoreRef.current) return
           const item = displayedResults[index]
           if (item) {
             onSelectItem(item.id, item)
           }
         },
-        onLeftEdge: onNavigateToMenu,
-        onTopEdge: () => setFocusArea('query'),
+        onLeftEdge: () => {
+          cancelPendingRestore()
+          onNavigateToMenu()
+        },
+        onTopEdge: () => {
+          cancelPendingRestore()
+          setFocusArea('query')
+        },
         onBottomEdge: () => {
+          cancelPendingRestore()
           if (loadMoreError) {
             setFocusArea('loadMoreRetry')
           } else if (hasMore && !loadingMore && !loading && resultsMatchCurrentQuery) {
@@ -628,10 +835,10 @@ export function SearchScreen({
           }
         }
       }),
-      onBack: exitDirectlyOnBack ? onBack : () => setFocusArea('query'),
+      onBack: exitDirectlyOnBack ? onBack : () => { cancelPendingRestore(); setFocusArea('query') },
       ...sortColorHandlers
     }
-  }, [focusArea, hasTypeFilter, searchFailed, loading, loadingMore, hasMore, loadMoreError, retrySearch, loadMoreSearch, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
+  }, [focusArea, hasTypeFilter, searchFailed, loading, loadingMore, hasMore, loadMoreError, retrySearch, loadMoreSearch, cancelPendingRestore, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -845,9 +1052,33 @@ export function SearchScreen({
           </div>
         )}
 
-        {!loading && !searchFailed && hasSearched && results.length === 0 && (
+        {!loading && !searchFailed && hasSearched && results.length === 0 && !hasMore && !loadMoreError && (
           <div class="search-empty">
             <span>{t.searchNoResults}</span>
+          </div>
+        )}
+
+        {!loading && !searchFailed && hasSearched && results.length === 0 && (hasMore || loadMoreError) && (
+          <div class="search-error search-empty-more" role={loadMoreError ? 'alert' : 'status'}>
+            {loadingMore ? (
+              <div class="category-loading-more search-loading-more">
+                <div class="category-spinner-small" />
+                <span>{t.loadingMore}</span>
+              </div>
+            ) : (
+              <>
+                {loadMoreError && <span class="error-message">{t.errorLoading}</span>}
+                <button
+                  ref={loadMoreRetryRef}
+                  type="button"
+                  class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
+                  onMouseEnter={() => setFocusArea('loadMoreRetry')}
+                  onClick={() => { void loadMoreSearch() }}
+                >
+                  {loadMoreError ? t.retry : t.loadMore}
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -855,7 +1086,11 @@ export function SearchScreen({
           <>
             <VirtualGrid
               items={displayedResults}
-              focusedIndex={focusArea === 'results' ? resultIndex : -1}
+              focusedIndex={
+                focusArea === 'results' && !pendingRestoreRef.current
+                  ? resultIndex
+                  : -1
+              }
               itemsPerRow={resultsPerRow}
               cardWidth={cardWidth > 0 ? cardWidth : 240}
               containerClass="search-results-grid"

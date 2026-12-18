@@ -82,6 +82,10 @@ const EVENT_SCHEMAS = {
     stage: { kind: 'enum', values: STARTUP_STAGES },
     elapsedMs: { kind: 'number', min: 0, max: 600000 }
   },
+  'vod-engine-switch': {
+    from: { kind: 'enum', values: LIVE_ENGINES },
+    to: { kind: 'enum', values: LIVE_ENGINES }
+  },
   'vod-mse-load': {
     resume: { kind: 'number', min: 0, max: 86400 },
     paused: { kind: 'boolean' }
@@ -127,8 +131,11 @@ const EVENT_SCHEMAS = {
 
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i
 const URL_IN_TEXT_RE = /\b(?:https?|rtmp|rtsp|ws|wss|file):\/\/\S+/gi
-const HEADER_SECRET_RE = /\b(?:authorization|cookie|set-cookie|x-api-key)\s*:\s*[^\r\n;,]+/gi
+// Redact sensitive headers all the way to the end of the line BEFORE control-char stripping (#79).
+const HEADER_SECRET_RE = /\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-kinowatch-diag-token)\s*:[^\r\n]*/gi
 const BEARER_OR_QUERY_SECRET_RE = /\b(?:bearer\s+\S+|(?:access_token|refresh_token|token|sig|signature|key|password)=[^&\s]+)/gi
+const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/
+const AVPLAY_METHOD_CODE_RE = /^AVPlay\(([A-Za-z0-9_]{1,24})\):\s*([A-Za-z0-9_.:-]{1,40})$/
 
 export const DEFAULT_ALLOWED_ORIGINS = [
   'file://',
@@ -148,12 +155,23 @@ function stripControlChars(text) {
 }
 
 export function scrubText(value, maxLen = 80) {
-  return stripControlChars(
-    String(value)
-      .replace(URL_IN_TEXT_RE, '[redacted-url]')
-      .replace(HEADER_SECRET_RE, '[redacted-header]')
-      .replace(BEARER_OR_QUERY_SECRET_RE, '[redacted]')
-  ).slice(0, maxLen)
+  // Run header & URL redaction BEFORE stripping CR/LF so multi-value Cookie/Authorization lines redact to EOL.
+  const redacted = String(value)
+    .replace(HEADER_SECRET_RE, '[redacted-header]')
+    .replace(URL_IN_TEXT_RE, '[redacted-url]')
+    .replace(BEARER_OR_QUERY_SECRET_RE, '[redacted]')
+  return stripControlChars(redacted).slice(0, maxLen)
+}
+
+function normalizeSafeErrorCode(raw) {
+  const scrubbed = scrubText(raw, 120)
+  if (!scrubbed || scrubbed.includes('[redacted')) return undefined
+  const avplayMatch = AVPLAY_METHOD_CODE_RE.exec(scrubbed)
+  if (avplayMatch) {
+    const normalized = `AVPlay.${avplayMatch[1]}:${avplayMatch[2]}`
+    return SAFE_CODE_RE.test(normalized) ? normalized : undefined
+  }
+  return SAFE_CODE_RE.test(scrubbed) ? scrubbed : undefined
 }
 
 function validateField(spec, value) {
@@ -176,8 +194,7 @@ function validateField(spec, value) {
       return Math.round(value)
     }
     if (typeof value === 'string') {
-      const cleaned = scrubText(value, 80)
-      return cleaned || undefined
+      return normalizeSafeErrorCode(value)
     }
     return undefined
   }
@@ -263,7 +280,7 @@ export function createDiagnosticsServer({
       response.setHeader('Access-Control-Allow-Origin', matchedOrigin)
       response.setHeader('Vary', 'Origin')
       response.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
-      response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Kinowatch-Diag-Token')
+      response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Kinowatch-Diag-Token, X-Kinowatch-Diag-Build')
     }
 
     if (request.method === 'OPTIONS') {
