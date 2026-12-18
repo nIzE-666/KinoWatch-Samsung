@@ -16,6 +16,13 @@ interface VirtualGridProps<T> {
   scrollContainerRef?: RefObject<HTMLElement>
   /** When false, skip auto-scroll (pointer hover must not edge-cascade). */
   scrollToFocused?: boolean
+  /** When false, do not scale shared-parent scrollTop on measured row-height changes. */
+  compensateScroll?: boolean
+}
+
+interface RowBand {
+  startRow: number
+  endRow: number
 }
 
 function resolveScrollContainer(
@@ -26,6 +33,69 @@ function resolveScrollContainer(
   return (scrollContainerRef?.current
     || root.closest('.category-scroll')
     || root.closest('.category-screen')) as HTMLElement | null
+}
+
+function computeGridOffsetTop(root: HTMLElement, container: HTMLElement): number {
+  const rootRect = root.getBoundingClientRect()
+  const containerRect = container.getBoundingClientRect()
+  if (rootRect.top !== 0 || containerRect.top !== 0 || rootRect.height > 0 || containerRect.height > 0) {
+    return Math.max(0, rootRect.top - containerRect.top + container.scrollTop)
+  }
+  let offset = 0
+  let el: HTMLElement | null = root
+  while (el && el !== container) {
+    offset += el.offsetTop || 0
+    el = el.offsetParent as HTMLElement | null
+  }
+  return Math.max(0, offset)
+}
+
+export function computeVirtualBands(
+  itemCount: number,
+  itemsPerRow: number,
+  rowHeight: number,
+  renderBuffer: number,
+  localTop: number,
+  viewportHeight: number,
+  focusedIndex: number
+): RowBand[] {
+  const safePerRow = Math.max(1, itemsPerRow)
+  const totalRows = Math.ceil(itemCount / safePerRow)
+  if (totalRows <= 0) return []
+
+  const safeRowHeight = Math.max(1, rowHeight)
+  const bufferRows = Math.max(1, Math.ceil(renderBuffer / safePerRow))
+  const rawStartRow = Math.floor(localTop / safeRowHeight) - bufferRows
+  const rawEndRow = Math.ceil((localTop + viewportHeight) / safeRowHeight) + bufferRows
+  const visStartRow = Math.max(0, Math.min(totalRows, rawStartRow))
+  const visEndRow = Math.max(visStartRow, Math.min(totalRows, rawEndRow))
+
+  if (focusedIndex < 0 || focusedIndex >= itemCount) {
+    return visEndRow > visStartRow ? [{ startRow: visStartRow, endRow: visEndRow }] : []
+  }
+
+  const focusedRow = Math.floor(focusedIndex / safePerRow)
+  const focusPad = Math.min(bufferRows, 1)
+  const focusStartRow = Math.max(0, focusedRow - focusPad)
+  const focusEndRow = Math.min(totalRows, focusedRow + focusPad + 1)
+
+  if (visEndRow <= visStartRow) {
+    return [{ startRow: focusStartRow, endRow: focusEndRow }]
+  }
+
+  // Overlap or adjacent -> single contiguous band.
+  // Disjoint -> two compact separate bands so jumping to far focus (e.g. index 600) never
+  // materializes the entire intervening slice [0..630) (#56).
+  if (focusStartRow <= visEndRow && focusEndRow >= visStartRow) {
+    return [{
+      startRow: Math.min(visStartRow, focusStartRow),
+      endRow: Math.max(visEndRow, focusEndRow)
+    }]
+  }
+
+  return focusStartRow < visStartRow
+    ? [{ startRow: focusStartRow, endRow: focusEndRow }, { startRow: visStartRow, endRow: visEndRow }]
+    : [{ startRow: visStartRow, endRow: visEndRow }, { startRow: focusStartRow, endRow: focusEndRow }]
 }
 
 export function VirtualGrid<T>({
@@ -40,41 +110,47 @@ export function VirtualGrid<T>({
   emptyMessage,
   cardWidth,
   scrollContainerRef,
-  scrollToFocused = true
+  scrollToFocused = true,
+  compensateScroll = true
 }: VirtualGridProps<T>) {
   const [measuredRowHeight, setMeasuredRowHeight] = useState(0)
   const rowHeight = measuredRowHeight || itemHeight
   const rootRef = useRef<HTMLDivElement>(null)
-  const [scrollMetrics, setScrollMetrics] = useState({ top: 0, height: 800 })
+  const [scrollMetrics, setScrollMetrics] = useState({ localTop: 0, height: 800 })
 
   // Stale row height after side-menu expand makes totalHeight too small → sections overlap.
   useEffect(() => {
     setMeasuredRowHeight(0)
   }, [itemsPerRow, cardWidth])
 
-  // Virtualize from scroll position so wheel/pointer scroll works on large lists.
+  const syncScrollMetrics = useCallback(() => {
+    const root = rootRef.current
+    const container = resolveScrollContainer(root, scrollContainerRef)
+    if (!root || !container) return
+    const gridOffsetTop = computeGridOffsetTop(root, container)
+    const localTop = container.scrollTop - gridOffsetTop
+    const height = container.clientHeight || 800
+    setScrollMetrics(prev => (
+      prev.localTop === localTop && prev.height === height ? prev : { localTop, height }
+    ))
+  }, [scrollContainerRef])
+
+  // Virtualize from grid-local scroll position so multiple grids sharing a parent work cleanly (#56).
   useEffect(() => {
     const root = rootRef.current
     const container = resolveScrollContainer(root, scrollContainerRef)
     if (!container) return
 
     let frame = 0
-    const sync = () => {
-      frame = 0
-      setScrollMetrics(prev => {
-        const top = container.scrollTop
-        const height = container.clientHeight || 800
-        if (prev.top === top && prev.height === height) return prev
-        return { top, height }
+    const onScroll = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        syncScrollMetrics()
       })
     }
 
-    const onScroll = () => {
-      if (frame) return
-      frame = window.requestAnimationFrame(sync)
-    }
-
-    sync()
+    syncScrollMetrics()
     container.addEventListener('scroll', onScroll)
     window.addEventListener('resize', onScroll)
     window.addEventListener('kpuppy-content-resize', onScroll)
@@ -84,62 +160,67 @@ export function VirtualGrid<T>({
       window.removeEventListener('resize', onScroll)
       window.removeEventListener('kpuppy-content-resize', onScroll)
     }
-  }, [scrollContainerRef, items.length, itemsPerRow, cardWidth])
+  }, [scrollContainerRef, items.length, itemsPerRow, cardWidth, syncScrollMetrics])
 
-  const getVisibleRange = useCallback(() => {
-    const bufferRows = Math.ceil(renderBuffer / itemsPerRow)
-    const totalRows = Math.max(1, Math.ceil(items.length / itemsPerRow))
-    let startRow = Math.max(0, Math.floor(scrollMetrics.top / rowHeight) - bufferRows)
-    let endRow = Math.min(
-      totalRows,
-      Math.ceil((scrollMetrics.top + scrollMetrics.height) / rowHeight) + bufferRows
-    )
-    // Keep the focused cell mounted for D-pad / scroll-into-view, without
-    // expanding to the entire list when focus is far from the viewport or unfocused (-1).
-    if (focusedIndex >= 0 && focusedIndex < items.length) {
-      const focusedRow = Math.floor(focusedIndex / itemsPerRow)
-      if (focusedRow < startRow) startRow = Math.max(0, focusedRow - bufferRows)
-      if (focusedRow >= endRow) endRow = Math.min(totalRows, focusedRow + bufferRows + 1)
-    }
-    const startIndex = startRow * itemsPerRow
-    const endIndex = Math.min(items.length, endRow * itemsPerRow)
-    return { startIndex, endIndex, startRow }
-  }, [focusedIndex, itemsPerRow, items.length, renderBuffer, rowHeight, scrollMetrics.height, scrollMetrics.top])
+  const bands = computeVirtualBands(
+    items.length,
+    itemsPerRow,
+    rowHeight,
+    renderBuffer,
+    scrollMetrics.localTop,
+    scrollMetrics.height,
+    focusedIndex
+  )
 
   useEffect(() => {
     if (measuredRowHeight > 0) return
     const root = rootRef.current
     if (!root || items.length === 0) return
 
-    const cells = root.querySelectorAll('[data-category-index]')
+    // Measure strictly inside a single contiguous band so disjoint bands never skew row height.
+    const bandEl = root.querySelector('[data-virtual-band]')
+    if (!bandEl) return
+    const cells = bandEl.querySelectorAll('[data-category-index]')
     if (cells.length > itemsPerRow) {
-      const firstRowTop = cells[0].getBoundingClientRect().top
-      const secondRowTop = cells[itemsPerRow].getBoundingClientRect().top
-      const measured = secondRowTop - firstRowTop
-      if (measured > 0 && Math.abs(measured - rowHeight) > 1) {
-        setMeasuredRowHeight(measured)
+      const idx0 = Number(cells[0].getAttribute('data-category-index'))
+      const idxNext = Number(cells[itemsPerRow].getAttribute('data-category-index'))
+      if (idxNext - idx0 === itemsPerRow) {
+        const firstRowTop = cells[0].getBoundingClientRect().top
+        const secondRowTop = cells[itemsPerRow].getBoundingClientRect().top
+        const measured = secondRowTop - firstRowTop
+        if (measured > 0 && Math.abs(measured - rowHeight) > 1) {
+          setMeasuredRowHeight(measured)
+          return
+        }
       }
-    } else if (cells.length > 0) {
+    }
+    if (cells.length > 0) {
       const measured = cells[0].getBoundingClientRect().height + 32
       if (measured > 32 && Math.abs(measured - rowHeight) > 1) {
         setMeasuredRowHeight(measured)
       }
     }
-  }, [measuredRowHeight, itemsPerRow, rowHeight, items.length, cardWidth])
+  }, [measuredRowHeight, itemsPerRow, rowHeight, items.length, cardWidth, bands.length])
 
   // Keep the same row under the viewport when measured height replaces the estimate.
+  // Only the designated scroll owner compensates, and only within its own local coordinates (#56).
   const appliedHeightRef = useRef(itemHeight)
   useLayoutEffect(() => {
     const next = measuredRowHeight || itemHeight
     const prev = appliedHeightRef.current
-    if (prev > 0 && Math.abs(next - prev) > 1) {
-      const container = resolveScrollContainer(rootRef.current, scrollContainerRef)
-      if (container) {
-        container.scrollTop = container.scrollTop * (next / prev)
+    if (compensateScroll && prev > 0 && Math.abs(next - prev) > 1) {
+      const root = rootRef.current
+      const container = resolveScrollContainer(root, scrollContainerRef)
+      if (root && container && container.scrollTop > 0) {
+        const gridOffsetTop = computeGridOffsetTop(root, container)
+        const localScroll = container.scrollTop - gridOffsetTop
+        if (localScroll > 0) {
+          container.scrollTop = gridOffsetTop + localScroll * (next / prev)
+        }
       }
     }
     appliedHeightRef.current = next
-  }, [measuredRowHeight, itemHeight, scrollContainerRef])
+  }, [compensateScroll, measuredRowHeight, itemHeight, scrollContainerRef])
 
   useEffect(() => {
     if (!scrollToFocused) return
@@ -149,7 +230,7 @@ export function VirtualGrid<T>({
     const container = resolveScrollContainer(root, scrollContainerRef)
     if (!container) return
 
-    const focusedCell = root.querySelector(`[data-category-index="${focusedIndex}"]`) as HTMLElement
+    const focusedCell = root.querySelector(`[data-category-index="${focusedIndex}"]`) as HTMLElement | null
     if (!focusedCell) return
 
     const containerTop = container.getBoundingClientRect().top
@@ -160,20 +241,23 @@ export function VirtualGrid<T>({
     const viewBottom = viewTop + container.clientHeight
     const pad = 24
 
+    let nextTop = container.scrollTop
     if (cellTop < viewTop + pad) {
-      container.scrollTop = Math.max(0, cellTop - pad)
+      nextTop = Math.max(0, cellTop - pad)
     } else if (cellBottom > viewBottom - pad) {
-      container.scrollTop = cellBottom - container.clientHeight + pad
+      nextTop = cellBottom - container.clientHeight + pad
     }
-  }, [focusedIndex, itemsPerRow, rowHeight, items.length, cardWidth, scrollContainerRef, scrollToFocused])
+    if (Math.abs(nextTop - container.scrollTop) > 0.5) {
+      container.scrollTop = nextTop
+      syncScrollMetrics()
+    }
+  }, [focusedIndex, itemsPerRow, rowHeight, items.length, cardWidth, scrollContainerRef, scrollToFocused, syncScrollMetrics])
 
   if (items.length === 0 && emptyMessage) {
     return <div class="category-empty">{emptyMessage}</div>
   }
 
-  const { startIndex, endIndex, startRow } = getVisibleRange()
-  const visibleItems = items.slice(startIndex, endIndex)
-  const totalHeight = Math.ceil(items.length / itemsPerRow) * rowHeight
+  const totalHeight = Math.ceil(items.length / Math.max(1, itemsPerRow)) * rowHeight
 
   return (
     <div
@@ -181,25 +265,34 @@ export function VirtualGrid<T>({
       ref={rootRef}
       style={{ height: `${totalHeight}px`, position: 'relative' }}
     >
-      <div
-        class={containerClass}
-        style={{
-          position: 'absolute',
-          top: `${startRow * rowHeight}px`,
-          left: 0,
-          right: 0,
-          ...(cardWidth ? { '--card-width': `${cardWidth}px` } : {})
-        }}
-      >
-        {visibleItems.map((item, index) => {
-          const actualIndex = startIndex + index
-          return (
-            <div key={getItemKey(item, actualIndex)} data-category-index={actualIndex}>
-              {renderItem(item, actualIndex, focusedIndex === actualIndex)}
-            </div>
-          )
-        })}
-      </div>
+      {bands.map(band => {
+        const startIndex = band.startRow * itemsPerRow
+        const endIndex = Math.min(items.length, band.endRow * itemsPerRow)
+        const slice = items.slice(startIndex, endIndex)
+        return (
+          <div
+            key={`band-${band.startRow}`}
+            data-virtual-band={band.startRow}
+            class={containerClass}
+            style={{
+              position: 'absolute',
+              top: `${band.startRow * rowHeight}px`,
+              left: 0,
+              right: 0,
+              ...(cardWidth ? { '--card-width': `${cardWidth}px` } : {})
+            }}
+          >
+            {slice.map((item, index) => {
+              const actualIndex = startIndex + index
+              return (
+                <div key={getItemKey(item, actualIndex)} data-category-index={actualIndex}>
+                  {renderItem(item, actualIndex, focusedIndex === actualIndex)}
+                </div>
+              )
+            })}
+          </div>
+        )
+      })}
     </div>
   )
 }

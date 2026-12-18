@@ -50,6 +50,9 @@ const PAUSE_STALE_MS = 10000
 const ZAP_DEBOUNCE_MS = 300
 const OVERLAY_AUTO_HIDE_MS = 4500
 const ENGINE_SETTLE_MS = 50
+const CHANNEL_PANEL_WINDOW_RADIUS = 15
+const CHANNEL_PANEL_WINDOW_THRESHOLD = 40
+const CHANNEL_PANEL_ITEM_HEIGHT = 56
 
 const AVPLAY_FORMAT_ERROR_CODES = new Set([
   'PLAYER_ERROR_NOT_SUPPORTED_FORMAT',
@@ -139,6 +142,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   const [buttonIndex, setButtonIndex] = useState(0)
   const [channelsOpen, setChannelsOpen] = useState(false)
   const [channelPanelIndex, setChannelPanelIndex] = useState(initialIndex)
+  const [channelScrollAnchor, setChannelScrollAnchor] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [clockNow, setClockNow] = useState(() => Date.now())
@@ -1281,17 +1285,22 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     const list = latestProps.current.channels || []
     if (!list.length) return
     setToolbar(false)
+    setChannelScrollAnchor(null)
     setChannelPanelIndex(Math.max(0, Math.min(committedIndexRef.current, list.length - 1)))
     setChannelsOpen(true)
     setVisible(true)
   }, [])
 
-  const toolbarButtons = [
-    { id: 'refresh', label: `↻ ${t.liveRefresh}`, apply: handleManualRefresh },
-    ...(channels.length > 0 ? [{ id: 'channels', label: t.liveChannels, apply: openChannelsList }] : []),
-    { id: 'engine', label: `${t.liveEngine}: ${engine === 'mse' ? 'MSE' : 'AVPlay'}`, apply: handleToggleEngine }
-  ]
-  const safeButtonIndex = Math.min(buttonIndex, Math.max(0, toolbarButtons.length - 1))
+  const overlayVisible = Boolean(visible || error || notice)
+  const toolbarButtonCount = channels.length > 0 ? 3 : 2
+  const toolbarButtons = (overlayVisible || toolbar)
+    ? [
+        { id: 'refresh', label: `↻ ${t.liveRefresh}`, apply: handleManualRefresh },
+        ...(channels.length > 0 ? [{ id: 'channels', label: t.liveChannels, apply: openChannelsList }] : []),
+        { id: 'engine', label: `${t.liveEngine}: ${engine === 'mse' ? 'MSE' : 'AVPlay'}`, apply: handleToggleEngine }
+      ]
+    : []
+  const safeButtonIndex = Math.min(buttonIndex, Math.max(0, toolbarButtonCount - 1))
 
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {})
   keydownRef.current = (event: KeyboardEvent) => {
@@ -1316,8 +1325,10 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       handlePause()
     } else if (channelsOpen) {
       if (key === KEY_CODES.UP) {
+        setChannelScrollAnchor(null)
         setChannelPanelIndex(prev => Math.max(0, prev - 1))
       } else if (key === KEY_CODES.DOWN) {
+        setChannelScrollAnchor(null)
         setChannelPanelIndex(prev => Math.min(Math.max(0, channels.length - 1), prev + 1))
       } else if (key === KEY_CODES.ENTER) {
         const chosen = channels[channelPanelIndex]
@@ -1335,7 +1346,7 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     } else if (key === KEY_CODES.LEFT || key === KEY_CODES.RIGHT) {
       if (toolbar) {
         const delta = key === KEY_CODES.LEFT ? -1 : 1
-        setButtonIndex(Math.max(0, Math.min(toolbarButtons.length - 1, safeButtonIndex + delta)))
+        setButtonIndex(Math.max(0, Math.min(toolbarButtonCount - 1, safeButtonIndex + delta)))
       } else {
         setVisible(true)
       }
@@ -1366,7 +1377,15 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const clockText = formatClockTime(new Date(clockNow))
+  const clockText = overlayVisible ? formatClockTime(new Date(clockNow)) : ''
+  const shouldWindowChannels = channelsOpen && channels.length > CHANNEL_PANEL_WINDOW_THRESHOLD
+  const channelAnchor = channelScrollAnchor !== null ? channelScrollAnchor : channelPanelIndex
+  const channelWindowEnd = shouldWindowChannels
+    ? Math.min(channels.length, Math.max(0, channelAnchor - CHANNEL_PANEL_WINDOW_RADIUS) + CHANNEL_PANEL_WINDOW_RADIUS * 2 + 1)
+    : channels.length
+  const channelWindowStart = shouldWindowChannels
+    ? Math.max(0, channelWindowEnd - (CHANNEL_PANEL_WINDOW_RADIUS * 2 + 1))
+    : 0
 
   return (
     <div class={`player-screen samsung-player samsung-live-player${engine === 'mse' ? ' live-engine-mse' : ''}`}>
@@ -1441,18 +1460,46 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       {channelsOpen && channels.length > 0 && (
         <div class="player-panel live-channels-panel">
           <h2 class="player-panel-title">{t.liveChannels}</h2>
-          <div class="player-panel-list">
-            {channels.map((channel, index) => (
-              <button
-                type="button"
-                key={channel.id}
-                class={`player-panel-item${index === channelPanelIndex ? ' selected focused' : ''}${index === displayIndex ? ' live-channel-active' : ''}`}
-                onClick={() => switchToChannel(channel, index, 0)}
-              >
-                <span class="live-channel-num">{index + 1}.</span>
-                <span class="live-channel-label">{channel.title}</span>
-              </button>
-            ))}
+          <div
+            class="player-panel-list"
+            onScroll={shouldWindowChannels ? (e) => {
+              const el = e.currentTarget
+              if (el.clientHeight <= 0) return
+              const approxCenter = Math.max(0, Math.min(channels.length - 1, Math.floor((el.scrollTop + el.clientHeight / 2) / CHANNEL_PANEL_ITEM_HEIGHT)))
+              setChannelScrollAnchor(prev => (prev !== null && Math.abs(prev - approxCenter) < 3 ? prev : approxCenter))
+            } : undefined}
+          >
+            {shouldWindowChannels && channelWindowStart > 0 && (
+              <div
+                key="channel-spacer-top"
+                class="player-panel-spacer"
+                aria-hidden="true"
+                style={{ height: `${channelWindowStart * CHANNEL_PANEL_ITEM_HEIGHT}px`, flexShrink: 0 }}
+              />
+            )}
+            {channels.slice(channelWindowStart, channelWindowEnd).map((channel, sliceIndex) => {
+              const index = channelWindowStart + sliceIndex
+              return (
+                <button
+                  type="button"
+                  key={channel.id}
+                  data-panel-index={index}
+                  class={`player-panel-item${index === channelPanelIndex ? ' selected focused' : ''}${index === displayIndex ? ' live-channel-active' : ''}`}
+                  onClick={() => switchToChannel(channel, index, 0)}
+                >
+                  <span class="live-channel-num">{index + 1}.</span>
+                  <span class="live-channel-label">{channel.title}</span>
+                </button>
+              )
+            })}
+            {shouldWindowChannels && channelWindowEnd < channels.length && (
+              <div
+                key="channel-spacer-bottom"
+                class="player-panel-spacer"
+                aria-hidden="true"
+                style={{ height: `${(channels.length - channelWindowEnd) * CHANNEL_PANEL_ITEM_HEIGHT}px`, flexShrink: 0 }}
+              />
+            )}
           </div>
         </div>
       )}

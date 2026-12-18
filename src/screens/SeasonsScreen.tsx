@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
-import { getItem, toggleWatched, clearHistoryForSeason, ItemDetails } from '../api/kinopub'
+import { getItem, toggleWatched, clearHistoryForSeason, Episode, ItemDetails } from '../api/kinopub'
 import { fetchTvMazeSchedule, getUpcomingEpisodesForSeason, type TvMazeEpisode } from '../api/tvmaze'
 import { EpisodeRow } from '../components/EpisodeRow'
 import { EpisodeCard } from '../components/EpisodeCard'
@@ -14,6 +14,8 @@ import { formatShortIsoDate } from '../utils/formatDate'
 import { formatImdbId } from '../utils/imdb'
 import '../styles/seasons.css'
 import '../styles/category.css'
+
+const DEFAULT_SEASON_ROW_HEIGHT = 310
 
 /** LG Magic Remote: red=1, green=2, yellow=3, blue=4 dots. */
 function RemoteKeyDots({ count }: { count: 1 | 2 | 3 | 4 }) {
@@ -54,6 +56,8 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const containerRef = useRef<HTMLDivElement>(null)
+  const seasonRowHeightsRef = useRef<Record<number, number>>({})
+  const [verticalScroll, setVerticalScroll] = useState({ top: 0, height: 960, hasLayout: false })
   /** Last focused episode per season row — same as home shelves. */
   const rowColMemory = useRef<Record<number, number>>({ 0: 0 })
 
@@ -177,6 +181,35 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       onPlay(itemId, season.number, episode.number)
     }
   }, [itemId, onPlay])
+
+  const hoverSeason0 = useCallback((episodeIndex: number) => hoverEpisode(0, episodeIndex), [hoverEpisode])
+  const selectSeason0 = useCallback((episodeIndex: number) => activateEpisode(0, episodeIndex), [activateEpisode])
+  const hoverSeason1 = useCallback((episodeIndex: number) => hoverEpisode(1, episodeIndex), [hoverEpisode])
+  const selectSeason1 = useCallback((episodeIndex: number) => activateEpisode(1, episodeIndex), [activateEpisode])
+
+  const renderSeason0Episode = useCallback((episode: Episode, index: number, focused: boolean) => (
+    <EpisodeCard
+      episode={episode}
+      seriesPoster={seriesPoster}
+      index={index}
+      focused={focused}
+      onHoverIndex={hoverSeason0}
+      onSelectIndex={selectSeason0}
+    />
+  ), [seriesPoster, hoverSeason0, selectSeason0])
+
+  const renderSeason1Episode = useCallback((episode: Episode, index: number, focused: boolean) => (
+    <EpisodeCard
+      episode={episode}
+      seriesPoster={seriesPoster}
+      index={index}
+      focused={focused}
+      onHoverIndex={hoverSeason1}
+      onSelectIndex={selectSeason1}
+    />
+  ), [seriesPoster, hoverSeason1, selectSeason1])
+
+  const getEpisodeKey = useCallback((episode: Episode) => episode.id, [])
 
   const focusSeasonRow = useCallback((newRow: number) => {
     const newRowEpisodeCount = seasons[newRow]?.episodes?.length || 0
@@ -516,6 +549,82 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     enabled: scrollWithFocus && upcomingFocusIndex === null
   })
 
+  useEffect(() => {
+    if (isGridMode || loading || seasons.length === 0) return
+    const el = containerRef.current
+    if (!el) return
+
+    let frame = 0
+    const sync = () => {
+      frame = 0
+      const top = el.scrollTop
+      const height = el.clientHeight || 960
+      const hasLayout = el.clientHeight > 0 && el.scrollHeight > el.clientHeight
+      setVerticalScroll(prev => (
+        prev.top === top && prev.height === height && prev.hasLayout === hasLayout
+          ? prev
+          : { top, height, hasLayout }
+      ))
+    }
+
+    const onScroll = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(sync)
+    }
+
+    sync()
+    el.addEventListener('scroll', onScroll)
+    window.addEventListener('resize', onScroll)
+    window.addEventListener('kpuppy-content-resize', onScroll)
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame)
+      el.removeEventListener('scroll', onScroll)
+      window.removeEventListener('resize', onScroll)
+      window.removeEventListener('kpuppy-content-resize', onScroll)
+    }
+  }, [isGridMode, loading, seasons.length])
+
+  const mountedSeasonIndices = useMemo(() => {
+    const mounted = new Set<number>()
+    if (isGridMode || seasons.length === 0) return mounted
+    const safeFocus = Math.max(0, Math.min(focusedRow, seasons.length - 1))
+    const start = Math.max(0, safeFocus === seasons.length - 1 ? safeFocus - 2 : safeFocus - 1)
+    const end = Math.min(seasons.length - 1, safeFocus === 0 ? safeFocus + 2 : safeFocus + 1)
+    for (let i = start; i <= end; i += 1) {
+      mounted.add(i)
+    }
+    if (verticalScroll.hasLayout) {
+      const viewTop = verticalScroll.top - DEFAULT_SEASON_ROW_HEIGHT
+      const viewBottom = verticalScroll.top + verticalScroll.height + DEFAULT_SEASON_ROW_HEIGHT
+      let y = 0
+      for (let i = 0; i < seasons.length; i += 1) {
+        const h = seasonRowHeightsRef.current[i] || DEFAULT_SEASON_ROW_HEIGHT
+        if (y + h >= viewTop && y <= viewBottom) {
+          mounted.add(i)
+        }
+        y += h
+      }
+    }
+    return mounted
+  }, [isGridMode, seasons.length, focusedRow, verticalScroll])
+
+  useEffect(() => {
+    if (isGridMode || loading || seasons.length === 0) return
+    const container = containerRef.current
+    if (!container) return
+    const nodes = container.querySelectorAll('[data-season-row]')
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i] as HTMLElement
+      if (node.classList.contains('episode-row-placeholder')) continue
+      const idx = Number(node.getAttribute('data-season-row'))
+      if (!Number.isFinite(idx)) continue
+      const h = node.getBoundingClientRect().height
+      if (h > 0) {
+        seasonRowHeightsRef.current[idx] = Math.round(h)
+      }
+    }
+  }, [isGridMode, loading, seasons.length, mountedSeasonIndices])
+
   if (loading) {
     return (
       <div class="seasons-screen">
@@ -667,19 +776,9 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
               itemsPerRow={episodesPerRow}
               renderBuffer={focusedRow === seasonIndex ? 24 : Math.max(episodesPerRow, 6)}
               scrollToFocused={scrollWithFocus && upcomingFocusIndex === null && focusedRow === seasonIndex}
-              renderItem={(episode, index, focused) => (
-                <EpisodeCard
-                  episode={episode}
-                  seriesPoster={seriesPoster}
-                  focused={focused}
-                  onHover={() => hoverEpisode(seasonIndex, index)}
-                  onSelect={() => {
-                    hoverEpisode(seasonIndex, index)
-                    onPlay(itemId, season.number, episode.number)
-                  }}
-                />
-              )}
-              getItemKey={(episode) => episode.id}
+              compensateScroll={seasons.length === 1 || focusedRow === seasonIndex}
+              renderItem={seasonIndex === 0 ? renderSeason0Episode : renderSeason1Episode}
+              getItemKey={getEpisodeKey}
               containerClass="category-grid seasons-episode-grid"
               cardWidth={episodeCardWidth}
             />
@@ -697,20 +796,35 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       {upcomingSection}
 
       <div class="seasons-container" ref={containerRef}>
-        {seasons.map((season, rowIndex) => (
-          <div key={season.number} data-season-row={rowIndex}>
-            <EpisodeRow
-              title={`${t.season} ${season.number}`}
-              episodes={season.episodes}
-              seriesPoster={seriesPoster}
-              rowIndex={rowIndex}
-              focusedIndex={upcomingFocusIndex === null && rowIndex === focusedRow ? focusedCol : null}
-              scrollToFocused={scrollWithFocus && upcomingFocusIndex === null && rowIndex === focusedRow}
-              onSelectRow={hoverEpisode}
-              onActivateRow={activateEpisode}
-            />
-          </div>
-        ))}
+        {seasons.map((season, rowIndex) => {
+          if (!mountedSeasonIndices.has(rowIndex)) {
+            const placeholderHeight = seasonRowHeightsRef.current[rowIndex] || DEFAULT_SEASON_ROW_HEIGHT
+            return (
+              <div
+                key={season.number}
+                data-season-row={rowIndex}
+                class="episode-row-placeholder"
+                style={{ height: `${placeholderHeight}px` }}
+                aria-hidden="true"
+              />
+            )
+          }
+          return (
+            <div key={season.number} data-season-row={rowIndex}>
+              <EpisodeRow
+                title={`${t.season} ${season.number}`}
+                episodes={season.episodes}
+                seriesPoster={seriesPoster}
+                rowIndex={rowIndex}
+                focusedIndex={upcomingFocusIndex === null && rowIndex === focusedRow ? focusedCol : null}
+                rememberedCol={rowColMemory.current[rowIndex] ?? 0}
+                scrollToFocused={scrollWithFocus && upcomingFocusIndex === null && rowIndex === focusedRow}
+                onSelectRow={hoverEpisode}
+                onActivateRow={activateEpisode}
+              />
+            </div>
+          )
+        })}
       </div>
       {clearSeasonDialog}
     </div>

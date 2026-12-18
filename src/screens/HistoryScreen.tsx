@@ -944,6 +944,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
               getItemKey={(item) => item.id}
               containerClass="category-grid history-series-grid"
               cardWidth={seriesCardWidth}
+              scrollContainerRef={containerRef}
+              scrollToFocused={hubFocus === 'series'}
+              compensateScroll={hubFocus === 'series' || (hubFocus !== 'movies' && moviesPreview.length === 0)}
             />
           )}
         </section>
@@ -974,6 +977,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
               getItemKey={(item) => item.id}
               containerClass="category-grid history-movies-grid"
               cardWidth={moviesCardWidth}
+              scrollContainerRef={containerRef}
+              scrollToFocused={hubFocus === 'movies'}
+              compensateScroll={hubFocus === 'movies'}
             />
           )}
         </section>

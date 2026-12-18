@@ -74,6 +74,7 @@ export const MovieCard = memo(function MovieCard({
   return (
     <div
       class={`movie-card ${focused ? 'focused' : ''}`}
+      data-card-index={index}
       onMouseEnter={handleHover}
       onClick={handleSelect}
     >

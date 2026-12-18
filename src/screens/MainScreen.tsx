@@ -45,6 +45,63 @@ interface RowConfig {
 
 const HOME_PER_PAGE = 20
 const PRIORITY_ROW_COUNT = 4
+const DEFAULT_ROW_HEIGHT = 445
+
+function isRenderableRow(row: ContentRow): boolean {
+  return row.loading || row.items.length > 0
+}
+
+function computeMountedRowIndices(
+  rows: ContentRow[],
+  focusedRow: number,
+  rowHeights: Record<number, number>,
+  verticalScroll: { top: number; height: number; hasLayout: boolean }
+): Set<number> {
+  const mounted = new Set<number>()
+  if (rows.length === 0) return mounted
+
+  const safeFocus = Math.max(0, Math.min(focusedRow, rows.length - 1))
+  mounted.add(safeFocus)
+
+  const prevNonEmpty: number[] = []
+  for (let i = safeFocus - 1; i >= 0; i -= 1) {
+    if (isRenderableRow(rows[i])) {
+      prevNonEmpty.push(i)
+      if (prevNonEmpty.length >= 2) break
+    }
+  }
+  const nextNonEmpty: number[] = []
+  for (let i = safeFocus + 1; i < rows.length; i += 1) {
+    if (isRenderableRow(rows[i])) {
+      nextNonEmpty.push(i)
+      if (nextNonEmpty.length >= 2) break
+    }
+  }
+
+  const aboveQuota = nextNonEmpty.length === 0 ? 2 : 1
+  const belowQuota = prevNonEmpty.length === 0 ? 2 : 1
+  for (let i = 0; i < Math.min(aboveQuota, prevNonEmpty.length); i += 1) {
+    mounted.add(prevNonEmpty[i])
+  }
+  for (let i = 0; i < Math.min(belowQuota, nextNonEmpty.length); i += 1) {
+    mounted.add(nextNonEmpty[i])
+  }
+
+  if (verticalScroll.hasLayout) {
+    const viewTop = verticalScroll.top - DEFAULT_ROW_HEIGHT
+    const viewBottom = verticalScroll.top + verticalScroll.height + DEFAULT_ROW_HEIGHT
+    let y = 0
+    for (let i = 0; i < rows.length; i += 1) {
+      const h = isRenderableRow(rows[i]) ? (rowHeights[i] || DEFAULT_ROW_HEIGHT) : 0
+      if (h > 0 && y + h >= viewTop && y <= viewBottom) {
+        mounted.add(i)
+      }
+      y += h
+    }
+  }
+
+  return mounted
+}
 
 function createHomeRowConfigs(): RowConfig[] {
   const lastMonth = monthAgoUnix()
@@ -137,6 +194,8 @@ export function MainScreen({
   /** Pointer hover must not auto-scroll (webOS edge cascade); keyboard/D-pad may. */
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const rowsContainerRef = useRef<HTMLDivElement>(null)
+  const rowHeightsRef = useRef<Record<number, number>>({})
+  const [verticalScroll, setVerticalScroll] = useState({ top: 0, height: 1080, hasLayout: false })
   const rowsRef = useRef(rows)
   rowsRef.current = rows
   const focusedRowRef = useRef(clampedInitialRow)
@@ -429,6 +488,61 @@ export function MainScreen({
   const allEmpty = allDone && rows.every(row => row.items.length === 0)
   const anyFailed = rows.some(row => row.failed)
 
+  useEffect(() => {
+    const el = rowsContainerRef.current
+    if (!el || !anyReady || allEmpty) return
+
+    let frame = 0
+    const sync = () => {
+      frame = 0
+      const top = el.scrollTop
+      const height = el.clientHeight || 1080
+      const hasLayout = el.clientHeight > 0 && el.scrollHeight > el.clientHeight
+      setVerticalScroll(prev => (
+        prev.top === top && prev.height === height && prev.hasLayout === hasLayout
+          ? prev
+          : { top, height, hasLayout }
+      ))
+    }
+
+    const onScroll = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(sync)
+    }
+
+    sync()
+    el.addEventListener('scroll', onScroll)
+    window.addEventListener('resize', onScroll)
+    window.addEventListener('kpuppy-content-resize', onScroll)
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame)
+      el.removeEventListener('scroll', onScroll)
+      window.removeEventListener('resize', onScroll)
+      window.removeEventListener('kpuppy-content-resize', onScroll)
+    }
+  }, [anyReady, allEmpty, rows.length])
+
+  const mountedRowIndices = useMemo(
+    () => computeMountedRowIndices(rows, focusedRow, rowHeightsRef.current, verticalScroll),
+    [rows, focusedRow, verticalScroll]
+  )
+
+  useEffect(() => {
+    const container = rowsContainerRef.current
+    if (!container || !anyReady || allEmpty) return
+    const nodes = container.querySelectorAll('[data-row]')
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i] as HTMLElement
+      if (node.classList.contains('movie-row-placeholder')) continue
+      const idx = Number(node.getAttribute('data-row'))
+      if (!Number.isFinite(idx)) continue
+      const h = node.getBoundingClientRect().height
+      if (h > 0) {
+        rowHeightsRef.current[idx] = Math.round(h)
+      }
+    }
+  }, [rows, mountedRowIndices, anyReady, allEmpty])
+
   useKeyboardNavigation(handlers, isActive && !allEmpty)
 
   useScrollToFocused({
@@ -470,20 +584,39 @@ export function MainScreen({
   return (
     <div class="main-screen">
       <div class="rows-container" ref={rowsContainerRef}>
-        {rows.map((row, rowIndex) => (
-          <div key={row.id} data-row={rowIndex}>
-            <MovieRow
-              title={t[row.titleKey]}
-              movies={row.items}
-              loading={row.loading}
-              rowIndex={rowIndex}
-              focusedIndex={rowIndex === focusedRow ? focusedCol : null}
-              scrollToFocused={scrollWithFocus && rowIndex === focusedRow}
-              onSelectRow={handleSelectRow}
-              onActivateRow={handleActivateRow}
-            />
-          </div>
-        ))}
+        {rows.map((row, rowIndex) => {
+          const mounted = mountedRowIndices.has(rowIndex)
+          if (!mounted) {
+            if (!row.loading && row.items.length === 0) {
+              return <div key={row.id} data-row={rowIndex} />
+            }
+            const placeholderHeight = rowHeightsRef.current[rowIndex] || DEFAULT_ROW_HEIGHT
+            return (
+              <div
+                key={row.id}
+                data-row={rowIndex}
+                class="movie-row-placeholder"
+                style={{ height: `${placeholderHeight}px` }}
+                aria-hidden="true"
+              />
+            )
+          }
+          return (
+            <div key={row.id} data-row={rowIndex}>
+              <MovieRow
+                title={t[row.titleKey]}
+                movies={row.items}
+                loading={row.loading}
+                rowIndex={rowIndex}
+                focusedIndex={rowIndex === focusedRow ? focusedCol : null}
+                rememberedCol={rowColMemory.current[rowIndex] ?? 0}
+                scrollToFocused={scrollWithFocus && rowIndex === focusedRow}
+                onSelectRow={handleSelectRow}
+                onActivateRow={handleActivateRow}
+              />
+            </div>
+          )
+        })}
       </div>
     </div>
   )

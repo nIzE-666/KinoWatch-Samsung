@@ -54,6 +54,7 @@ export const EpisodeCard = memo(function EpisodeCard({
   return (
     <div
       class={`episode-card ${focused ? 'focused' : ''} ${isWatched ? 'watched' : ''}`}
+      data-card-index={index}
       onMouseEnter={handleHover}
       onClick={handleSelect}
     >

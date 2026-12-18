@@ -5,6 +5,8 @@ interface UseScrollToFocusedOptions {
   containerRef: RefObject<HTMLElement>
   focusedIndex: number | null
   itemSelector: string
+  /** Optional attribute (e.g. 'data-card-index') matching exact absolute index for windowed rows. */
+  indexAttribute?: string
   direction?: 'vertical' | 'horizontal'
   center?: boolean
   itemCount?: number
@@ -16,6 +18,7 @@ export function useScrollToFocused({
   containerRef,
   focusedIndex,
   itemSelector,
+  indexAttribute,
   direction = 'vertical',
   center = true,
   itemCount,
@@ -28,9 +31,11 @@ export function useScrollToFocused({
     if (!container || focusedIndex === null) return
 
     const focusedItem = (
-      itemSelector === ':scope > *'
-        ? container.children[focusedIndex]
-        : container.querySelectorAll(itemSelector)[focusedIndex]
+      indexAttribute
+        ? container.querySelector(`[${indexAttribute}="${focusedIndex}"]`)
+        : itemSelector === ':scope > *'
+          ? container.children[focusedIndex]
+          : container.querySelectorAll(itemSelector)[focusedIndex]
     ) as HTMLElement | undefined
     if (!focusedItem) return
 
@@ -60,5 +65,5 @@ export function useScrollToFocused({
         container.scrollLeft = itemRight - container.clientWidth
       }
     }
-  }, [containerRef, focusedIndex, itemSelector, direction, center, itemCount, enabled])
+  }, [containerRef, focusedIndex, itemSelector, indexAttribute, direction, center, itemCount, enabled])
 }

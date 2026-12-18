@@ -1,5 +1,5 @@
 import { ComponentType, Fragment } from 'preact'
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useI18n } from '../i18n'
 import { useScrollToFocused } from '../hooks/useScrollToFocused'
 import { Translations } from '../i18n/translations'
@@ -110,17 +110,28 @@ interface SideMenuProps {
 
 export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) {
   const { t } = useI18n()
-  const [pinSideMenu, setPinSideMenu] = useState(() => getLocalSettings().pinSideMenu)
-  const [hiddenMenuItems, setHiddenMenuItems] = useState<string[]>(() => normalizeHiddenIds(getLocalSettings().hiddenMenuItems))
+  const [menuSettings, setMenuSettings] = useState(() => {
+    const initial = getLocalSettings()
+    return {
+      pinSideMenu: initial.pinSideMenu,
+      hiddenMenuItems: normalizeHiddenIds(initial.hiddenMenuItems)
+    }
+  })
   const [pointerActive, setPointerActive] = useState(false)
-  const isExpanded = pinSideMenu || focusedIndex !== null
+  const isExpanded = menuSettings.pinSideMenu || focusedIndex !== null
   const menuItemsRef = useRef<HTMLUListElement>(null)
 
   useEffect(() => {
     const sync = () => {
       const next = getLocalSettings()
-      setPinSideMenu(next.pinSideMenu)
-      setHiddenMenuItems(normalizeHiddenIds(next.hiddenMenuItems))
+      const nextHidden = normalizeHiddenIds(next.hiddenMenuItems)
+      setMenuSettings(prev => {
+        const samePin = prev.pinSideMenu === next.pinSideMenu
+        const sameHidden = prev.hiddenMenuItems.length === nextHidden.length
+          && prev.hiddenMenuItems.every((id, i) => id === nextHidden[i])
+        if (samePin && sameHidden) return prev
+        return { pinSideMenu: next.pinSideMenu, hiddenMenuItems: nextHidden }
+      })
     }
     window.addEventListener('kpuppy-settings-changed', sync)
     return () => window.removeEventListener('kpuppy-settings-changed', sync)
@@ -136,16 +147,29 @@ export function SideMenu({ selectedId, focusedIndex, onSelect }: SideMenuProps) 
   }, [])
 
   // Notify grids that content width changed (no window.resize, no ResizeObserver on webOS).
+  // Track and cancel BOTH nested requestAnimationFrame IDs on cleanup (#58).
   useEffect(() => {
-    const fire = () => window.dispatchEvent(new Event('kpuppy-content-resize'))
+    let disposed = false
+    const fire = () => {
+      if (!disposed) window.dispatchEvent(new Event('kpuppy-content-resize'))
+    }
     fire()
-    const raf = window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(fire)
+    let raf2 = 0
+    const raf1 = window.requestAnimationFrame(() => {
+      if (disposed) return
+      raf2 = window.requestAnimationFrame(fire)
     })
-    return () => window.cancelAnimationFrame(raf)
+    return () => {
+      disposed = true
+      window.cancelAnimationFrame(raf1)
+      if (raf2) window.cancelAnimationFrame(raf2)
+    }
   }, [isExpanded])
 
-  const visibleMainItems = getVisibleMenuItems(hiddenMenuItems)
+  const visibleMainItems = useMemo(
+    () => getVisibleMenuItems(menuSettings.hiddenMenuItems),
+    [menuSettings.hiddenMenuItems]
+  )
   const maxIndex = visibleMainItems.length
   const clampedFocusedIndex = focusedIndex === null
     ? null

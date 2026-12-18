@@ -94,12 +94,21 @@ interface Choice {
   disabled?: boolean
   apply: () => void
 }
-interface EpisodeChoice extends Choice { seasonNumber: number; episodeNumber: number }
 interface DeadCdnPrompt {
   currentLabel: string
   suggestedId: number | null
   suggestedLabel: string | null
   cdnHost: string
+}
+
+const PANEL_WINDOW_RADIUS = 15
+const PANEL_WINDOW_THRESHOLD = 40
+const PANEL_ITEM_HEIGHT = 56
+
+interface FlatEpisodeEntry {
+  seasonNumber: number
+  episodeNumber: number
+  title: string
 }
 
 const SEEK_DEBOUNCE_MS = 450
@@ -523,13 +532,12 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const deadCdnDeferTimerRef = useRef(0)
   const cdnAuthRefreshTriedRef = useRef(false)
 
-  const initialEngine = resolveInitialEngine(
+  const [activeEngine, setActiveEngine] = useState<VodEngine>(() => resolveInitialEngine(
     props,
     props.files || [],
     props.initialQuality || '',
     props.initialAudioIndex || 0
-  )
-  const [activeEngine, setActiveEngine] = useState<VodEngine>(initialEngine)
+  ))
   const activeEngineRef = useRef<VodEngine>(activeEngine)
   activeEngineRef.current = activeEngine
 
@@ -630,6 +638,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const [buttonIndex, setButtonIndex] = useState(0)
   const [panel, setPanel] = useState<Panel | null>(null)
   const [choiceIndex, setChoiceIndex] = useState(0)
+  const [panelScrollAnchor, setPanelScrollAnchor] = useState<number | null>(null)
   const [quality, setQuality] = useState(props.initialQuality || '')
   const [audioIndex, setAudioIndex] = useState(-1)
   const audioSelection = useRef(-1)
@@ -646,6 +655,9 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const errorRef = useRef<string | null>(null)
   errorRef.current = error
   const [notice, setNotice] = useState<string | null>(null)
+  const overlayVisible = Boolean(visible || error || notice)
+  const overlayVisibleRef = useRef(overlayVisible)
+  overlayVisibleRef.current = overlayVisible
 
   const clearNoticeTimer = useCallback(() => {
     window.clearTimeout(noticeTimerRef.current)
@@ -1662,8 +1674,11 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
 
     if (persist) {
       const nextPlayerType: PlayerType = nextEngine === 'mse' ? 'builtin' : 'native'
-      saveLocalSettings({ playerType: nextPlayerType })
-      latest.current.onVodEngineChange?.(nextPlayerType)
+      if (latest.current.onVodEngineChange) {
+        latest.current.onVodEngineChange(nextPlayerType)
+      } else {
+        saveLocalSettings({ playerType: nextPlayerType })
+      }
     }
 
     const launch = () => {
@@ -1833,7 +1848,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
         const integer = Math.floor(seconds)
         if (lastDisplayedSecond.current !== integer) {
           lastDisplayedSecond.current = integer
-          if (pendingSeek.current === null) setCurrentTime(seconds)
+          if (pendingSeek.current === null && overlayVisibleRef.current) setCurrentTime(seconds)
           if (playing.current && !loading.current && recoveryAttempts.current > 0) {
             stableSeconds.current += 1
             if (stableSeconds.current >= STABLE_PLAYBACK_TICKS_FOR_RESET) {
@@ -2099,11 +2114,14 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   }, [visible, panel, toolbar, isPlaying, error, buffering])
 
   useEffect(() => {
-    if (!visible && !error && !notice) return
+    if (!overlayVisible) return
+    if (pendingSeek.current === null) {
+      setCurrentTime(time.current)
+    }
     setClockNow(Date.now())
     const timer = window.setInterval(() => setClockNow(Date.now()), 15000)
     return () => window.clearInterval(timer)
-  }, [visible, error, notice])
+  }, [overlayVisible])
 
   const commitPendingSeek = () => {
     if (seekInFlight.current || loading.current) return
@@ -2211,14 +2229,28 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
 
   const qualities = useMemo(() => getAvailableQualities(availableFiles), [availableFiles])
   const externalSubs = useMemo(() => sortSubtitleTracks(availableSubtitles.filter(sub => !!sub.url)), [availableSubtitles])
-  const nativeSubs = tracks.filter(track => track.type === 'TEXT')
-  const nativeAudios = tracks.filter(track => track.type === 'AUDIO')
+  const nativeSubs = useMemo(() => tracks.filter(track => track.type === 'TEXT'), [tracks])
+  const nativeAudios = useMemo(() => tracks.filter(track => track.type === 'AUDIO'), [tracks])
   const audios = props.audios || []
   const activeExternalSubtitle = subtitleIndex >= 0 && subtitleIndex < externalSubs.length
-  const canSwitchToMse = Boolean(
-    findMuxedClassicHlsUrl(availableFiles, quality, stream.current, Math.max(0, audioIndex), props.streamingType) &&
-    canUseVodMseHls()
+  const hasEpisodes = useMemo(
+    () => Boolean(props.seasonsSummary?.some(season => season.episodes.length > 0)),
+    [props.seasonsSummary]
   )
+  const flatEpisodes = useMemo<FlatEpisodeEntry[]>(() => {
+    if (panel !== 'episodes' || !props.seasonsSummary) return []
+    const list: FlatEpisodeEntry[] = []
+    for (const season of props.seasonsSummary) {
+      for (const episode of season.episodes) {
+        list.push({
+          seasonNumber: season.number,
+          episodeNumber: episode.number,
+          title: episode.title || ''
+        })
+      }
+    }
+    return list
+  }, [panel, props.seasonsSummary])
 
   const displayModeLabel = (mode: DisplayMode): string => (
     mode === 'fullscreen'
@@ -2651,261 +2683,287 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   applySubtitleRef.current = applySubtitleTrack
   const chooseSubtitle = (index: number) => applySubtitleTrack(index, true)
 
-  const episodeChoices: EpisodeChoice[] = (props.seasonsSummary || []).reduce<EpisodeChoice[]>((list, season) => {
-    for (const episode of season.episodes) list.push({
-      seasonNumber: season.number,
-      episodeNumber: episode.number,
-      label: `${season.number === 0 ? '' : `S${season.number} `}E${episode.number} ${episode.title || ''}`,
-      apply: () => {
-        const isCurrent = (props.season === undefined ? season.number === 0 : season.number === props.season)
-          && episode.number === props.episode
-        if (isCurrent) return
-        navigateEpisode(() => props.onPlayEpisode?.(season.number, episode.number))
-      }
-    })
-    return list
-  }, [])
-
-  const settingsChoices: Choice[] = [
-    {
-      id: 'display-letterbox',
-      label: `${t.displayMode}: ${t.displayModeLetterbox}`,
-      active: displayMode === 'letterbox',
-      keepOpen: true,
-      apply: () => chooseDisplayMode('letterbox')
-    },
-    {
-      id: 'display-fullscreen',
-      label: `${t.displayMode}: ${t.displayModeFullscreen}`,
-      active: displayMode === 'fullscreen',
-      keepOpen: true,
-      apply: () => chooseDisplayMode('fullscreen')
-    },
-    {
-      id: 'display-auto',
-      label: `${t.displayMode}: ${t.displayModeAuto}`,
-      active: displayMode === 'auto',
-      keepOpen: true,
-      apply: () => chooseDisplayMode('auto')
-    },
-    {
-      id: 'vod-engine',
-      label: `${t.liveEngine}: ${activeEngine === 'mse' ? 'MSE (hls.js)' : 'AVPlay'}`,
-      hint: activeEngine === 'mse' ? t.playerEngineMseHint : t.playerEngineAvplayHint,
-      active: true,
-      keepOpen: false,
-      disabled: activeEngine === 'avplay' ? !canSwitchToMse : !window.webapis?.avplay,
-      apply: () => {
-        const nextEngine: VodEngine = activeEngine === 'avplay' ? 'mse' : 'avplay'
-        switchVodEngine(
-          nextEngine,
-          true,
-          t.liveSwitchingEngine.replace('{engine}', nextEngine === 'mse' ? 'MSE' : 'AVPlay')
-        )
-      }
-    },
-    ...(deviceInfoLoading
-      ? [{
-          id: 'device-loading',
-          label: t.playerSettingsLoading,
-          disabled: true,
-          keepOpen: true,
-          apply: () => {}
-        }]
-      : deviceInfoError
-        ? [{
-            id: 'device-error',
-            label: t.playerSettingsLoadError,
-            keepOpen: true,
-            apply: () => setSettingsReloadTick(n => n + 1)
-          }]
-        : deviceInfo
-          ? [
-              {
-                id: 'flag-4k',
-                label: `${t.support4k}: ${deviceInfo.settings.support4k ? t.on : t.off}`,
-                active: Boolean(deviceInfo.settings.support4k),
-                keepOpen: true,
-                disabled: deviceSaving,
-                apply: () => {
-                  const next = deviceInfo.settings.support4k ? 0 : 1
-                  applyDeviceSettingChange(
-                    { support4k: next },
-                    prev => ({ ...prev, settings: { ...prev.settings, support4k: next } })
-                  )
-                }
-              },
-              {
-                id: 'flag-hevc',
-                label: `${t.supportHevc}: ${deviceInfo.settings.supportHevc ? t.on : t.off}`,
-                hint: hevcConfirmPending === 'supportHevc' ? t.playerHevcConfirmAgain : t.playerHevcHint,
-                active: Boolean(deviceInfo.settings.supportHevc),
-                keepOpen: true,
-                disabled: deviceSaving,
-                apply: () => {
-                  const next = deviceInfo.settings.supportHevc ? 0 : 1
-                  if (next === 1 && typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()) {
-                    if (hevcConfirmPending !== 'supportHevc') {
-                      setHevcConfirmPending('supportHevc')
-                      showTransientNotice(t.playerHevcConfirmAgain, 5000)
-                      return
-                    }
-                    setHevcConfirmPending(null)
-                    if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
-                  } else {
-                    setHevcConfirmPending(null)
-                    if (next === 0 && !deviceInfo.settings.supportHdr && typeof setHevcUserOverride === 'function') {
-                      setHevcUserOverride(false)
-                    }
-                  }
-                  applyDeviceSettingChange(
-                    { supportHevc: next },
-                    prev => ({ ...prev, settings: { ...prev.settings, supportHevc: next } })
-                  )
-                }
-              },
-              {
-                id: 'flag-hdr',
-                label: `${t.supportHdr}: ${deviceInfo.settings.supportHdr ? t.on : t.off}`,
-                hint: hevcConfirmPending === 'supportHdr'
-                  ? t.playerHevcConfirmAgain
-                  : (typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel() ? t.playerHevcHint : undefined),
-                active: Boolean(deviceInfo.settings.supportHdr),
-                keepOpen: true,
-                disabled: deviceSaving,
-                apply: () => {
-                  const next = deviceInfo.settings.supportHdr ? 0 : 1
-                  if (next === 1 && typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()) {
-                    if (hevcConfirmPending !== 'supportHdr') {
-                      setHevcConfirmPending('supportHdr')
-                      showTransientNotice(t.playerHevcConfirmAgain, 5000)
-                      return
-                    }
-                    setHevcConfirmPending(null)
-                    if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
-                  } else {
-                    setHevcConfirmPending(null)
-                    if (next === 0 && !deviceInfo.settings.supportHevc && typeof setHevcUserOverride === 'function') {
-                      setHevcUserOverride(false)
-                    }
-                  }
-                  applyDeviceSettingChange(
-                    { supportHdr: next },
-                    prev => ({ ...prev, settings: { ...prev.settings, supportHdr: next } })
-                  )
-                }
-              },
-              ...deviceInfo.settings.serverLocation.map(server => ({
-                id: `server-${server.id}`,
-                label: `${t.server}: ${server.label}`,
-                active: server.selected === 1,
-                keepOpen: true,
-                disabled: deviceSaving,
-                apply: () => {
-                  if (server.selected === 1) {
-                    setPanel(null)
-                    return
-                  }
-                  applyDeviceSettingChange(
-                    { serverLocation: server.id },
-                    prev => ({
-                      ...prev,
-                      settings: {
-                        ...prev.settings,
-                        serverLocation: prev.settings.serverLocation.map(opt => ({
-                          ...opt,
-                          selected: opt.id === server.id ? 1 : 0
-                        }))
-                      }
-                    })
-                  )
-                }
-              }))
-            ]
-          : [])
-  ]
-
-  const choices: Record<Panel, Choice[]> = {
-    quality: qualities.map(value => ({ id: `q-${value}`, label: value, active: value === quality, apply: () => chooseQuality(value) })),
-    audio: (audios.length ? audios.map(getAudioTrackName) : nativeAudios.map(trackLabel))
-      .map((label, index) => ({ id: `a-${index}`, label, active: index === audioIndex, apply: () => chooseAudio(index) })),
-    subtitles: [
-      { id: 'sub-off', label: t.subtitlesOff, active: subtitleIndex === -1, apply: () => void chooseSubtitle(-1) },
-      ...externalSubs.map((sub, index) => ({
-        id: `sub-ext-${index}`,
-        label: subtitleLanguageLabel(sub.lang, sub.forced),
-        active: subtitleIndex === index,
-        apply: () => void chooseSubtitle(index)
-      })),
-      ...nativeSubs.map((track, index) => ({
-        id: `sub-nat-${track.index}`,
-        label: trackLabel(track),
-        active: subtitleIndex === externalSubs.length + index,
-        apply: () => void chooseSubtitle(externalSubs.length + index)
-      })),
-      ...(activeExternalSubtitle
-        ? [
-            {
-              id: 'sub-shift-minus',
-              label: t.subtitleShiftMinus,
-              keepOpen: true,
-              apply: () => adjustSubtitleShift(-SUBTITLE_SHIFT_STEP)
-            },
-            {
-              id: 'sub-shift-plus',
-              label: t.subtitleShiftPlus,
-              keepOpen: true,
-              apply: () => adjustSubtitleShift(SUBTITLE_SHIFT_STEP)
-            },
-            {
-              id: 'sub-shift-reset',
-              label: t.subtitleShiftReset.replace('{shift}', formatSubtitleShift(userCueShift, t.secondShort)),
-              keepOpen: true,
-              apply: () => resetSubtitleShift()
-            }
-          ]
-        : []),
-      {
-        id: 'sub-style-size',
-        label: `${t.subtitleSize}: ${subtitleSizeLabel(subtitleSize)}`,
-        keepOpen: true,
-        apply: cycleSubtitleSize
-      },
-      {
-        id: 'sub-style-bg',
-        label: `${t.subtitleBg}: ${subtitleBgLabel(subtitleBackground)}`,
-        keepOpen: true,
-        apply: cycleSubtitleBackground
-      },
-      {
-        id: 'sub-style-pos',
-        label: `${t.subtitlePos}: ${subtitlePosLabel(subtitlePosition)}`,
-        keepOpen: true,
-        apply: cycleSubtitlePosition
-      }
-    ],
-    episodes: episodeChoices,
-    settings: settingsChoices
+  const activateEpisodeEntry = (entry?: FlatEpisodeEntry) => {
+    if (!entry) return
+    const isCurrent = (props.season === undefined ? entry.seasonNumber === 0 : entry.seasonNumber === props.season)
+      && entry.episodeNumber === props.episode
+    if (!isCurrent) {
+      navigateEpisode(() => props.onPlayEpisode?.(entry.seasonNumber, entry.episodeNumber))
+    }
+    setPanel(null)
   }
 
+  const buildSettingsChoices = (): Choice[] => {
+    const canSwitchToMse = Boolean(
+      findMuxedClassicHlsUrl(availableFiles, quality, stream.current, Math.max(0, audioIndex), props.streamingType) &&
+      canUseVodMseHls()
+    )
+    return [
+      {
+        id: 'display-letterbox',
+        label: `${t.displayMode}: ${t.displayModeLetterbox}`,
+        active: displayMode === 'letterbox',
+        keepOpen: true,
+        apply: () => chooseDisplayMode('letterbox')
+      },
+      {
+        id: 'display-fullscreen',
+        label: `${t.displayMode}: ${t.displayModeFullscreen}`,
+        active: displayMode === 'fullscreen',
+        keepOpen: true,
+        apply: () => chooseDisplayMode('fullscreen')
+      },
+      {
+        id: 'display-auto',
+        label: `${t.displayMode}: ${t.displayModeAuto}`,
+        active: displayMode === 'auto',
+        keepOpen: true,
+        apply: () => chooseDisplayMode('auto')
+      },
+      {
+        id: 'vod-engine',
+        label: `${t.liveEngine}: ${activeEngine === 'mse' ? 'MSE (hls.js)' : 'AVPlay'}`,
+        hint: activeEngine === 'mse' ? t.playerEngineMseHint : t.playerEngineAvplayHint,
+        active: true,
+        keepOpen: false,
+        disabled: activeEngine === 'avplay' ? !canSwitchToMse : !window.webapis?.avplay,
+        apply: () => {
+          const nextEngine: VodEngine = activeEngine === 'avplay' ? 'mse' : 'avplay'
+          switchVodEngine(
+            nextEngine,
+            true,
+            t.liveSwitchingEngine.replace('{engine}', nextEngine === 'mse' ? 'MSE' : 'AVPlay')
+          )
+        }
+      },
+      ...(deviceInfoLoading
+        ? [{
+            id: 'device-loading',
+            label: t.playerSettingsLoading,
+            disabled: true,
+            keepOpen: true,
+            apply: () => {}
+          }]
+        : deviceInfoError
+          ? [{
+              id: 'device-error',
+              label: t.playerSettingsLoadError,
+              keepOpen: true,
+              apply: () => setSettingsReloadTick(n => n + 1)
+            }]
+          : deviceInfo
+            ? [
+                {
+                  id: 'flag-4k',
+                  label: `${t.support4k}: ${deviceInfo.settings.support4k ? t.on : t.off}`,
+                  active: Boolean(deviceInfo.settings.support4k),
+                  keepOpen: true,
+                  disabled: deviceSaving,
+                  apply: () => {
+                    const next = deviceInfo.settings.support4k ? 0 : 1
+                    applyDeviceSettingChange(
+                      { support4k: next },
+                      prev => ({ ...prev, settings: { ...prev.settings, support4k: next } })
+                    )
+                  }
+                },
+                {
+                  id: 'flag-hevc',
+                  label: `${t.supportHevc}: ${deviceInfo.settings.supportHevc ? t.on : t.off}`,
+                  hint: hevcConfirmPending === 'supportHevc' ? t.playerHevcConfirmAgain : t.playerHevcHint,
+                  active: Boolean(deviceInfo.settings.supportHevc),
+                  keepOpen: true,
+                  disabled: deviceSaving,
+                  apply: () => {
+                    const next = deviceInfo.settings.supportHevc ? 0 : 1
+                    if (next === 1 && typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()) {
+                      if (hevcConfirmPending !== 'supportHevc') {
+                        setHevcConfirmPending('supportHevc')
+                        showTransientNotice(t.playerHevcConfirmAgain, 5000)
+                        return
+                      }
+                      setHevcConfirmPending(null)
+                      if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
+                    } else {
+                      setHevcConfirmPending(null)
+                      if (next === 0 && !deviceInfo.settings.supportHdr && typeof setHevcUserOverride === 'function') {
+                        setHevcUserOverride(false)
+                      }
+                    }
+                    applyDeviceSettingChange(
+                      { supportHevc: next },
+                      prev => ({ ...prev, settings: { ...prev.settings, supportHevc: next } })
+                    )
+                  }
+                },
+                {
+                  id: 'flag-hdr',
+                  label: `${t.supportHdr}: ${deviceInfo.settings.supportHdr ? t.on : t.off}`,
+                  hint: hevcConfirmPending === 'supportHdr'
+                    ? t.playerHevcConfirmAgain
+                    : (typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel() ? t.playerHevcHint : undefined),
+                  active: Boolean(deviceInfo.settings.supportHdr),
+                  keepOpen: true,
+                  disabled: deviceSaving,
+                  apply: () => {
+                    const next = deviceInfo.settings.supportHdr ? 0 : 1
+                    if (next === 1 && typeof isHevcMain10UnsafeModel === 'function' && isHevcMain10UnsafeModel()) {
+                      if (hevcConfirmPending !== 'supportHdr') {
+                        setHevcConfirmPending('supportHdr')
+                        showTransientNotice(t.playerHevcConfirmAgain, 5000)
+                        return
+                      }
+                      setHevcConfirmPending(null)
+                      if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
+                    } else {
+                      setHevcConfirmPending(null)
+                      if (next === 0 && !deviceInfo.settings.supportHevc && typeof setHevcUserOverride === 'function') {
+                        setHevcUserOverride(false)
+                      }
+                    }
+                    applyDeviceSettingChange(
+                      { supportHdr: next },
+                      prev => ({ ...prev, settings: { ...prev.settings, supportHdr: next } })
+                    )
+                  }
+                },
+                ...deviceInfo.settings.serverLocation.map(server => ({
+                  id: `server-${server.id}`,
+                  label: `${t.server}: ${server.label}`,
+                  active: server.selected === 1,
+                  keepOpen: true,
+                  disabled: deviceSaving,
+                  apply: () => {
+                    if (server.selected === 1) {
+                      setPanel(null)
+                      return
+                    }
+                    applyDeviceSettingChange(
+                      { serverLocation: server.id },
+                      prev => ({
+                        ...prev,
+                        settings: {
+                          ...prev.settings,
+                          serverLocation: prev.settings.serverLocation.map(opt => ({
+                            ...opt,
+                            selected: opt.id === server.id ? 1 : 0
+                          }))
+                        }
+                      })
+                    )
+                  }
+                }))
+              ]
+            : [])
+    ]
+  }
+
+  // Only build choices for the currently open panel so closed panels cost 0 allocations on ticks (#53).
+  const activePanelChoices: Choice[] | null = panel === null
+    ? null
+    : panel === 'quality'
+      ? qualities.map(value => ({ id: `q-${value}`, label: value, active: value === quality, apply: () => chooseQuality(value) }))
+      : panel === 'audio'
+        ? (audios.length ? audios.map(getAudioTrackName) : nativeAudios.map(trackLabel))
+            .map((label, index) => ({ id: `a-${index}`, label, active: index === audioIndex, apply: () => chooseAudio(index) }))
+        : panel === 'subtitles'
+          ? [
+              { id: 'sub-off', label: t.subtitlesOff, active: subtitleIndex === -1, apply: () => void chooseSubtitle(-1) },
+              ...externalSubs.map((sub, index) => ({
+                id: `sub-ext-${index}`,
+                label: subtitleLanguageLabel(sub.lang, sub.forced),
+                active: subtitleIndex === index,
+                apply: () => void chooseSubtitle(index)
+              })),
+              ...nativeSubs.map((track, index) => ({
+                id: `sub-nat-${track.index}`,
+                label: trackLabel(track),
+                active: subtitleIndex === externalSubs.length + index,
+                apply: () => void chooseSubtitle(externalSubs.length + index)
+              })),
+              ...(activeExternalSubtitle
+                ? [
+                    {
+                      id: 'sub-shift-minus',
+                      label: t.subtitleShiftMinus,
+                      keepOpen: true,
+                      apply: () => adjustSubtitleShift(-SUBTITLE_SHIFT_STEP)
+                    },
+                    {
+                      id: 'sub-shift-plus',
+                      label: t.subtitleShiftPlus,
+                      keepOpen: true,
+                      apply: () => adjustSubtitleShift(SUBTITLE_SHIFT_STEP)
+                    },
+                    {
+                      id: 'sub-shift-reset',
+                      label: t.subtitleShiftReset.replace('{shift}', formatSubtitleShift(userCueShift, t.secondShort)),
+                      keepOpen: true,
+                      apply: () => resetSubtitleShift()
+                    }
+                  ]
+                : []),
+              {
+                id: 'sub-style-size',
+                label: `${t.subtitleSize}: ${subtitleSizeLabel(subtitleSize)}`,
+                keepOpen: true,
+                apply: cycleSubtitleSize
+              },
+              {
+                id: 'sub-style-bg',
+                label: `${t.subtitleBg}: ${subtitleBgLabel(subtitleBackground)}`,
+                keepOpen: true,
+                apply: cycleSubtitleBackground
+              },
+              {
+                id: 'sub-style-pos',
+                label: `${t.subtitlePos}: ${subtitlePosLabel(subtitlePosition)}`,
+                keepOpen: true,
+                apply: cycleSubtitlePosition
+              }
+            ]
+          : panel === 'settings'
+            ? buildSettingsChoices()
+            : null
+
+  const activePanelLength = panel === null
+    ? 0
+    : panel === 'episodes'
+      ? flatEpisodes.length
+      : (activePanelChoices?.length || 0)
+
   const openPanel = (target: Panel) => {
-    if (!choices[target].length) { setNotice(t.playerNoOptions); setVisible(true); return }
     let nextIndex = 0
     if (target === 'quality') {
+      if (!qualities.length) { setNotice(t.playerNoOptions); setVisible(true); return }
       nextIndex = Math.max(0, qualities.indexOf(quality))
     } else if (target === 'audio') {
-      nextIndex = Math.max(0, Math.min(audioIndex, choices.audio.length - 1))
+      const audioCount = audios.length || nativeAudios.length
+      if (!audioCount) { setNotice(t.playerNoOptions); setVisible(true); return }
+      nextIndex = Math.max(0, Math.min(audioIndex, audioCount - 1))
     } else if (target === 'subtitles') {
-      nextIndex = Math.max(0, Math.min(subtitleIndex + 1, choices.subtitles.length - 1))
+      const subCount = 1 + externalSubs.length + nativeSubs.length + (activeExternalSubtitle ? 3 : 0) + 3
+      nextIndex = Math.max(0, Math.min(subtitleIndex + 1, subCount - 1))
     } else if (target === 'episodes') {
-      const currentEpisodeIdx = episodeChoices.findIndex(choice =>
-        (props.season === undefined ? choice.seasonNumber === 0 : choice.seasonNumber === props.season)
-        && choice.episodeNumber === props.episode
-      )
-      nextIndex = Math.max(0, currentEpisodeIdx)
+      if (!hasEpisodes) { setNotice(t.playerNoOptions); setVisible(true); return }
+      let idx = 0
+      let found = -1
+      for (const season of props.seasonsSummary || []) {
+        const seasonMatch = props.season === undefined ? season.number === 0 : season.number === props.season
+        for (const episode of season.episodes) {
+          if (seasonMatch && episode.number === props.episode) {
+            found = idx
+            break
+          }
+          idx += 1
+        }
+        if (found >= 0) break
+      }
+      nextIndex = Math.max(0, found)
     } else if (target === 'settings') {
       nextIndex = displayMode === 'fullscreen' ? 1 : displayMode === 'auto' ? 2 : 0
     }
+    setPanelScrollAnchor(null)
     setChoiceIndex(nextIndex)
     setPanel(target)
     setVisible(true)
@@ -2935,22 +2993,24 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     }
   }
 
-  const buttons: Choice[] = [
-    { id: 'btn-play', label: isPlaying ? `Ⅱ ${t.pause}` : `▶ ${t.play}`, apply: toggle },
-    { id: 'btn-quality', label: `1 · ${quality || t.quality}`, apply: () => openPanel('quality') },
-    { id: 'btn-audio', label: `2 · ${t.audio}`, apply: () => openPanel('audio') },
-    { id: 'btn-subtitles', label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
-    ...(choices.episodes.length ? [{ id: 'btn-episodes', label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
-    { id: 'btn-settings', label: `5 · ${t.playerSettings}`, apply: () => openPanel('settings') },
-    ...(props.onPlayPreviousEpisode ? [{ id: 'btn-prev', label: `◀ ${t.previousEpisode}`, apply: () => navigateEpisode(props.onPlayPreviousEpisode) }] : []),
-    ...(props.onPlayNextEpisode ? [{ id: 'btn-next', label: `${t.nextEpisode} ▶`, apply: () => navigateEpisode(props.onPlayNextEpisode) }] : [])
-  ]
-  const safeButtonIndex = Math.min(buttonIndex, Math.max(0, buttons.length - 1))
-  const activePanelLength = panel ? choices[panel].length : 0
+  const buttonCount = 5 + (hasEpisodes ? 1 : 0) + (props.onPlayPreviousEpisode ? 1 : 0) + (props.onPlayNextEpisode ? 1 : 0)
+  const buttons: Choice[] = (overlayVisible || toolbar)
+    ? [
+        { id: 'btn-play', label: isPlaying ? `Ⅱ ${t.pause}` : `▶ ${t.play}`, apply: toggle },
+        { id: 'btn-quality', label: `1 · ${quality || t.quality}`, apply: () => openPanel('quality') },
+        { id: 'btn-audio', label: `2 · ${t.audio}`, apply: () => openPanel('audio') },
+        { id: 'btn-subtitles', label: `3 · ${t.subtitles}`, apply: () => openPanel('subtitles') },
+        ...(hasEpisodes ? [{ id: 'btn-episodes', label: `4 · ${t.episodes}`, apply: () => openPanel('episodes') }] : []),
+        { id: 'btn-settings', label: `5 · ${t.playerSettings}`, apply: () => openPanel('settings') },
+        ...(props.onPlayPreviousEpisode ? [{ id: 'btn-prev', label: `◀ ${t.previousEpisode}`, apply: () => navigateEpisode(props.onPlayPreviousEpisode) }] : []),
+        ...(props.onPlayNextEpisode ? [{ id: 'btn-next', label: `${t.nextEpisode} ▶`, apply: () => navigateEpisode(props.onPlayNextEpisode) }] : [])
+      ]
+    : []
+  const safeButtonIndex = Math.min(buttonIndex, Math.max(0, buttonCount - 1))
 
   useEffect(() => {
-    setButtonIndex(prev => Math.min(prev, Math.max(0, buttons.length - 1)))
-  }, [buttons.length])
+    setButtonIndex(prev => Math.min(prev, Math.max(0, buttonCount - 1)))
+  }, [buttonCount])
 
   useEffect(() => {
     if (!panel || activePanelLength <= 0) return
@@ -2969,7 +3029,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     const skipPromptVisible = Boolean(activeSkipRef.current && !toolbar && !panel && !error)
     const deadBannerVisible = Boolean(deadCdnPromptRef.current && buffering && !toolbar && !panel && !error)
     if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
-      if (panel) { setPanel(null); setHevcConfirmPending(null) }
+      if (panel) { setPanel(null); setPanelScrollAnchor(null); setHevcConfirmPending(null) }
       else if (skipPromptVisible) dismissSkipSegment()
       else leave()
     } else if (key === KEY_CODES.RED || key === 49) openPanel('quality')
@@ -2996,15 +3056,24 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     else if (key === KEY_CODES.REWIND) seek(-30)
     else if (key === KEY_CODES.FAST_FORWARD) seek(30)
     else if (panel) {
-      if (key === KEY_CODES.UP) setChoiceIndex(Math.max(0, choiceIndex - 1))
-      else if (key === KEY_CODES.DOWN) setChoiceIndex(Math.min(Math.max(0, choices[panel].length - 1), choiceIndex + 1))
-      else if (key === KEY_CODES.ENTER) activatePanelChoice(choices[panel][choiceIndex])
-      else return
+      if (key === KEY_CODES.UP) {
+        setPanelScrollAnchor(null)
+        setChoiceIndex(Math.max(0, choiceIndex - 1))
+      } else if (key === KEY_CODES.DOWN) {
+        setPanelScrollAnchor(null)
+        setChoiceIndex(Math.min(Math.max(0, activePanelLength - 1), choiceIndex + 1))
+      } else if (key === KEY_CODES.ENTER) {
+        if (panel === 'episodes') {
+          activateEpisodeEntry(flatEpisodes[choiceIndex])
+        } else {
+          activatePanelChoice(activePanelChoices?.[choiceIndex])
+        }
+      } else return
     } else if (key === KEY_CODES.UP) { setVisible(true); setToolbar(true); setButtonIndex(0) }
     else if (key === KEY_CODES.DOWN) { setToolbar(false); setVisible(false) }
     else if (key === KEY_CODES.LEFT || key === KEY_CODES.RIGHT) {
       const delta = key === KEY_CODES.LEFT ? -1 : 1
-      if (toolbar) setButtonIndex(Math.max(0, Math.min(buttons.length - 1, safeButtonIndex + delta)))
+      if (toolbar) setButtonIndex(Math.max(0, Math.min(buttonCount - 1, safeButtonIndex + delta)))
       else seek(delta * 10)
     } else if (key === KEY_CODES.ENTER) {
       if (toolbar) buttons[safeButtonIndex]?.apply()
@@ -3024,12 +3093,13 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   }, [])
 
   useEffect(() => {
+    if (!panel) return
     document.querySelector('.samsung-player .player-panel-item.focused, .samsung-player .player-panel-item.selected')?.scrollIntoView({ block: 'nearest' })
   }, [panel, choiceIndex])
 
-  const nowDate = new Date(clockNow)
-  const currentClockText = formatClockTime(nowDate)
-  const endsAtText = !live && duration > 0
+  const nowDate = overlayVisible ? new Date(clockNow) : null
+  const currentClockText = nowDate ? formatClockTime(nowDate) : ''
+  const endsAtText = overlayVisible && !live && duration > 0
     ? t.playerEndsAt.replace('{time}', formatClockTime(new Date(clockNow + Math.max(0, duration - currentTime) * 1000)))
     : null
   const panelTitleKey = panel === 'quality'
@@ -3070,6 +3140,85 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       : t.playerDeadCdnOpenSettings.replace('{current}', deadCdnPrompt.currentLabel)
     : null
 
+  const shouldWindowPanel = activePanelLength > PANEL_WINDOW_THRESHOLD
+  const panelAnchor = panelScrollAnchor !== null ? panelScrollAnchor : choiceIndex
+  const panelWindowStart = shouldWindowPanel ? Math.max(0, panelAnchor - PANEL_WINDOW_RADIUS) : 0
+  const panelWindowEnd = shouldWindowPanel
+    ? Math.min(activePanelLength, panelWindowStart + PANEL_WINDOW_RADIUS * 2 + 1)
+    : activePanelLength
+  const adjustedPanelStart = shouldWindowPanel
+    ? Math.max(0, panelWindowEnd - (PANEL_WINDOW_RADIUS * 2 + 1))
+    : 0
+
+  const renderPanelRows = () => {
+    if (!panel || activePanelLength === 0) return null
+    const items = []
+    if (shouldWindowPanel && adjustedPanelStart > 0) {
+      items.push(
+        <div
+          key="panel-spacer-top"
+          class="player-panel-spacer"
+          aria-hidden="true"
+          style={{ height: `${adjustedPanelStart * PANEL_ITEM_HEIGHT}px`, flexShrink: 0 }}
+        />
+      )
+    }
+    for (let index = adjustedPanelStart; index < panelWindowEnd; index += 1) {
+      if (panel === 'episodes') {
+        const entry = flatEpisodes[index]
+        if (!entry) continue
+        const label = `${entry.seasonNumber === 0 ? '' : `S${entry.seasonNumber} `}E${entry.episodeNumber} ${entry.title}`
+        items.push(
+          <button
+            type="button"
+            key={`ep-${entry.seasonNumber}-${entry.episodeNumber}-${index}`}
+            data-panel-index={index}
+            class={`player-panel-item${index === choiceIndex ? ' selected focused' : ''}`}
+            onClick={() => { setChoiceIndex(index); activateEpisodeEntry(entry) }}
+          >
+            <span class="samsung-panel-item-body">
+              <span class="samsung-panel-item-row">
+                <span class="samsung-panel-item-label">{label}</span>
+              </span>
+            </span>
+          </button>
+        )
+      } else {
+        const choice = activePanelChoices?.[index]
+        if (!choice) continue
+        items.push(
+          <button
+            type="button"
+            key={choice.id || `${index}-${choice.label}`}
+            data-panel-index={index}
+            class={`player-panel-item${index === choiceIndex ? ' selected focused' : ''}${choice.active ? ' is-active-option' : ''}${choice.disabled ? ' player-panel-item-muted' : ''}`}
+            disabled={choice.disabled}
+            onClick={() => { setChoiceIndex(index); activatePanelChoice(choice) }}
+          >
+            <span class="samsung-panel-item-body">
+              <span class="samsung-panel-item-row">
+                <span class="samsung-panel-item-label">{choice.label}</span>
+                {choice.active && <span class="samsung-panel-item-check" aria-hidden="true">✓</span>}
+              </span>
+              {choice.hint && <span class="samsung-panel-item-hint">{choice.hint}</span>}
+            </span>
+          </button>
+        )
+      }
+    }
+    if (shouldWindowPanel && panelWindowEnd < activePanelLength) {
+      items.push(
+        <div
+          key="panel-spacer-bottom"
+          class="player-panel-spacer"
+          aria-hidden="true"
+          style={{ height: `${(activePanelLength - panelWindowEnd) * PANEL_ITEM_HEIGHT}px`, flexShrink: 0 }}
+        />
+      )
+    }
+    return items
+  }
+
   return <div class={`player-screen samsung-player${activeEngine === 'mse' ? ' vod-engine-mse' : ''}`}>
     {activeEngine === 'avplay' && (
       <object class="samsung-video" type="application/avplayer" aria-label="Samsung AVPlay" />
@@ -3096,7 +3245,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
         {skipPromptLabel}
       </button>
     )}
-    {(visible || error || notice) && <div class="player-overlay">
+    {overlayVisible && <div class="player-overlay">
       <div class="player-top">
         <h1 class="player-title">{props.title}</h1>
         <div class="samsung-clock">
@@ -3120,23 +3269,15 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       </div>
     </div>}
     {panel && <div class={`player-panel${panel === 'settings' ? ' samsung-settings-panel' : ''}`}><h2 class="player-panel-title">{t[panelTitleKey]}</h2>
-      <div class="player-panel-list">{choices[panel].map((choice, index) => (
-        <button
-          type="button"
-          key={choice.id || `${index}-${choice.label}`}
-          class={`player-panel-item${index === choiceIndex ? ' selected focused' : ''}${choice.active ? ' is-active-option' : ''}${choice.disabled ? ' player-panel-item-muted' : ''}`}
-          disabled={choice.disabled}
-          onClick={() => { setChoiceIndex(index); activatePanelChoice(choice) }}
-        >
-          <span class="samsung-panel-item-body">
-            <span class="samsung-panel-item-row">
-              <span class="samsung-panel-item-label">{choice.label}</span>
-              {choice.active && <span class="samsung-panel-item-check" aria-hidden="true">✓</span>}
-            </span>
-            {choice.hint && <span class="samsung-panel-item-hint">{choice.hint}</span>}
-          </span>
-        </button>
-      ))}</div>
+      <div
+        class="player-panel-list"
+        onScroll={shouldWindowPanel ? (e) => {
+          const el = e.currentTarget
+          if (el.clientHeight <= 0) return
+          const approxCenter = Math.max(0, Math.min(activePanelLength - 1, Math.floor((el.scrollTop + el.clientHeight / 2) / PANEL_ITEM_HEIGHT)))
+          setPanelScrollAnchor(prev => (prev !== null && Math.abs(prev - approxCenter) < 3 ? prev : approxCenter))
+        } : undefined}
+      >{renderPanelRows()}</div>
     </div>}
   </div>
 }

@@ -38,6 +38,8 @@ interface PosterImageProps {
   alt: string
   class?: string
   loading?: 'lazy' | 'eager'
+  /** Override maximum retry attempts per source (default 3; pass 0 for immediate fallback). */
+  maxRetries?: number
   /** Called only after the primary and fallback sources have both failed. */
   onFailure?: () => void
 }
@@ -62,9 +64,10 @@ function reloadImage(img: HTMLImageElement, src: string): void {
  * Poster image with Chromium 69-safe IntersectionObserver lazy loading and
  * bounded retries for aborted / stalled loads.
  */
-export function PosterImage({ src, fallbackSrc, alt, class: className, loading = 'lazy', onFailure }: PosterImageProps) {
+export function PosterImage({ src, fallbackSrc, alt, class: className, loading = 'lazy', maxRetries = MAX_RETRIES, onFailure }: PosterImageProps) {
   const baseSrc = (src || '').trim()
   const fallbackBaseSrc = (fallbackSrc || '').trim()
+  const retryLimit = Math.max(0, maxRetries)
   const canObserve = loading !== 'eager' && typeof IntersectionObserver !== 'undefined'
   const [shouldLoad, setShouldLoad] = useState(!canObserve)
   const imgRef = useRef<HTMLImageElement>(null)
@@ -128,7 +131,7 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
         if (!img) return
         // Loaded fine — nothing to do.
         if (img.complete && img.naturalWidth > 0) return
-        if (retriesRef.current >= MAX_RETRIES) {
+        if (retriesRef.current >= retryLimit) {
           if (switchToFallback(img)) {
             scheduleStallCheck()
           } else {
@@ -149,7 +152,7 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       disposed = true
       window.clearTimeout(timeoutId)
     }
-  }, [baseSrc, fallbackBaseSrc, shouldLoad])
+  }, [baseSrc, fallbackBaseSrc, retryLimit, shouldLoad])
 
   if (!baseSrc) return null
 
@@ -164,7 +167,7 @@ export function PosterImage({ src, fallbackSrc, alt, class: className, loading =
       onError={(event) => {
         if (!shouldLoad) return
         const img = event.currentTarget
-        if (retriesRef.current >= MAX_RETRIES) {
+        if (retriesRef.current >= retryLimit) {
           // Preserve transient-error recovery for the episode image before
           // replacing a genuinely broken URL with the series poster.
           if (activeSrcRef.current === baseSrc && fallbackBaseSrc && fallbackBaseSrc !== baseSrc) {

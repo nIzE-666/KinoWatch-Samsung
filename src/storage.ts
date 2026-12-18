@@ -405,6 +405,15 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): boolean {
     }
   }
   const raw = JSON.stringify(next)
+  // Suppress redundant localStorage writes and settings-changed broadcasts when serialized
+  // payload already matches what is persisted in storage (#58).
+  const existingRaw = memoryFallbackSettings ? null : readStorage(SETTINGS_KEY)
+  if (existingRaw !== null && existingRaw === raw) {
+    cachedSettingsRaw = raw
+    cachedSettingsTizen = isTizen()
+    cachedSettingsValue = next
+    return true
+  }
   const persisted = writeStorageWithRecovery(SETTINGS_KEY, raw, true)
   if (persisted) {
     memoryFallbackSettings = null

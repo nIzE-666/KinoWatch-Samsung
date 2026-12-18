@@ -110,6 +110,16 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
 
   useKeyboardNavigation(loading ? loadingHandlers : handlers, isActive && !showFullError)
 
+  const baseMoviesById = useMemo(() => {
+    const map = new Map<number, MovieItem>()
+    for (const item of items) {
+      map.set(item.id, watchingToMovieItem(item))
+    }
+    return map
+  }, [items])
+
+  const baseMoviesByIdRef = useRef(baseMoviesById)
+  baseMoviesByIdRef.current = baseMoviesById
   const itemsRef = useRef(items)
   itemsRef.current = items
   const cardMetaRef = useRef(cardMeta)
@@ -123,17 +133,18 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const handleSelectIndex = useCallback((index: number) => {
     const item = itemsRef.current[index]
     if (!item) return
-    const movie = cardMetaRef.current.get(item.id) || watchingToMovieItem(item)
+    const movie = cardMetaRef.current.get(item.id) || baseMoviesByIdRef.current.get(item.id) || watchingToMovieItem(item)
     onSelectItem(item.id, movie)
   }, [onSelectItem])
+
+  const getItemKey = useCallback((item: WatchingItem) => item.id, [])
 
   const renderItem = useCallback((item: WatchingItem, index: number, focused: boolean) => {
     const newEpisodes = item.new || 0
     const badge = newEpisodes > 0
       ? `${newEpisodes} ${t.newEpisodesCount}`
       : undefined
-    const meta = cardMeta.get(item.id)
-    const movie = meta || watchingToMovieItem(item)
+    const movie = cardMeta.get(item.id) || baseMoviesById.get(item.id) || watchingToMovieItem(item)
     return (
       <MovieCard
         movie={movie}
@@ -144,7 +155,7 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
         badge={badge}
       />
     )
-  }, [handleHoverIndex, handleSelectIndex, t, cardMeta])
+  }, [handleHoverIndex, handleSelectIndex, t.newEpisodesCount, cardMeta, baseMoviesById])
 
   return (
     <GridScreen
@@ -155,7 +166,7 @@ export function NewEpisodesScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       itemsPerRow={itemsPerRow}
       scrollToFocused={scrollWithFocus}
       renderItem={renderItem}
-      getItemKey={(item) => item.id}
+      getItemKey={getItemKey}
       emptyMessage={t.errorNoItems}
       error={loadError}
       onRetry={handleRetry}
