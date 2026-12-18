@@ -126,10 +126,14 @@ describe('Wave 4 P3 (#72-#79): Version 0.3.0, ES2019/CSS AST Gate & Hardened Scr
       expect(prepareSrc).toContain('CommitSha')
 
       const packageSrc = readFileSync(resolve(ROOT, 'scripts/package-tizen.ps1'), 'utf8')
+      const parsersSrc = readFileSync(resolve(ROOT, 'scripts/tizen-sdk-parsers.ps1'), 'utf8')
       expect(packageSrc).toContain('GetTempPath()')
       expect(packageSrc).toContain('kw-pkg-')
-      expect(packageSrc).toContain('$kwWidgets.Count -ne 1')
-      expect(packageSrc).toContain('ZipFile]::OpenRead')
+      expect(packageSrc).toContain('Resolve-VerifiedWgtArtifact')
+      expect(parsersSrc).toContain('-File -Force')
+      expect(parsersSrc).toContain('$widgets.Count -ne 1')
+      expect(parsersSrc).toContain('-cne')
+      expect(parsersSrc).toContain('ZipFile]::OpenRead')
     })
   })
 
@@ -177,8 +181,8 @@ ${payload}
         { fn: 'install', args: { Output: 'Installed the package: Id(OtherApp.App), Version(1.0.0)\nTizen application is successfully installed.', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         { fn: 'install', args: { Output: 'Total time: 00:00:02.100', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         { fn: 'install', args: { Output: 'Error: failed to install KinoWatch1.App', AppId: 'KinoWatch1.App', ExitCode: 0 } },
-        // Tizen run cases
-        { fn: 'run', args: { Output: '... successfully launched', AppId: 'KinoWatch1.App', ExitCode: 0 } },
+        // Tizen run cases (realistic anonymized target-bound output)
+        { fn: 'run', args: { Output: 'Application KinoWatch1.App is successfully launched.', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         { fn: 'run', args: { Output: 'Launch unsuccessful', AppId: 'KinoWatch1.App', ExitCode: 0 } },
         { fn: 'run', args: { Output: 'Done.', AppId: 'KinoWatch1.App', ExitCode: 0 } }
       ])
@@ -243,6 +247,8 @@ ${payload}
       expect(scrubbed).not.toContain('xyz123')
       expect(scrubbed).toContain('[redacted-url]')
 
+      // Unsafe/redacted error.code strings are dropped strictly by safe-code validation (#79),
+      // while known codes like PLAYER_ERROR_* and AVPlay(method): CODE are preserved.
       const serverChecked = validateDiagnosticEvent({
         event: 'error',
         code: 'AVPlay https://cdn.secret.test/video.m3u8?sig=999 Authorization: Bearer secret',
@@ -252,7 +258,17 @@ ${payload}
       })
       expect(serverChecked).toEqual({
         event: 'error',
-        code: 'AVPlay [redacted-url] [redacted-header]',
+        state: 'PLAYING',
+        stage: 'preparing'
+      })
+      expect(validateDiagnosticEvent({
+        event: 'error',
+        code: 'PLAYER_ERROR_CONNECTION_FAILED',
+        state: 'PLAYING',
+        stage: 'preparing'
+      })).toEqual({
+        event: 'error',
+        code: 'PLAYER_ERROR_CONNECTION_FAILED',
         state: 'PLAYING',
         stage: 'preparing'
       })

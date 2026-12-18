@@ -560,10 +560,25 @@ describe('Wave 4 P3 (#71, #80-#83): Shelf centering, Privacy controls, Search pa
         )
       }
 
+      const confirmMsePlaying = async () => {
+        const video = document.querySelector('video') as HTMLVideoElement
+        expect(video).not.toBeNull()
+        await act(async () => {
+          Object.defineProperty(video, 'currentTime', { value: 0.2, configurable: true, writable: true })
+          video.dispatchEvent(new Event('playing'))
+          Object.defineProperty(video, 'currentTime', { value: 0.8, configurable: true, writable: true })
+          video.dispatchEvent(new Event('timeupdate'))
+          Object.defineProperty(video, 'currentTime', { value: 1.5, configurable: true, writable: true })
+          video.dispatchEvent(new Event('timeupdate'))
+        })
+        await flush()
+      }
+
       render(<LiveParentHarness />)
       await flush()
       expect(liveHlsInstances.length).toBe(1)
       expect(liveHlsInstances[0].loadSource).toHaveBeenCalledWith('https://cdn.test/chA.m3u8?sig=oldA')
+      await confirmMsePlaying()
 
       // Trigger manual refresh on Channel A (Up -> Enter on Refresh button)
       fireEvent.keyDown(document, { keyCode: KEY_CODES.UP })
@@ -573,6 +588,7 @@ describe('Wave 4 P3 (#71, #80-#83): Shelf centering, Privacy controls, Search pa
       // Exactly 1 new HLS instance for the refresh itself — onChannelsRefreshed MUST NOT trigger a 3rd restart!
       expect(liveHlsInstances.length).toBe(2)
       expect(liveHlsInstances[1].loadSource).toHaveBeenCalledWith('https://cdn.test/chA.m3u8?sig=freshA')
+      await confirmMsePlaying()
 
       // Zap to Channel B (Ch+ + 300ms debounce) -> loads B with its refreshed freshB URL!
       fireEvent.keyDown(document, { keyCode: KEY_CODES.CHANNEL_UP })
@@ -580,18 +596,21 @@ describe('Wave 4 P3 (#71, #80-#83): Shelf centering, Privacy controls, Search pa
       await flush()
       expect(liveHlsInstances.length).toBe(3)
       expect(liveHlsInstances[2].loadSource).toHaveBeenCalledWith('https://cdn.test/chB.m3u8?sig=freshB')
+      await confirmMsePlaying()
 
       // Press Samsung PRE_CH (10190) -> instant switch back to Channel A with freshA (NEVER oldA)!
       fireEvent.keyDown(document, { keyCode: KEY_CODES.PRE_CH })
       await flush()
       expect(liveHlsInstances.length).toBe(4)
       expect(liveHlsInstances[3].loadSource).toHaveBeenCalledWith('https://cdn.test/chA.m3u8?sig=freshA')
+      await confirmMsePlaying()
 
       // Press '0' (48) -> instant toggle back to Channel B!
       fireEvent.keyDown(document, { keyCode: KEY_CODES.ZERO })
       await flush()
       expect(liveHlsInstances.length).toBe(5)
       expect(liveHlsInstances[4].loadSource).toHaveBeenCalledWith('https://cdn.test/chB.m3u8?sig=freshB')
+      await confirmMsePlaying()
 
       // Uncommitted Ch+ preview (cancelled within 300ms via PRE_CH) MUST NOT corrupt previous channel ID (still A)!
       fireEvent.keyDown(document, { keyCode: KEY_CODES.CHANNEL_UP }) // previews C (uncommitted)
@@ -600,6 +619,7 @@ describe('Wave 4 P3 (#71, #80-#83): Shelf centering, Privacy controls, Search pa
       await flush()
       expect(liveHlsInstances.length).toBe(6)
       expect(liveHlsInstances[5].loadSource).toHaveBeenCalledWith('https://cdn.test/chA.m3u8?sig=freshA')
+      await confirmMsePlaying()
 
       // Channel drawer shows Previous Channel quick action (Channel B) and switches cleanly on click!
       fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER }) // open channel drawer

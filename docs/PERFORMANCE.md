@@ -496,15 +496,18 @@ CI AST Gate & Script Hardening (**#71–#83**, **2026-12-18**, PC-verified):
   `tv-diagnostics.mjs` / `diagnostics.ts` (strict per-event schema preserving
   switch fields, URL/header scrubbing, explicit origin allowlist, one-time
   session token, explicit local bind host).
-- Production bundle (`0.3.0`, `dist/assets/index-BpEUpJAE.js`): **926 334 B**
-  (`904.62 KiB`) raw / **273 237 B** (`266.83 KiB` zlib-9; `273.82 kB` Vite
-  gzip) (`+12.13 kB` raw / `+3.77 kB` gzip vs Wave 3 `914 203 B`), `verify:bundle`
-  PASS (`762` CSS rules, `2 991` declarations, 0 Acorn ES2019 errors, 0 banned
-  CSS features, 0 `.remote-debug`, 0 webOS/diagnostics leakage). Automated PC
-  baseline: **1153 passing tests** across **91 test files** (`tsc --noEmit` 0
-  errors, `eslint` + Preact hooks 0 errors, `stylelint` 0 errors and 0
-  `flexbox-gap` warnings). Real-TV re-verification on UE43TU7090UXRU pending
-  next device session.
+- Production bundle (`0.3.0`, `dist/assets/index-BdVta5tW.js`, including all 17
+  Astra Wave 4 review fixes): **930 796 B** (`908.98 KiB`) raw / **274 500 B**
+  (`268.07 KiB` zlib-9; `275.09 kB` Vite gzip) (`+16.20 KiB` / `+1.82%` raw,
+  `+4.92 KiB` / `+1.87%` gzip-9 vs Wave 3 `914 203 B` / `269 463 B`),
+  `verify:bundle` PASS (`762` CSS rules, `2 991` declarations, 0 Acorn ES2019
+  errors, strict character-level HTML parser + exact on-disk asset manifest,
+  port-independent diagnostics build markers blocked, 0 banned CSS features,
+  0 `.remote-debug`, 0 webOS/diagnostics leakage). Automated PC baseline:
+  **1173 passing tests** across **93 test files** (`tsc --noEmit` 0 errors,
+  `eslint` + Preact hooks including anonymous default exports 0 errors,
+  `stylelint` 0 errors and 0 `flexbox-gap` warnings). Real-TV re-verification
+  on UE43TU7090UXRU pending next device session.
 
 ## 1. Product and platform constraints
 
