@@ -391,6 +391,17 @@ function findMatchingNativeAudioTrack(
   return nativeAudios[requestedIndex]
 }
 
+function findConfirmedDefaultCatalogIndex(
+  audioTracks: AVPlayTrack[],
+  catalogAudios: Array<{ lang?: string }>
+): number {
+  if (audioTracks.length === 0 || catalogAudios.length === 0) return -1
+  const defaultNativeLang = normalizeLangCode(nativeTrackLang(audioTracks[0]))
+  if (!defaultNativeLang) return 0
+  const matchIdx = catalogAudios.findIndex(a => normalizeLangCode(a.lang) === defaultNativeLang)
+  return matchIdx >= 0 ? matchIdx : -1
+}
+
 function isCancelledOrFailedOutcome(outcome: void | boolean | EpisodePlayOutcome): boolean {
   return outcome === false || outcome === 'cancelled' || outcome === 'failed'
 }
@@ -860,7 +871,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     paused?: boolean,
     refresh?: boolean,
     initialNotice?: string | null,
-    options?: { useLivePosition?: boolean; forceAutoplay?: boolean }
+    options?: { useLivePosition?: boolean; preservePausedIntent?: boolean; forceAutoplay?: boolean }
   ) => Promise<boolean>>(async () => false)
 
   const startCdnProbe = useCallback((candidateUrl: string, sequence: number) => {
@@ -898,7 +909,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
               userPausedIntentRef.current,
               true,
               null,
-              { useLivePosition: true }
+              { useLivePosition: true, preservePausedIntent: true }
             )
           }
           return
@@ -1029,10 +1040,10 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const reload = useCallback(async (
     url: string,
     position: number,
-    paused = !playing.current && !loading.current && !errorRef.current,
+    paused = userPausedIntentRef.current || (!playing.current && !loading.current && !errorRef.current),
     refresh = false,
     initialNotice: string | null = null,
-    reloadOptions?: { useLivePosition?: boolean; forceAutoplay?: boolean }
+    reloadOptions?: { useLivePosition?: boolean; preservePausedIntent?: boolean; forceAutoplay?: boolean }
   ): Promise<boolean> => {
     const player = session.current ?? ensureSessionForEngine()
     if (!player) return false
@@ -1058,9 +1069,9 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     setStartupStage('connecting')
     let effectivePosition = position
     let effectivePaused = paused
-    if (!reloadOptions?.useLivePosition) {
+    if (!reloadOptions?.useLivePosition && !reloadOptions?.preservePausedIntent) {
       userPausedIntentRef.current = Boolean(paused)
-    } else if (reloadOptions.forceAutoplay) {
+    } else if (reloadOptions?.forceAutoplay) {
       userPausedIntentRef.current = false
     }
     if (!refresh) {
@@ -1113,9 +1124,11 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     // (whether getMediaLinks succeeded or failed), right before starting the new stream.
     if (reloadOptions?.useLivePosition) {
       effectivePosition = time.current
+      setResumeTargetSec(effectivePosition > 0 ? effectivePosition : 0)
+    }
+    if (reloadOptions?.useLivePosition || reloadOptions?.preservePausedIntent) {
       effectivePaused = reloadOptions.forceAutoplay ? false : userPausedIntentRef.current
       userPausedIntentRef.current = effectivePaused
-      setResumeTargetSec(effectivePosition > 0 ? effectivePosition : 0)
     }
 
     const engine = activeEngineRef.current
@@ -1276,48 +1289,59 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
         explicitAudioChoiceRef.current = false
         try {
           const isClassicHlsAudioSwitch = candidate.type === 'hls' && hasHlsAudioSegment(candidate.url)
+          const catalogAudios = latest.current.audios || []
+          const audioTracks = engine === 'avplay'
+            ? media.tracks.filter(track => track.type === 'AUDIO')
+            : []
+
           if (isClassicHlsAudioSwitch) {
             audioApplied = true
-          } else if (engine === 'avplay' && desiredAudio > 0) {
-            const audioTracks = media.tracks.filter(track => track.type === 'AUDIO')
-            const matchedAudio = findMatchingNativeAudioTrack(audioTracks, latest.current.audios || [], desiredAudio)
+          } else if (engine === 'avplay' && audioTracks.length > 0 && catalogAudios.length > 0) {
+            // Verify EVERY requested index (including index 0) against native container tracks.
+            const matchedAudio = findMatchingNativeAudioTrack(audioTracks, catalogAudios, desiredAudio)
             if (matchedAudio) {
-              player.selectAudio(matchedAudio.index)
+              const defaultTrack = audioTracks[0]
+              const needsExplicitSelect = desiredAudio > 0 || (defaultTrack && matchedAudio.index !== defaultTrack.index)
+              if (needsExplicitSelect) {
+                player.selectAudio(matchedAudio.index)
+              }
               audioApplied = true
             } else {
-              const catalogAudios = latest.current.audios || []
-              let actualDefaultIdx = -1
-              if (audioTracks.length > 0 && catalogAudios.length > 0) {
-                const defaultNativeLang = normalizeLangCode(nativeTrackLang(audioTracks[0]))
-                const firstCatalogLang = normalizeLangCode(catalogAudios[0]?.lang)
-                if (!defaultNativeLang || !firstCatalogLang || defaultNativeLang === firstCatalogLang) {
-                  actualDefaultIdx = 0
-                } else {
-                  const matchIdx = catalogAudios.findIndex(a => normalizeLangCode(a.lang) === defaultNativeLang)
-                  actualDefaultIdx = matchIdx >= 0 ? matchIdx : -1
-                }
-              }
+              // Requested audio is temporarily absent on this stream/quality: update ONLY the
+              // applied index to whichever catalog track is genuinely playing on track 0 (or -1),
+              // preserving requestedAudioIndexRef so switching back to a quality that has the
+              // requested language restores it automatically.
+              const actualDefaultIdx = findConfirmedDefaultCatalogIndex(audioTracks, catalogAudios)
               audioSelection.current = actualDefaultIdx
-              requestedAudioIndexRef.current = actualDefaultIdx >= 0 ? actualDefaultIdx : 0
               setAudioIndex(actualDefaultIdx)
-              reportError(new Error(tRef.current.playerTrackUnavailable))
+              if (wasExplicitAudioChoice || desiredAudio > 0) {
+                reportError(new Error(tRef.current.playerTrackUnavailable))
+              }
             }
           } else if (desiredAudio === 0) {
             audioApplied = true
+          } else if (engine === 'avplay' && desiredAudio > 0) {
+            audioSelection.current = -1
+            setAudioIndex(-1)
+            reportError(new Error(tRef.current.playerTrackUnavailable))
           }
+
           if (audioApplied) {
             audioSelection.current = desiredAudio
-            requestedAudioIndexRef.current = desiredAudio
             setAudioIndex(desiredAudio)
             if (wasExplicitAudioChoice) {
-              const chosenAudio = (latest.current.audios || [])[desiredAudio]
+              requestedAudioIndexRef.current = desiredAudio
+              const chosenAudio = catalogAudios[desiredAudio]
               if (latest.current.itemId && chosenAudio) {
                 saveAudioPreference(latest.current.itemId, chosenAudio)
               }
             }
           }
         } catch (audioTrackError) {
-          requestedAudioIndexRef.current = audioSelection.current >= 0 ? audioSelection.current : 0
+          const audioTracks = media.tracks.filter(track => track.type === 'AUDIO')
+          const actualDefaultIdx = findConfirmedDefaultCatalogIndex(audioTracks, latest.current.audios || [])
+          audioSelection.current = actualDefaultIdx
+          setAudioIndex(actualDefaultIdx)
           reportError(audioTrackError)
         }
 
@@ -1460,7 +1484,11 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       switchEngineRef.current('avplay', false, tRef.current.liveSwitchingEngine.replace('{engine}', 'AVPlay'))
       return
     }
-    const paused = pausedOverride ?? (!playing.current && !errorRef.current)
+    if (pausedOverride) {
+      userPausedIntentRef.current = true
+    } else if (pausedOverride === undefined && !playing.current && !errorRef.current && !loading.current) {
+      userPausedIntentRef.current = true
+    }
     playing.current = false
     stableSeconds.current = 0
     setIsPlaying(false)
@@ -1477,7 +1505,16 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       setVisible(true)
       playerDiagnostic('reconnect', { attempt: recoveryAttempts.current, resume: time.current })
       recoveryTimer.current = window.setTimeout(() => {
-        void reload(stream.current, time.current, paused, true)
+        // Read live userPausedIntentRef at retry boundary and preserve Pause pressed during
+        // backoff wait or link refresh all the way through HTML MP4 handoff.
+        void reload(
+          stream.current,
+          time.current,
+          userPausedIntentRef.current,
+          true,
+          null,
+          { useLivePosition: true, preservePausedIntent: true }
+        )
       }, recoveryAttempts.current * 1500)
     } else {
       setError(message)
@@ -1505,7 +1542,10 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     refreshAbort.current?.abort()
 
     const resumeAt = time.current
-    const keepPaused = !playing.current && !loading.current && !errorRef.current
+    const keepPaused = userPausedIntentRef.current || (!playing.current && !loading.current && !errorRef.current)
+    if (keepPaused) {
+      userPausedIntentRef.current = true
+    }
     flush()
 
     // Persist pending switch metadata so visibilitychange:hidden in the rAF+50ms gap
@@ -1588,7 +1628,16 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
             : stream.current
         }
       }
-      void reload(targetUrl, resumeAt, keepPaused, false, customNotice || null)
+      // Always read live userPausedIntentRef right before starting the next engine so Pause
+      // pressed during MSE prepare or during the rAF + 50ms settle gap is never overwritten.
+      void reload(
+        targetUrl,
+        resumeAt,
+        userPausedIntentRef.current,
+        false,
+        customNotice || null,
+        { preservePausedIntent: true }
+      )
     }
 
     if (prevEngine === 'mse' && nextEngine === 'avplay') {
@@ -1754,6 +1803,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
         playing.current = value
         setIsPlaying(value)
         if (value) {
+          ended.current = false
           candidateStartedRef.current = true
           stopCdnProbe()
           setStartupStage(null)
@@ -1817,7 +1867,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
 
     session.current = player
     player.setDisplayMode(initialMode)
-    void reload(props.url, props.startTime || 0, false)
+    void reload(props.url, props.startTime || 0, Boolean(props.initialPaused))
 
     const lifecycle = () => {
       const currentPlayer = session.current
@@ -2001,6 +2051,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
         setSeekDelta(null)
         setCurrentTime(time.current)
         if (performed) {
+          ended.current = false
           preservedBookmarkSecRef.current = null
           flush()
         }
@@ -2061,10 +2112,11 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const toggle = () => {
     setVisible(true)
     try {
-      if (error || ended.current || restoreFailed.current || pendingEngineSwitchRef.current) {
+      const switchTimerActive = Boolean(engineSwitchTimerRef.current || engineSwitchRafRef.current)
+      if (error || ended.current || restoreFailed.current || (pendingEngineSwitchRef.current && !switchTimerActive)) {
         userPausedIntentRef.current = false
         resumeFromPendingOrFailed()
-      } else if (playing.current || (loading.current && !userPausedIntentRef.current)) {
+      } else if (playing.current || ((loading.current || switchTimerActive) && !userPausedIntentRef.current)) {
         userPausedIntentRef.current = true
         session.current?.pause()
         flush()
@@ -2224,7 +2276,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const chooseQuality = (selected: string) => {
     if (selected === selectedQuality.current) return
     const normalizedType = latest.current.streamingType?.trim().toLowerCase()
-    const keepPaused = !playing.current && !loading.current && !errorRef.current
+    const keepPaused = userPausedIntentRef.current || (!playing.current && !loading.current && !errorRef.current)
     const desiredAudio = requestedAudioIndexRef.current >= 0
       ? requestedAudioIndexRef.current
       : Math.max(0, audioSelection.current)
@@ -2286,8 +2338,9 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
 
   const chooseAudio = (index: number) => {
     if (index === audioSelection.current) return
+    const prevRequestedAudio = requestedAudioIndexRef.current
     try {
-      const keepPaused = !playing.current && !loading.current && !errorRef.current
+      const keepPaused = userPausedIntentRef.current || (!playing.current && !loading.current && !errorRef.current)
       // ONLY rewrite master-v1aN and treat URL reload as audio confirmation when the active
       // stream candidate is confirmed classic 'hls' — never for 'hls4' or 'hls2'!
       if (activeCandidateTypeRef.current === 'hls' && hasHlsAudioSegment(stream.current)) {
@@ -2297,7 +2350,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
         explicitAudioChoiceRef.current = true
         void reload(changed, time.current, keepPaused).then(ok => {
           if (!ok && requestedAudioIndexRef.current === index) {
-            requestedAudioIndexRef.current = audioSelection.current >= 0 ? audioSelection.current : 0
+            requestedAudioIndexRef.current = prevRequestedAudio
             explicitAudioChoiceRef.current = false
           }
         })
@@ -2335,7 +2388,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
           explicitAudioChoiceRef.current = true
           void reload(hls4Url, time.current, keepPaused).then(ok => {
             if (!ok && requestedAudioIndexRef.current === index) {
-              requestedAudioIndexRef.current = audioSelection.current >= 0 ? audioSelection.current : 0
+              requestedAudioIndexRef.current = prevRequestedAudio
               explicitAudioChoiceRef.current = false
             }
           })
@@ -2344,7 +2397,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       }
       throw new Error(t.playerTrackUnavailable)
     } catch (audioError) {
-      requestedAudioIndexRef.current = audioSelection.current >= 0 ? audioSelection.current : 0
+      requestedAudioIndexRef.current = prevRequestedAudio
       reportError(audioError)
     }
   }

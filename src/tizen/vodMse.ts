@@ -529,16 +529,20 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
 
       this.handleUserPlay = () => {
         if (!current() || !this.loaded || this.seeking) return
-        if (settled && !this.userPaused && !this.ended && !this.video.paused && !awaitingResumeConfirm) {
-          startStallWatchdog()
-          return
-        }
-        this.userPaused = false
-        this.ended = false
-        const ct = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
         if (!settled) {
-          // Still awaiting initial startup confirmation: never emit onPlaying(true)
-          // from play() Promise alone; require genuine 'playing' + advancing clock.
+          // If startup confirmation is already active (user has not paused), do NOT reset
+          // sawPlayingEvent, startupBaselineTime, startup timer, or recovery counters.
+          if (!this.userPaused) {
+            if (sawPlayingEvent && sawClockAdvance && !resumeCorrectionInFlight) {
+              finalizePlayingStart()
+            } else if (mediaReady && !prepareStarting && !sawPlayingEvent && this.video.paused) {
+              completePrepare(sawPlayingEvent)
+            }
+            return
+          }
+          this.userPaused = false
+          this.ended = false
+          const ct = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
           if (startupBaselineTime < 0 && !this.video.seeking) {
             startupBaselineTime = ct
           }
@@ -567,7 +571,26 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           }
           return
         }
-        // Post-settle resume (e.g. after load(..., paused=true) or user pause):
+        // Already in active playing state (no user pause or end in between — including
+        // during a technical pause inside recoverMediaError): idempotent no-op so
+        // repeated play() never resets watchdog deadlines or stall recovery budget.
+        if (!this.userPaused && !this.ended && !awaitingResumeConfirm) {
+          startStallWatchdog()
+          return
+        }
+        // Resume confirmation already in progress (user has not paused in between):
+        // NEVER clear sawResumePlaying, reset resumeBaselineTime, extend lastClockAdvanceAt,
+        // or reset stallRecoveries!
+        if (awaitingResumeConfirm && !this.userPaused) {
+          if (sawResumePlaying && sawResumeAdvance) {
+            completeResumeConfirm()
+          }
+          return
+        }
+        this.userPaused = false
+        this.ended = false
+        const ct = Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0
+        // Post-settle resume (e.g. after load(..., paused=true), user pause, or ended):
         // unify with startup verification — require 'playing' + advancing clock and
         // keep stall watchdog armed so a frozen resume recovers/falls back instead of hanging.
         awaitingResumeConfirm = true
@@ -991,7 +1014,8 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
     }
     const clamped = Math.max(0, Math.min(seconds, Math.max(0, duration - 1)))
     const generation = this.generation
-    this.ended = false
+    // Preserve this.ended across seek/rewind so seeking while stopped after end
+    // never re-arms the stall watchdog until an explicit play() or fresh load().
     this.pendingResumeSec = 0
     this.seeking = true
 
