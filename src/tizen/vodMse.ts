@@ -474,7 +474,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
         const rawDur = this.video.duration
         this.durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : this.durationSec
         verifyOrCorrectResume()
-        if (this.userPaused) {
+        if (this.userPaused || this.ended) {
           finalizePausedStart()
           return
         }
@@ -656,11 +656,11 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           armTimeout()
           this.events.onStage?.('preparing')
         }
-        if (!this.userPaused) {
+        if (!this.userPaused && !this.ended) {
           const p = this.video.play()
           if (p && typeof p.catch === 'function') {
             p.catch((err: unknown) => {
-              if (!current() || this.userPaused || isAbortError(err)) return
+              if (!current() || this.userPaused || this.ended || isAbortError(err)) return
               if (!settled && !prepareStarting) {
                 setScreensaver(true)
                 this.events.onPlaying(false)
@@ -692,7 +692,9 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
           this.events.onStage?.('buffering')
         }
         verifyOrCorrectResume()
-        if (this.video.paused && !this.userPaused && !prepareStarting) {
+        // Never autoplay on fragment load while user-paused or stopped after movie ended
+        // (e.g. REWIND after ended triggers a back-buffer segment reload).
+        if (this.video.paused && !this.userPaused && !this.ended && !prepareStarting) {
           const p = this.video.play()
           if (p && typeof p.catch === 'function') p.catch(() => {})
         }
@@ -766,11 +768,10 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
       const onPlaying = () => {
         if (!current()) return
         mediaReady = true
-        if (this.userPaused) {
+        if (this.userPaused || this.ended) {
           try { this.video.pause() } catch { /* ignore */ }
           return
         }
-        this.ended = false
         sawPlayingEvent = true
         if (!settled && startupBaselineTime < 0 && !this.video.seeking && Number.isFinite(this.video.currentTime)) {
           startupBaselineTime = this.video.currentTime
@@ -807,7 +808,7 @@ export class SamsungVodMsePlayer implements SamsungPlayerSession {
       }
 
       const onWaiting = () => {
-        if (!current() || this.userPaused) return
+        if (!current() || this.userPaused || this.ended) return
         this.events.onStage?.('buffering')
         this.events.onBuffering(true, 0)
       }
