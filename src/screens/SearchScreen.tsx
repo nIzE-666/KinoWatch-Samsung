@@ -65,7 +65,7 @@ const SEARCH_FIELDS: { id: SearchField; labelKey: 'searchFieldAny' | 'searchFiel
 
 const MAX_EMPTY_FILTERED_SCAN_PAGES = 4
 const MAX_ITEM_ID_RESTORE_PAGES = 10
-const MAX_REACHED_PAGE_RESTORE_CAP = 20
+const RESTORE_AUTO_PAGE_CAP = 20
 
 function buildSearchQueryKey(query: string, type: string | null, field: SearchField): string {
   return `${query.trim()}\u0000${type || ''}\u0000${field || ''}`
@@ -151,8 +151,8 @@ export function SearchScreen({
     itemId: number | null
     queryKey: string
     sortMode: MovieSortMode
-    reachedPage: number
-    maxPage: number
+    targetPage: number
+    autoLimitPage: number
   } | null>(
     hasPendingRestoreOnMount
       ? {
@@ -160,9 +160,9 @@ export function SearchScreen({
           itemId: initialFocusItemId ?? null,
           queryKey: initialQueryKey,
           sortMode: initialSortMode,
-          reachedPage: initialReachedPage,
-          maxPage: initialReachedPage > 1
-            ? Math.min(initialReachedPage, MAX_REACHED_PAGE_RESTORE_CAP)
+          targetPage: initialReachedPage,
+          autoLimitPage: initialReachedPage > 1
+            ? Math.min(initialReachedPage, RESTORE_AUTO_PAGE_CAP)
             : MAX_ITEM_ID_RESTORE_PAGES
         }
       : null
@@ -240,7 +240,7 @@ export function SearchScreen({
     setResultIndex(0)
   }, [cancelPendingRestore])
 
-  const effectiveReachedPage = Math.max(currentPage, pendingRestoreRef.current?.reachedPage ?? 0)
+  const effectiveReachedPage = Math.max(currentPage, pendingRestoreRef.current?.targetPage ?? 0)
   useEffect(() => {
     const nextState: SearchScreenState = {
       query,
@@ -387,8 +387,8 @@ export function SearchScreen({
       if (matchesRestore && pendingRestore) {
         const sortedFound = sortMovieItems(foundItems, sortModeRef.current)
         const needSortedPages = pendingRestore.sortMode !== 'default'
-          && pendingRestore.reachedPage > 1
-          && pageNum < pendingRestore.reachedPage
+          && pendingRestore.targetPage > 1
+          && pageNum < pendingRestore.targetPage
           && more
         if (pendingRestore.itemId != null) {
           const itemIdx = sortedFound.findIndex(item => item.id === pendingRestore.itemId)
@@ -397,11 +397,15 @@ export function SearchScreen({
             setResultIndex(itemIdx)
             focusedItemIdRef.current = sortedFound[itemIdx]?.id ?? null
             setFocusArea('results')
-          } else if (more && pageNum < pendingRestore.maxPage) {
-            // Keep pendingRestore target intact until target itemId / reachedPage is fetched (#81).
+          } else if (more && pageNum < pendingRestore.autoLimitPage) {
+            // Keep pendingRestore target intact until target itemId / targetPage is fetched (#81).
             if (foundItems.length > 0) {
               setFocusArea('results')
             }
+          } else if (more && pendingRestore.targetPage > pageNum) {
+            // Auto-fetch batch limit reached while saved targetPage is still ahead: pause & focus Load more (#81).
+            setAutoLoadPaused(true)
+            setFocusArea('loadMoreRetry')
           } else {
             pendingRestoreRef.current = null
             const fallbackIdx = itemIdx >= 0
@@ -416,11 +420,14 @@ export function SearchScreen({
           setResultIndex(pendingRestore.index)
           focusedItemIdRef.current = sortedFound[pendingRestore.index]?.id ?? null
           setFocusArea('results')
-        } else if (more) {
+        } else if (more && (pendingRestore.targetPage === 0 || pageNum < pendingRestore.autoLimitPage)) {
           // Keep pendingRestore target intact until subsequent pages are fetched without setting an out-of-bounds index (#81).
           if (foundItems.length > 0) {
             setFocusArea('results')
           }
+        } else if (more && pendingRestore.targetPage > pageNum) {
+          setAutoLoadPaused(true)
+          setFocusArea('loadMoreRetry')
         } else {
           pendingRestoreRef.current = null
           const clamped = sortedFound.length === 0 ? 0 : Math.min(pendingRestore.index, sortedFound.length - 1)
@@ -501,7 +508,11 @@ export function SearchScreen({
       let pagesTotal = totalPagesRef.current
       let more = pageNum < pagesTotal
 
-      while (scanned < MAX_EMPTY_FILTERED_SCAN_PAGES && more) {
+      const pendingForCap = pendingRestoreRef.current
+      const activeRestoreCap = pendingForCap && (pendingForCap.itemId != null || pendingForCap.targetPage > 0)
+        ? pendingForCap.autoLimitPage
+        : Number.POSITIVE_INFINITY
+      while (scanned < MAX_EMPTY_FILTERED_SCAN_PAGES && more && pageNum < activeRestoreCap) {
         const nextPage = pageNum + 1
         const response = await searchItems({
           q: query,
@@ -549,18 +560,26 @@ export function SearchScreen({
       )
       if (matchesRestore && pendingRestore) {
         const needSortedPages = pendingRestore.sortMode !== 'default'
-          && pendingRestore.reachedPage > 1
-          && pageNum < pendingRestore.reachedPage
+          && pendingRestore.targetPage > 1
+          && pageNum < pendingRestore.targetPage
           && more
         if (pendingRestore.itemId != null) {
           const itemIdx = sortedMerged.findIndex(item => item.id === pendingRestore.itemId)
           if (itemIdx >= 0 && !needSortedPages) {
             pendingRestoreRef.current = null
+            setAutoLoadPaused(false)
             setResultIndex(itemIdx)
             focusedItemIdRef.current = sortedMerged[itemIdx]?.id ?? null
             setScrollWithFocus(true)
             setFocusArea('results')
-          } else if (!more || pageNum >= pendingRestore.maxPage) {
+          } else if (more && pageNum < pendingRestore.autoLimitPage) {
+            // Continue bounded automatic restore toward autoLimitPage (#81).
+          } else if (more && pendingRestore.targetPage > pageNum) {
+            // Reached the 20-page auto-fetch cap while saved targetPage is still ahead:
+            // keep pendingRestore intact, pause auto-load, and focus Load more (NEVER fall back to film 1!).
+            setAutoLoadPaused(true)
+            setFocusArea('loadMoreRetry')
+          } else {
             pendingRestoreRef.current = null
             const fallbackIdx = itemIdx >= 0
               ? itemIdx
@@ -572,11 +591,17 @@ export function SearchScreen({
           }
         } else if (sortedMerged.length > pendingRestore.index && !needSortedPages) {
           pendingRestoreRef.current = null
+          setAutoLoadPaused(false)
           setResultIndex(pendingRestore.index)
           focusedItemIdRef.current = sortedMerged[pendingRestore.index]?.id ?? null
           setScrollWithFocus(true)
           setFocusArea('results')
-        } else if (!more) {
+        } else if (more && (pendingRestore.targetPage === 0 || pageNum < pendingRestore.autoLimitPage)) {
+          // Continue automatic index restore.
+        } else if (more && pendingRestore.targetPage > pageNum) {
+          setAutoLoadPaused(true)
+          setFocusArea('loadMoreRetry')
+        } else {
           pendingRestoreRef.current = null
           const clamped = sortedMerged.length === 0 ? 0 : Math.min(pendingRestore.index, sortedMerged.length - 1)
           setResultIndex(clamped)
@@ -617,6 +642,16 @@ export function SearchScreen({
       }
     }
   }, [query, selectedType, searchField])
+
+  const continueLoadMore = useCallback(() => {
+    const pending = pendingRestoreRef.current
+    if (pending && currentPageRef.current >= pending.autoLimitPage) {
+      pending.autoLimitPage = pending.targetPage > currentPageRef.current
+        ? Math.min(pending.targetPage, currentPageRef.current + RESTORE_AUTO_PAGE_CAP)
+        : currentPageRef.current + MAX_ITEM_ID_RESTORE_PAGES
+    }
+    void loadMoreSearch()
+  }, [loadMoreSearch])
 
   const retrySearch = useCallback(() => {
     if (query.trim().length >= 2) {
@@ -670,13 +705,14 @@ export function SearchScreen({
       pendingRestore.sortMode === sortMode
     ) {
       const needSortedPages = pendingRestore.sortMode !== 'default'
-        && pendingRestore.reachedPage > 1
-        && currentPage < pendingRestore.reachedPage
+        && pendingRestore.targetPage > 1
+        && currentPage < pendingRestore.targetPage
       const needItemById = pendingRestore.itemId != null
         && (!displayedResults.some(item => item.id === pendingRestore.itemId) || needSortedPages)
-        && currentPage < pendingRestore.maxPage
+        && currentPage < pendingRestore.autoLimitPage
       const needByIndex = pendingRestore.itemId == null
         && (displayedResults.length <= pendingRestore.index || needSortedPages)
+        && (pendingRestore.targetPage === 0 || currentPage < pendingRestore.autoLimitPage)
       if (needItemById || needByIndex) {
         void loadMoreSearch()
         return
@@ -825,7 +861,7 @@ export function SearchScreen({
       return {
         onLeft: onNavigateToMenu,
         onUp: returnToResults,
-        onEnter: () => { void loadMoreSearch() },
+        onEnter: continueLoadMore,
         onBack: exitDirectlyOnBack ? onBack : returnToResults
       }
     }
@@ -913,7 +949,7 @@ export function SearchScreen({
       onBack: exitDirectlyOnBack ? onBack : () => { cancelPendingRestore(); setFocusArea('query') },
       ...sortColorHandlers
     }
-  }, [focusArea, hasTypeFilter, searchFailed, loading, loadingMore, hasMore, loadMoreError, autoLoadPaused, retrySearch, loadMoreSearch, cancelPendingRestore, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
+  }, [focusArea, hasTypeFilter, searchFailed, loading, loadingMore, hasMore, loadMoreError, autoLoadPaused, retrySearch, loadMoreSearch, continueLoadMore, cancelPendingRestore, displayedResults, resultsMatchCurrentQuery, resultIndex, resultsPerRow, onBack, onSelectItem, onNavigateToMenu, filterDropdownOpen, filterDropdownIndex, currentDropdownOptions.length, activeFilter, typeOptions, isQueryInputFocused, exitDirectlyOnBack, leaveQueryForNavigation, sortColorHandlers])
 
   useKeyboardNavigation(handlers, isActive)
 
@@ -1148,7 +1184,7 @@ export function SearchScreen({
                   type="button"
                   class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
                   onMouseEnter={() => setFocusArea('loadMoreRetry')}
-                  onClick={() => { void loadMoreSearch() }}
+                  onClick={continueLoadMore}
                 >
                   {loadMoreError ? t.retry : t.loadMore}
                 </button>
@@ -1188,7 +1224,7 @@ export function SearchScreen({
                   type="button"
                   class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
                   onMouseEnter={() => setFocusArea('loadMoreRetry')}
-                  onClick={() => { void loadMoreSearch() }}
+                  onClick={continueLoadMore}
                 >
                   {loadMoreError ? t.retry : t.loadMore}
                 </button>

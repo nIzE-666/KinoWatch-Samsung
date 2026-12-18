@@ -982,6 +982,130 @@ describe('Wave 4 Astra Review Fixes — UI, Storage, Search & Player (#3-#8, #15
       fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
       expect(onSelectB).toHaveBeenCalledWith(97, expect.objectContaining({ id: 97 }))
     })
+
+    it('Round 3 #1: respects 20-page auto-restore cap on the 20/21 boundary (full 48/page and sparse hideAnime) without falling back to film 1', async () => {
+      vi.spyOn(kinopub, 'getContentTypes').mockResolvedValue([])
+      const makeYearMovie = (id: number, year: number): kinopub.MovieItem => ({
+        ...makeMovie(id, `Film ${id}`),
+        year
+      })
+
+      // 1. Page 20 boundary (id=913 on page 20 has year=2026) -> auto-restores immediately at 20 requests!
+      const spy20 = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+        const page = params.page || 1
+        const baseId = (page - 1) * 48 + 1
+        const items = Array.from({ length: 48 }, (_, i) => {
+          const id = baseId + i
+          return makeYearMovie(id, id === 913 ? 2026 : 2023)
+        })
+        return { items, pagination: { current: page, total: 21, totalItems: 21 * 48, perpage: 48 } }
+      })
+
+      const onSelect20 = vi.fn()
+      const r20 = render(
+        <I18nProvider>
+          <SearchScreen
+            onBack={vi.fn()}
+            onSelectItem={onSelect20}
+            onNavigateToMenu={vi.fn()}
+            isActive={true}
+            initialState={{ query: 'deep', field: undefined, type: null, sortMode: 'year', reachedPage: 20 }}
+            initialFocusIndex={0}
+            initialFocusItemId={913}
+          />
+        </I18nProvider>
+      )
+
+      await waitFor(() => {
+        expect(spy20).toHaveBeenCalledTimes(20)
+        expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+      })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+      expect(onSelect20).toHaveBeenCalledWith(913, expect.objectContaining({ id: 913 }))
+      r20.unmount()
+
+      // 2. Page 21 boundary — test BOTH full 48/page AND sparse hideAnime (6/page)!
+      for (const perPageVisible of [48, 6]) {
+        const spy21 = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+          const page = params.page || 1
+          const baseId = (page - 1) * 48 + 1
+          const items = Array.from({ length: perPageVisible }, (_, i) => {
+            const id = baseId + i
+            return makeYearMovie(id, id === 961 ? 2026 : 2023)
+          })
+          return { items, pagination: { current: page, total: 21, totalItems: 21 * 48, perpage: 48 } }
+        })
+
+        const onSelect21 = vi.fn()
+        const r21 = render(
+          <I18nProvider>
+            <SearchScreen
+              onBack={vi.fn()}
+              onSelectItem={onSelect21}
+              onNavigateToMenu={vi.fn()}
+              isActive={true}
+              initialState={{ query: 'deep', field: undefined, type: null, sortMode: 'year', reachedPage: 21 }}
+              initialFocusIndex={0}
+              initialFocusItemId={961}
+            />
+          </I18nProvider>
+        )
+
+        // Must stop auto-fetching at page 20, focus Load more button, and NEVER highlight/open film 1!
+        await waitFor(() => {
+          expect(spy21).toHaveBeenCalledTimes(20)
+          expect(document.querySelector('.search-load-more-error .error-retry-button.focused')).not.toBeNull()
+        })
+        expect(document.querySelector('.search-results-grid .movie-card.focused')).toBeNull()
+        expect(onSelect21).not.toHaveBeenCalled()
+
+        // Pressing OK on Load more continues restore to page 21 (does NOT open film 1!)
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+        expect(onSelect21).not.toHaveBeenCalled()
+
+        await waitFor(() => {
+          expect(spy21).toHaveBeenCalledTimes(21)
+          expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+        })
+
+        // Next OK activates restored id 961 (NOT id 1)!
+        fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+        expect(onSelect21).toHaveBeenCalledWith(961, expect.objectContaining({ id: 961 }))
+        r21.unmount()
+      }
+
+      // 3. Pressing Up while paused at page 20 cancels pending restore and lets user browse pages 1..20!
+      const spyCancel = vi.spyOn(kinopub, 'searchItems').mockImplementation(async (params) => {
+        const page = params.page || 1
+        const baseId = (page - 1) * 48 + 1
+        const items = Array.from({ length: 6 }, (_, i) => makeYearMovie(baseId + i, baseId + i === 961 ? 2026 : 2023))
+        return { items, pagination: { current: page, total: 21, totalItems: 21 * 48, perpage: 48 } }
+      })
+      const onSelectCancel = vi.fn()
+      render(
+        <I18nProvider>
+          <SearchScreen
+            onBack={vi.fn()}
+            onSelectItem={onSelectCancel}
+            onNavigateToMenu={vi.fn()}
+            isActive={true}
+            initialState={{ query: 'deep', field: undefined, type: null, sortMode: 'year', reachedPage: 21 }}
+            initialFocusIndex={0}
+            initialFocusItemId={961}
+          />
+        </I18nProvider>
+      )
+      await waitFor(() => {
+        expect(spyCancel).toHaveBeenCalledTimes(20)
+        expect(document.querySelector('.search-load-more-error .error-retry-button.focused')).not.toBeNull()
+      })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.UP })
+      await waitFor(() => {
+        expect(document.querySelector('.search-results-grid .movie-card.focused')).not.toBeNull()
+      })
+      fireEvent.keyDown(document, { keyCode: KEY_CODES.ENTER })
+      expect(onSelectCancel).toHaveBeenCalledWith(1, expect.objectContaining({ id: 1 }))
+    })
   })
 
   describe('Finding #8 (#83): Hardware PAUSE (19) and TIZEN_PLAY_PAUSE (10252) reset seek acceleration', () => {

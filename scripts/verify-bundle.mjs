@@ -23,6 +23,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import * as acorn from 'acorn'
+import * as parse5 from 'parse5'
 import postcss from 'postcss'
 
 /** Wave 3 verified production baseline from docs/PERFORMANCE.md (914,203 B raw / 269,463 B gzip-9). */
@@ -126,151 +127,50 @@ function isIifeExpression(expr) {
   )
 }
 
-/**
- * Character-level HTML tag & attribute parser supporting quoted, single-quoted,
- * unquoted (e.g. `type=module`), and boolean attributes (e.g. `defer`, `crossorigin`).
- */
-export function parseHtmlTags(htmlSource) {
-  const tags = []
-  const len = htmlSource.length
-  let i = 0
-  let inBody = false
-
-  const isWs = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'
-
-  while (i < len) {
-    const lt = htmlSource.indexOf('<', i)
-    if (lt < 0) break
-    i = lt
-
-    if (htmlSource.startsWith('<!--', i)) {
-      const endComment = htmlSource.indexOf('-->', i + 4)
-      i = endComment < 0 ? len : endComment + 3
-      continue
+function getAttrMap(node) {
+  const map = new Map()
+  const list = Array.isArray(node.attrs) ? node.attrs : []
+  for (const attr of list) {
+    const key = String(attr.name || '').toLowerCase()
+    if (!map.has(key)) {
+      map.set(key, String(attr.value ?? ''))
     }
-
-    if (htmlSource[i + 1] === '!' || htmlSource[i + 1] === '?') {
-      const gt = htmlSource.indexOf('>', i + 2)
-      i = gt < 0 ? len : gt + 1
-      continue
-    }
-
-    if (htmlSource[i + 1] === '/') {
-      const gt = htmlSource.indexOf('>', i + 2)
-      const closeName = htmlSource.slice(i + 2, gt < 0 ? len : gt).trim().toLowerCase()
-      if (closeName === 'body') {
-        inBody = false
-      }
-      i = gt < 0 ? len : gt + 1
-      continue
-    }
-
-    let nameStart = i + 1
-    let nameEnd = nameStart
-    while (nameEnd < len && /[A-Za-z0-9:-]/.test(htmlSource[nameEnd])) {
-      nameEnd += 1
-    }
-    if (nameEnd === nameStart) {
-      i += 1
-      continue
-    }
-
-    const tagName = htmlSource.slice(nameStart, nameEnd).toLowerCase()
-    const attrs = new Map()
-    const rawAttrs = []
-    let pos = nameEnd
-    let selfClosing = false
-
-    while (pos < len) {
-      while (pos < len && isWs(htmlSource[pos])) pos += 1
-      if (pos >= len) break
-      if (htmlSource[pos] === '>') {
-        pos += 1
-        break
-      }
-      if (htmlSource[pos] === '/' && htmlSource[pos + 1] === '>') {
-        selfClosing = true
-        pos += 2
-        break
-      }
-
-      const attrStart = pos
-      while (pos < len && !isWs(htmlSource[pos]) && htmlSource[pos] !== '=' && htmlSource[pos] !== '>' && htmlSource[pos] !== '/') {
-        pos += 1
-      }
-      const attrName = htmlSource.slice(attrStart, pos).toLowerCase()
-      if (!attrName) {
-        pos += 1
-        continue
-      }
-
-      while (pos < len && isWs(htmlSource[pos])) pos += 1
-      let attrValue = ''
-      if (htmlSource[pos] === '=') {
-        pos += 1
-        while (pos < len && isWs(htmlSource[pos])) pos += 1
-        if (htmlSource[pos] === '"' || htmlSource[pos] === "'") {
-          const quote = htmlSource[pos]
-          pos += 1
-          const valStart = pos
-          const valEnd = htmlSource.indexOf(quote, pos)
-          if (valEnd < 0) {
-            attrValue = htmlSource.slice(valStart)
-            pos = len
-          } else {
-            attrValue = htmlSource.slice(valStart, valEnd)
-            pos = valEnd + 1
-          }
-        } else {
-          const valStart = pos
-          while (pos < len && !isWs(htmlSource[pos]) && htmlSource[pos] !== '>') {
-            pos += 1
-          }
-          attrValue = htmlSource.slice(valStart, pos)
-        }
-      }
-
-      rawAttrs.push({ name: attrName, value: attrValue })
-      if (!attrs.has(attrName)) {
-        attrs.set(attrName, attrValue)
-      }
-    }
-
-    if (tagName === 'body') {
-      inBody = true
-    }
-
-    // HTML5 NEVER treats <script ... /> or <style ... /> as self-closing:
-    // browsers consume raw text until an explicit </script> or </style> closing tag.
-    let body = ''
-    let closed = true
-    if (tagName === 'script' || tagName === 'style') {
-      const closeRe = new RegExp(`</${tagName}\\s*>`, 'i')
-      const remaining = htmlSource.slice(pos)
-      const closeMatch = closeRe.exec(remaining)
-      if (closeMatch) {
-        body = remaining.slice(0, closeMatch.index)
-        pos += closeMatch.index + closeMatch[0].length
-      } else {
-        closed = false
-        body = remaining
-        pos = len
-      }
-    }
-
-    tags.push({
-      tagName,
-      attrs,
-      rawAttrs,
-      body,
-      selfClosing,
-      closed,
-      inBody: tagName === 'body' ? true : inBody
-    })
-    i = pos
   }
+  return map
+}
 
-  return tags
+function getElementText(node) {
+  if (!Array.isArray(node.childNodes)) return ''
+  let out = ''
+  for (const child of node.childNodes) {
+    if (child && child.nodeName === '#text' && typeof child.value === 'string') {
+      out += child.value
+    }
+  }
+  return out
+}
+
+function walkNormalDom(node, visit, parent = null) {
+  if (!node || typeof node !== 'object') return
+  if (typeof node.tagName === 'string') {
+    visit(node, parent)
+  }
+  // Intentionally traverse ONLY normal DOM childNodes (NEVER template.content DocumentFragment;
+  // with parse5 scriptingEnabled: true, <noscript> children are parsed as raw #text, not elements).
+  if (Array.isArray(node.childNodes)) {
+    for (const child of node.childNodes) {
+      walkNormalDom(child, visit, node)
+    }
+  }
+}
+
+function hasSelfClosingStartTag(htmlSource, node) {
+  const startTag = node?.sourceCodeLocation?.startTag
+  if (!startTag || typeof startTag.startOffset !== 'number' || typeof startTag.endOffset !== 'number') {
+    return false
+  }
+  const rawTag = htmlSource.slice(startTag.startOffset, startTag.endOffset)
+  return /\/\s*>$/.test(rawTag)
 }
 
 /**
@@ -402,9 +302,10 @@ export function verifyBuiltCss(cssSource, fileName = 'bundle.css') {
 const EXPECTED_GLOBALTHIS_POLYFILL_RE = /^if\s*\(\s*typeof\s+globalThis\s*===\s*(['"])undefined\1\s*\)\s*window\.globalThis\s*=\s*window\s*;?$/
 
 /**
- * Verify dist/index.html using a real HTML5-aware tag/attribute parser for Chrome 69 / Tizen 5.5
- * compatibility, real #app mount in <body>, exact 3-script order, ES2019 Acorn parse of inline
- * globalThis polyfill, and strict asset reference allowlisting (#74/#75).
+ * Verify dist/index.html using WHATWG HTML5 parser (`parse5`, `scriptingEnabled: true`)
+ * for Chrome 69 / Tizen 5.5 compatibility, a single direct `body > div#app` mount in the
+ * real DOM (excluding `<template>` fragments and `<noscript>` text), exact 3-script order,
+ * ES2019 Acorn parse of inline globalThis polyfill, and strict asset allowlisting (#74/#75).
  */
 export function verifyBuiltHtml(htmlSource) {
   const errors = []
@@ -413,87 +314,107 @@ export function verifyBuiltHtml(htmlSource) {
   const stylesheetHrefs = []
   let appScriptSrc = null
 
-  const tags = parseHtmlTags(htmlSource)
+  const doc = parse5.parse(htmlSource, {
+    scriptingEnabled: true,
+    sourceCodeLocationInfo: true
+  })
+
   const scripts = []
-  let bodyAppMountCount = 0
+  let bodyNode = null
+  let totalAppIdCount = 0
+  let directBodyDivAppCount = 0
 
-  for (const tag of tags) {
-    for (const attr of tag.rawAttrs) {
-      if (attr.name === 'crossorigin') {
-        errors.push(`dist/index.html: <${tag.tagName}> contains forbidden "crossorigin" attribute`)
+  walkNormalDom(doc, (node, parent) => {
+    const tagName = String(node.tagName || '').toLowerCase()
+    const rawAttrs = Array.isArray(node.attrs) ? node.attrs : []
+    const attrs = getAttrMap(node)
+
+    if (tagName === 'body') {
+      bodyNode = node
+    }
+
+    for (const attr of rawAttrs) {
+      if (String(attr.name || '').toLowerCase() === 'crossorigin') {
+        errors.push(`dist/index.html: <${tagName}> contains forbidden "crossorigin" attribute`)
       }
     }
 
-    if (tag.tagName === 'div' && tag.inBody && tag.attrs.get('id') === 'app') {
-      if (tag.selfClosing) {
-        errors.push('dist/index.html: <div id="app" /> must not be self-closing in HTML')
-      } else {
-        bodyAppMountCount += 1
+    if (attrs.get('id') === 'app') {
+      totalAppIdCount += 1
+      if (tagName === 'div' && parent && String(parent.tagName || '').toLowerCase() === 'body') {
+        if (hasSelfClosingStartTag(htmlSource, node)) {
+          errors.push('dist/index.html: <div id="app" /> must not be self-closing in HTML')
+        } else {
+          directBodyDivAppCount += 1
+        }
       }
-      continue
     }
 
-    if (tag.tagName === 'style') {
-      if (tag.selfClosing) {
+    if (tagName === 'style') {
+      if (hasSelfClosingStartTag(htmlSource, node)) {
         errors.push('dist/index.html: self-closing <style /> tag is invalid in HTML')
       }
-      if (!tag.closed) {
+      if (!node.sourceCodeLocation?.endTag) {
         errors.push('dist/index.html: unclosed <style> tag is missing </style>')
       }
-      if (tag.body && tag.body.trim()) inlineStyles.push(tag.body)
-      continue
+      const text = getElementText(node)
+      if (text && text.trim()) inlineStyles.push(text)
+      return
     }
 
-    if (tag.tagName === 'link') {
-      const relTokens = (tag.attrs.get('rel') || '').toLowerCase().split(/\s+/).filter(Boolean)
+    if (tagName === 'link') {
+      const relTokens = (attrs.get('rel') || '').toLowerCase().split(/\s+/).filter(Boolean)
       if (relTokens.includes('modulepreload')) {
         errors.push('dist/index.html: contains forbidden rel="modulepreload" link')
       }
       if (relTokens.includes('stylesheet')) {
-        const href = (tag.attrs.get('href') || '').trim()
+        const href = (attrs.get('href') || '').trim()
         if (!/^\.\/assets\/[A-Za-z0-9._-]+\.css$/.test(href)) {
           errors.push(`dist/index.html: unexpected stylesheet href "${href}"`)
         } else {
           stylesheetHrefs.push(href)
         }
       }
-      continue
+      return
     }
 
-    if (tag.tagName === 'script') {
-      if (tag.selfClosing) {
+    if (tagName === 'script') {
+      const selfClosing = hasSelfClosingStartTag(htmlSource, node)
+      const closed = Boolean(node.sourceCodeLocation?.endTag)
+      if (selfClosing) {
         errors.push('dist/index.html: self-closing <script ... /> tag is invalid in HTML (must end with </script>)')
       }
-      if (!tag.closed) {
+      if (!closed) {
         errors.push('dist/index.html: unclosed <script> tag is missing explicit </script>')
       }
-      for (const attr of tag.rawAttrs) {
-        if (attr.name === 'type') {
-          const lowered = attr.value.trim().toLowerCase()
+      for (const attr of rawAttrs) {
+        const name = String(attr.name || '').toLowerCase()
+        if (name === 'type') {
+          const lowered = String(attr.value || '').trim().toLowerCase()
           if (lowered === 'module') {
             errors.push('dist/index.html: contains forbidden type="module" attribute')
           } else if (lowered && lowered !== 'text/javascript' && lowered !== 'application/javascript') {
             errors.push(`dist/index.html: unexpected script type "${attr.value}"`)
           }
         }
-        if (attr.name === 'nomodule' || attr.name === 'async') {
-          errors.push(`dist/index.html: <script> contains forbidden "${attr.name}" attribute`)
+        if (name === 'nomodule' || name === 'async') {
+          errors.push(`dist/index.html: <script> contains forbidden "${name}" attribute`)
         }
       }
-      const src = tag.attrs.has('src') ? tag.attrs.get('src').trim() : null
+      const src = attrs.has('src') ? attrs.get('src').trim() : null
       if (src) scriptSrcs.push(src)
       scripts.push({
         src,
-        hasDefer: tag.attrs.has('defer'),
-        body: tag.body,
-        selfClosing: tag.selfClosing,
-        closed: tag.closed
+        hasDefer: attrs.has('defer'),
+        body: getElementText(node),
+        selfClosing,
+        closed
       })
     }
-  }
+  })
 
-  if (bodyAppMountCount !== 1) {
-    errors.push(`dist/index.html: expected exactly 1 <div id="app"> mount inside <body>, found ${bodyAppMountCount}`)
+  if (!bodyNode || directBodyDivAppCount !== 1 || totalAppIdCount !== 1) {
+    errors.push(`dist/index.html: expected exactly 1 direct body > <div id="app"> mount in active DOM, found ${directBodyDivAppCount} direct (${totalAppIdCount} total #app)`)
   }
 
   if (scripts.length !== 3) {

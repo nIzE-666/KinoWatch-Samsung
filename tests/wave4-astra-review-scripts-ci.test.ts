@@ -526,6 +526,43 @@ ${payload}
         ws.cleanupWorkspace()
       }
     })
+
+    it('Round 3 #2: rejects #app inside <template>, <noscript>, or nested element in both verify-bundle.mjs (parse5 scriptingEnabled) and prepare-release.ps1', () => {
+      const makeHtmlWithBody = (bodyInner: string) => [
+        '<!DOCTYPE html>',
+        '<html><head>',
+        '<script>if (typeof globalThis === "undefined") window.globalThis = window;</script>',
+        '<script src="$WEBAPIS/webapis/webapis.js"></script>',
+        '<script defer src="./assets/index-test1234.js"></script>',
+        `</head><body>${bodyInner}</body></html>`
+      ].join('\n')
+
+      const templateHtml = makeHtmlWithBody('<template><div id="app"></div></template>')
+      const noscriptHtml = makeHtmlWithBody('<noscript><div id="app"></div></noscript>')
+      const nestedHtml = makeHtmlWithBody('<section><div id="app"></div></section>')
+      const duplicateHtml = makeHtmlWithBody('<div id="app"></div><div id="app"></div>')
+
+      for (const badHtml of [templateHtml, noscriptHtml, nestedHtml, duplicateHtml]) {
+        const res = verifyBuiltHtml(badHtml)
+        expect(res.errors.some(e => e.includes('body > <div id="app">'))).toBe(true)
+      }
+
+      // Verify both <template> and <noscript> fail verifyDistBundle AND full prepare-release.ps1 -SkipBuild!
+      const ws = createSyntheticReleaseWorkspace()
+      try {
+        for (const badHtml of [templateHtml, noscriptHtml]) {
+          writeFileSync(join(ws.distDir, 'index.html'), badHtml, 'utf8')
+          const distRes = verifyDistBundle(ws.tmpRoot, { distDir: ws.distDir })
+          expect(distRes.ok).toBe(false)
+          expect(distRes.errors.some(e => e.includes('body > <div id="app">'))).toBe(true)
+
+          const prepRes = runPrepareRelease(ws.tmpRoot)
+          expect(prepRes.status).not.toBe(0)
+        }
+      } finally {
+        ws.cleanupWorkspace()
+      }
+    })
   })
 
   describe('Finding #14 (#72): Release CI binds tag strictly to package version and commit SHA', () => {
