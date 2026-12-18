@@ -14,9 +14,14 @@ function isInvalidSpeedtestContentType(contentType: string | null | undefined): 
   return INVALID_SPEEDTEST_CONTENT_TYPE.test(contentType.trim())
 }
 
+const SPEEDTEST_PREFIX_INSPECT_BYTES = 256
+
 function looksLikeHtmlOrTextError(bytes: Uint8Array): boolean {
-  const limit = Math.min(bytes.byteLength, 256)
+  const limit = Math.min(bytes.byteLength, SPEEDTEST_PREFIX_INSPECT_BYTES)
   let start = 0
+  if (limit >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    start = 3
+  }
   while (start < limit && (bytes[start] === 0x20 || bytes[start] === 0x09 || bytes[start] === 0x0a || bytes[start] === 0x0d)) {
     start += 1
   }
@@ -398,7 +403,9 @@ async function probeSpeedtestHost(
     const transferBudgetMs = Math.min(Math.max(100, timeoutMs - spentBeforeTransfer), maxDurationMs)
     armTimer(transferBudgetMs)
 
-    let inspectedPrefix = false
+    const prefixBuf = new Uint8Array(SPEEDTEST_PREFIX_INSPECT_BYTES)
+    let prefixLen = 0
+    let prefixCheckedComplete = false
     let detectedHtmlPayload = false
 
     if (response.body && typeof response.body.getReader === 'function') {
@@ -412,12 +419,18 @@ async function probeSpeedtestHost(
           const chunk = await reader.read()
           if (chunk.done) break
           if (chunk.value && typeof chunk.value.byteLength === 'number') {
-            if (!inspectedPrefix && chunk.value.byteLength > 0) {
-              inspectedPrefix = true
-              if (looksLikeHtmlOrTextError(chunk.value)) {
+            if (!prefixCheckedComplete && chunk.value.byteLength > 0) {
+              const remaining = SPEEDTEST_PREFIX_INSPECT_BYTES - prefixLen
+              const copyLen = Math.min(chunk.value.byteLength, remaining)
+              prefixBuf.set(chunk.value.subarray(0, copyLen), prefixLen)
+              prefixLen += copyLen
+              if (looksLikeHtmlOrTextError(prefixBuf.subarray(0, prefixLen))) {
                 detectedHtmlPayload = true
                 await reader.cancel().catch(() => {})
                 break
+              }
+              if (prefixLen >= SPEEDTEST_PREFIX_INSPECT_BYTES) {
+                prefixCheckedComplete = true
               }
             }
             bytesRead += chunk.value.byteLength
@@ -426,6 +439,11 @@ async function probeSpeedtestHost(
             await reader.cancel().catch(() => {})
             controller?.abort()
             break
+          }
+        }
+        if (!detectedHtmlPayload && !prefixCheckedComplete && prefixLen > 0) {
+          if (looksLikeHtmlOrTextError(prefixBuf.subarray(0, prefixLen))) {
+            detectedHtmlPayload = true
           }
         }
       } finally {

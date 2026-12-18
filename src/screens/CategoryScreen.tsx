@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import {
   getItems,
   getWatching,
@@ -12,7 +12,7 @@ import {
   SubtitleLanguageOption
 } from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
-import { GridScreen } from '../components/GridScreen'
+import { GridScreen, scrollElementIntoContainer } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers } from '../hooks'
 import { LoadingState, LoadingSpinner } from '../components/LoadingSpinner'
 import { ErrorState } from '../components/ErrorState'
@@ -139,7 +139,9 @@ export function CategoryScreen({
   const [focusedIndex, setFocusedIndex] = useState(initialFocusIndex)
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const [hasMore, setHasMore] = useState(true)
+  const [lastFetchedPage, setLastFetchedPage] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const loadMoreRetryRef = useRef<HTMLButtonElement>(null)
   const itemsRef = useRef(items)
   itemsRef.current = items
   const requestIdRef = useRef(0)
@@ -321,6 +323,7 @@ export function CategoryScreen({
                   })
                 }
                 lastFetchedPageRef.current = lastFetchedPage
+                setLastFetchedPage(lastFetchedPage)
                 hasMoreRef.current = lastFetchedPage < totalPages
                 setHasMore(lastFetchedPage < totalPages)
                 setLoadMoreError(t.errorLoading)
@@ -346,20 +349,27 @@ export function CategoryScreen({
           }
 
           if (requestIdRef.current !== requestId) return
+          const nextHasMore = lastFetchedPage < totalPages
+          let resultingCount = collected.length
           if (append) {
-            setItems(prev => {
-              const existing = new Set(prev.map(entry => entry.id))
-              return [...prev, ...collected.filter(entry => !existing.has(entry.id))]
-            })
+            const existing = new Set(itemsRef.current.map(entry => entry.id))
+            const nextList = [...itemsRef.current, ...collected.filter(entry => !existing.has(entry.id))]
+            resultingCount = nextList.length
+            setItems(nextList)
           } else {
             setItems(collected)
           }
           lastFetchedPageRef.current = lastFetchedPage
-          hasMoreRef.current = lastFetchedPage < totalPages
-          setHasMore(lastFetchedPage < totalPages)
+          setLastFetchedPage(lastFetchedPage)
+          hasMoreRef.current = nextHasMore
+          setHasMore(nextHasMore)
           setLoadError(null)
           setLoadMoreError(null)
-          setFocusArea(prev => (prev === 'filterErrorRetry' || prev === 'loadMoreRetry' ? 'grid' : prev))
+          if (resultingCount === 0 && nextHasMore) {
+            setFocusArea(prev => (prev === 'filter' ? prev : 'loadMoreRetry'))
+          } else {
+            setFocusArea(prev => (prev === 'filterErrorRetry' || prev === 'loadMoreRetry' ? 'grid' : prev))
+          }
         }
       }
     } catch (err) {
@@ -371,6 +381,9 @@ export function CategoryScreen({
         setLoadError(t.errorLoading)
         if (itemsRef.current.length > 0) {
           setFocusArea('filterErrorRetry')
+        } else {
+          setFilterDropdownOpen(false)
+          setFocusArea('grid')
         }
       }
     } finally {
@@ -409,6 +422,7 @@ export function CategoryScreen({
         setItems([])
       }
       lastFetchedPageRef.current = 0
+      setLastFetchedPage(0)
       hasMoreRef.current = true
       setHasMore(true)
       setLoadError(null)
@@ -435,6 +449,7 @@ export function CategoryScreen({
     }
 
     lastFetchedPageRef.current = 0
+    setLastFetchedPage(0)
     hasMoreRef.current = true
     setHasMore(true)
     void loadItems(1, false)
@@ -456,7 +471,7 @@ export function CategoryScreen({
 
   const loadMore = useCallback(() => {
     if (loadingRef.current || loadingMoreRef.current || !hasMoreRef.current) return
-    if (itemsRef.current.length === 0 || lastFetchedPageRef.current < 1) return
+    if (lastFetchedPageRef.current < 1) return
     const nextPage = lastFetchedPageRef.current + 1
     loadingMoreRef.current = true
     void loadItems(nextPage, true)
@@ -539,6 +554,8 @@ export function CategoryScreen({
     setFilterDropdownOpen(true)
   }, [activeFilter, selectedGenre, selectedCountry, selectedSort, selectedYear, only4k, selectedSubtitle, kpRatingFrom, imdbRatingFrom, finishedOnly, genres, countries, subtitleLanguages])
 
+  const hasEmptyMore = !loading && !loadError && items.length === 0 && hasMore && lastFetchedPage >= 1
+
   const handlers = useMemo(() => {
     const itemCount = items.length
     const currentRow = Math.floor(focusedIndex / itemsPerRow)
@@ -568,11 +585,15 @@ export function CategoryScreen({
             setFocusArea('filterErrorRetry')
           } else if (items.length > 0) {
             setFocusArea('grid')
+          } else if (hasEmptyMore) {
+            setFocusArea('loadMoreRetry')
           }
         },
         onBack: () => {
           if (items.length > 0) {
             setFocusArea('grid')
+          } else if (hasEmptyMore) {
+            setFocusArea('loadMoreRetry')
           } else {
             onNavigateToMenu()
           }
@@ -594,19 +615,28 @@ export function CategoryScreen({
     if (focusArea === 'loadMoreRetry') {
       return {
         onLeft: onNavigateToMenu,
-        onUp: () => setFocusArea('grid'),
+        onUp: () => {
+          if (items.length > 0) {
+            setScrollWithFocus(true)
+            setFocusArea('grid')
+          } else if (showFilters) {
+            setFocusArea('filter')
+          }
+        },
         onBack: onNavigateToMenu,
         onEnter: loadMore
       }
     }
 
-    // While initial page 1 is loading or empty, block grid pagination and selection —
-    // only allow navigating back, to the menu, or up to the filter bar.
+    // While initial page 1 is loading or truly empty (no more pages), block grid pagination and selection —
+    // when hideAnime filtered all initial pages but more pages remain, allow D-pad Load more (#38).
     if ((loading && itemCount === 0) || itemCount === 0) {
       return {
         onLeft: onNavigateToMenu,
         onBack: onNavigateToMenu,
-        onUp: showFilters ? () => setFocusArea('filter') : undefined
+        onUp: showFilters ? () => setFocusArea('filter') : undefined,
+        onDown: hasEmptyMore ? () => setFocusArea('loadMoreRetry') : undefined,
+        onEnter: hasEmptyMore ? loadMore : undefined
       }
     }
 
@@ -650,10 +680,16 @@ export function CategoryScreen({
         }
       }
     }
-  }, [items, focusedIndex, loading, loadingMore, loadError, loadMoreError, onNavigateToMenu, onSelectItem, itemsPerRow, hasMore, loadMore, retryLoad, focusArea, filterFocusIndex, filterCount, filterDropdownOpen, dropdownFocusIndex, dropdownOptionCount, applyDropdownSelection, openDropdown, showFilters])
+  }, [items, focusedIndex, loading, loadingMore, loadError, loadMoreError, onNavigateToMenu, onSelectItem, itemsPerRow, hasMore, hasEmptyMore, loadMore, retryLoad, focusArea, filterFocusIndex, filterCount, filterDropdownOpen, dropdownFocusIndex, dropdownOptionCount, applyDropdownSelection, openDropdown, showFilters])
 
-  const showFullError = Boolean(loadError) && items.length === 0 && !loading && focusArea !== 'filter'
+  const showFullError = Boolean(loadError) && items.length === 0 && !loading
   useKeyboardNavigation(handlers, isActive && !showFullError)
+
+  useLayoutEffect(() => {
+    if (focusArea === 'loadMoreRetry' && loadMoreRetryRef.current) {
+      scrollElementIntoContainer(containerRef.current, loadMoreRetryRef.current, 24)
+    }
+  }, [focusArea, loadMoreError, hasEmptyMore])
 
   useEffect(() => {
     if (filterDropdownOpen) {
@@ -832,7 +868,7 @@ export function CategoryScreen({
       scrollToFocused={scrollWithFocus && focusArea === 'grid'}
       renderItem={renderCategoryItem}
       getItemKey={(item) => item.id}
-      emptyMessage={t.errorNoItems}
+      emptyMessage={hasEmptyMore ? '' : t.errorNoItems}
       error={loadError}
       onRetry={retryLoad}
       onErrorBack={onNavigateToMenu}
@@ -894,12 +930,25 @@ export function CategoryScreen({
         <div class="category-load-more-error" role="alert">
           <span class="error-message">{loadMoreError}</span>
           <button
+            ref={loadMoreRetryRef}
             type="button"
             class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
             onMouseEnter={() => setFocusArea('loadMoreRetry')}
             onClick={loadMore}
           >
             {t.retry}
+          </button>
+        </div>
+      ) : hasEmptyMore ? (
+        <div class="category-load-more-error">
+          <button
+            ref={loadMoreRetryRef}
+            type="button"
+            class={`error-retry-button ${focusArea === 'loadMoreRetry' ? 'focused' : ''}`}
+            onMouseEnter={() => setFocusArea('loadMoreRetry')}
+            onClick={loadMore}
+          >
+            {t.loadMore}
           </button>
         </div>
       ) : null}

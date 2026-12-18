@@ -65,6 +65,7 @@ vi.mock('../src/api/kinopub', () => {
     return next
   }),
   getItem: vi.fn(),
+  runWithRequestSignal: vi.fn((_signal: AbortSignal | undefined, fn: () => unknown) => fn()),
   getMediaLinks: vi.fn(() => Promise.resolve({ files: [], subtitles: [] })),
   setOnAuthError: vi.fn(),
   getDeviceInfo: vi.fn(() => Promise.resolve(null)),

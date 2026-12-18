@@ -260,6 +260,8 @@ export async function cachedFetch<T>(
 
 export interface RefreshFetchOptions {
   refresh?: boolean
+  /** Start a fresh request even if a previous refresh is still held by another subscriber (#42). */
+  bypassInflight?: boolean
   ttl?: number
   signal?: AbortSignal
 }
@@ -284,6 +286,15 @@ export function fetchWithRefresh<T>(
 
   const refreshKey = `${key}:refresh`
   if (options?.refresh) {
+    if (options.bypassInflight) {
+      const existingRefresh = inflight.get(refreshKey)
+      if (existingRefresh && !existingRefresh.invalidated) {
+        // Keep existing refresh running for any other active subscribers,
+        // while letting this explicit retry start a fresh request & revision.
+        existingRefresh.invalidated = true
+        inflight.delete(refreshKey)
+      }
+    }
     return withInflight(refreshKey, async (isCurrent, transportSignal) => {
       const rev = beginCacheWrite(key)
       const result = await fetchFn(transportSignal)

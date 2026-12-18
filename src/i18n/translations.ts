@@ -142,6 +142,7 @@ export interface Translations {
 
   // Common
   loadingMore: string
+  loadMore: string
 
   // Quality
   quality: string
@@ -497,6 +498,7 @@ const en: Translations = {
   newEpisodesCount: 'new',
 
   loadingMore: 'Loading more...',
+  loadMore: 'Load more',
 
   quality: 'Video Quality',
   qualityAuto: 'Auto (Best)',
@@ -834,6 +836,7 @@ const ru: Translations = {
   newEpisodesCount: 'новых',
 
   loadingMore: 'Загрузка...',
+  loadMore: 'Загрузить ещё',
 
   quality: 'Качество видео',
   qualityAuto: 'Авто (лучшее)',
@@ -1171,6 +1174,7 @@ const de: Translations = {
   newEpisodesCount: 'neu',
 
   loadingMore: 'Mehr laden...',
+  loadMore: 'Mehr laden',
 
   quality: 'Videoqualität',
   qualityAuto: 'Auto (Beste)',
@@ -1508,6 +1512,7 @@ const uk: Translations = {
   newEpisodesCount: 'нових',
 
   loadingMore: 'Завантаження...',
+  loadMore: 'Завантажити ще',
 
   quality: 'Якість відео',
   qualityAuto: 'Авто (найкраща)',

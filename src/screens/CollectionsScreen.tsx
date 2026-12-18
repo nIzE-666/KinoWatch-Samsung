@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import { getCollections, getCollectionItems, Collection, MovieItem } from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
-import { GridScreen } from '../components/GridScreen'
+import { GridScreen, scrollElementIntoContainer } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers, useScrollToFocused } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { ErrorState } from '../components/ErrorState'
@@ -64,6 +64,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   const [scrollWithFocus, setScrollWithFocus] = useState(true)
   const [savedCollectionIndex, setSavedCollectionIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const loadMoreRetryRef = useRef<HTMLButtonElement>(null)
   const mountedRef = useRef(true)
   const loadingMoreRef = useRef(false)
   const itemsRequestIdRef = useRef(0)
@@ -475,6 +476,12 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     )
   }
 
+  useLayoutEffect(() => {
+    if (loadMoreRetryFocused && loadMoreRetryRef.current) {
+      scrollElementIntoContainer(containerRef.current, loadMoreRetryRef.current, 24)
+    }
+  }, [loadMoreRetryFocused, loadMoreError])
+
   if (showCollectionsError) {
     return (
       <div class="category-screen">
@@ -559,6 +566,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
           <div class="category-load-more-error" role="alert">
             <span class="error-message">{loadMoreError}</span>
             <button
+              ref={loadMoreRetryRef}
               type="button"
               class={`error-retry-button ${loadMoreRetryFocused ? 'focused' : ''}`}
               onMouseEnter={() => setLoadMoreRetryFocused(true)}

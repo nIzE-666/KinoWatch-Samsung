@@ -348,12 +348,18 @@ export function SearchScreen({
           onUp: () => setFilterDropdownIndex(prev => (prev > 0 ? prev - 1 : prev)),
           onDown: () => setFilterDropdownIndex(prev => (prev < currentDropdownOptions.length - 1 ? prev + 1 : prev)),
           onEnter: () => {
-            requestIdRef.current += 1
             if (activeFilter === 'type') {
-              const option = typeOptions[filterDropdownIndex]
-              setSelectedType(option?.id || null)
+              const nextType = typeOptions[filterDropdownIndex]?.id || null
+              if (nextType !== selectedType) {
+                requestIdRef.current += 1
+                setSelectedType(nextType)
+              }
             } else {
-              setSearchField(SEARCH_FIELDS[filterDropdownIndex]?.id)
+              const nextField = SEARCH_FIELDS[filterDropdownIndex]?.id
+              if (nextField !== searchField) {
+                requestIdRef.current += 1
+                setSearchField(nextField)
+              }
             }
             setFilterDropdownOpen(false)
           }
@@ -535,14 +541,16 @@ export function SearchScreen({
             autocorrect="off"
             spellcheck={false}
             onInput={(e) => {
-              requestIdRef.current += 1
               const value = (e.currentTarget as HTMLInputElement).value
-              setQuery(value)
-              if (!value) {
-                setResults([])
-                setResultsQueryKey(null)
-                setHasSearched(false)
-                setSearchFailed(false)
+              if (value !== query) {
+                requestIdRef.current += 1
+                setQuery(value)
+                if (!value) {
+                  setResults([])
+                  setResultsQueryKey(null)
+                  setHasSearched(false)
+                  setSearchFailed(false)
+                }
               }
             }}
             onKeyDown={(e) => {
@@ -579,8 +587,11 @@ export function SearchScreen({
                       key={option.id || 'all'}
                       class={`search-filter-option ${filterDropdownIndex === index ? 'focused' : ''} ${selectedType === (option.id || null) ? 'selected' : ''}`}
                       onClick={() => {
-                        requestIdRef.current += 1
-                        setSelectedType(option.id || null)
+                        const nextType = option.id || null
+                        if (nextType !== selectedType) {
+                          requestIdRef.current += 1
+                          setSelectedType(nextType)
+                        }
                         setFilterDropdownOpen(false)
                       }}
                     >
@@ -607,8 +618,10 @@ export function SearchScreen({
                     key={option.labelKey}
                     class={`search-filter-option ${filterDropdownIndex === index ? 'focused' : ''} ${searchField === option.id ? 'selected' : ''}`}
                     onClick={() => {
-                      requestIdRef.current += 1
-                      setSearchField(option.id)
+                      if (option.id !== searchField) {
+                        requestIdRef.current += 1
+                        setSearchField(option.id)
+                      }
                       setFilterDropdownOpen(false)
                     }}
                   >

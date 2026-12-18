@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import { getBookmarkFolders, getBookmarkItems, createBookmarkFolder, deleteBookmarkFolder, removeFromBookmark, BookmarkFolder, MovieItem } from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
-import { GridScreen } from '../components/GridScreen'
+import { GridScreen, scrollElementIntoContainer } from '../components/GridScreen'
 import { useKeyboardNavigation, useGridLayout, createGridNavigationHandlers, useScrollToFocused } from '../hooks'
 import { LoadingState } from '../components/LoadingSpinner'
 import { ErrorState } from '../components/ErrorState'
@@ -61,6 +61,7 @@ export function BookmarksScreen({
   const [actionLoading, setActionLoading] = useState(false)
   const [dialogFocusIndex, setDialogFocusIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
+  const loadMoreRetryRef = useRef<HTMLButtonElement>(null)
   const mountedRef = useRef(true)
   const itemsRef = useRef(items)
   itemsRef.current = items
@@ -69,9 +70,14 @@ export function BookmarksScreen({
   const activeFolderIdRef = useRef<number | null>(selectedFolder?.id ?? null)
   activeFolderIdRef.current = selectedFolder?.id ?? null
   const folderInputRef = useRef<HTMLInputElement>(null)
-  const requestIdRef = useRef(0)
+  /** Monotonic generation of the open folder session (protects cross-folder A -> B races). */
+  const folderSessionGenRef = useRef(0)
+  /** Separate generation for page loads so pagination never invalidates a same-folder delete. */
+  const pageLoadGenRef = useRef(0)
   const removeSeqRef = useRef(0)
+  const deletingRef = useRef(false)
   const loadingMoreRef = useRef(false)
+  const pendingBoundaryRefreshRef = useRef<{ folderId: number; page: number; deletedItemId: number } | null>(null)
   const onStateChangeRef = useRef(onStateChange)
   onStateChangeRef.current = onStateChange
   const restoredFolderRef = useRef(false)
@@ -89,7 +95,8 @@ export function BookmarksScreen({
     append: boolean,
     focusIndex?: number
   ) => {
-    const requestId = ++requestIdRef.current
+    const folderGen = append ? folderSessionGenRef.current : ++folderSessionGenRef.current
+    const pageLoadGen = ++pageLoadGenRef.current
     activeFolderIdRef.current = folder.id
     viewModeRef.current = 'items'
     if (append) {
@@ -99,6 +106,8 @@ export function BookmarksScreen({
       setLoadMoreRetryFocused(false)
     } else {
       loadingMoreRef.current = false
+      deletingRef.current = false
+      pendingBoundaryRefreshRef.current = null
       setActionLoading(false)
       setSelectedFolder(folder)
       setViewMode('items')
@@ -110,7 +119,13 @@ export function BookmarksScreen({
     setSavedFolderIndex(folderIndex)
     try {
       const response = await getBookmarkItems(folder.id, page, BOOKMARKS_PER_PAGE)
-      if (!mountedRef.current || requestIdRef.current !== requestId) return
+      if (
+        !mountedRef.current ||
+        folderSessionGenRef.current !== folderGen ||
+        pageLoadGenRef.current !== pageLoadGen
+      ) {
+        return
+      }
       setItems(prev => {
         if (!append) return response.items
         const seen = new Set(prev.map(i => i.id))
@@ -131,7 +146,13 @@ export function BookmarksScreen({
         emitState(folder.id, folderIndex, safeFocus)
       }
     } catch (err) {
-      if (!mountedRef.current || requestIdRef.current !== requestId) return
+      if (
+        !mountedRef.current ||
+        folderSessionGenRef.current !== folderGen ||
+        pageLoadGenRef.current !== pageLoadGen
+      ) {
+        return
+      }
       if (import.meta.env.DEV) console.error('Failed to load bookmark items:', err)
       if (append) {
         setLoadMoreError(t.errorLoading)
@@ -141,7 +162,11 @@ export function BookmarksScreen({
         setItemsError(t.errorLoading)
       }
     } finally {
-      if (mountedRef.current && requestIdRef.current === requestId) {
+      if (
+        mountedRef.current &&
+        folderSessionGenRef.current === folderGen &&
+        pageLoadGenRef.current === pageLoadGen
+      ) {
         loadingMoreRef.current = false
         setLoading(false)
         setLoadingMore(false)
@@ -202,7 +227,8 @@ export function BookmarksScreen({
     return () => {
       mountedRef.current = false
       cancelled = true
-      requestIdRef.current += 1
+      folderSessionGenRef.current += 1
+      pageLoadGenRef.current += 1
     }
     // intentionally mount-or-retry only
   }, [foldersRetryToken])
@@ -219,14 +245,84 @@ export function BookmarksScreen({
     return loadFolderItemsPage(folder, folderIndex, 1, false, 0)
   }, [loadFolderItemsPage])
 
+  const refreshBoundaryPage = useCallback(async (
+    targetFolderId: number,
+    targetPage: number,
+    folderGen: number,
+    deletedItemId: number
+  ): Promise<boolean> => {
+    loadingMoreRef.current = true
+    setLoadingMore(true)
+    setLoadMoreError(null)
+    setLoadMoreRetryFocused(false)
+    try {
+      const refreshed = await getBookmarkItems(targetFolderId, targetPage, BOOKMARKS_PER_PAGE)
+      if (
+        !mountedRef.current ||
+        viewModeRef.current !== 'items' ||
+        activeFolderIdRef.current !== targetFolderId ||
+        folderSessionGenRef.current !== folderGen
+      ) {
+        return false
+      }
+      pendingBoundaryRefreshRef.current = null
+      setItems(prev => {
+        const seen = new Set(prev.map(i => i.id))
+        const shifted = refreshed.items.filter(i => i.id !== deletedItemId && !seen.has(i.id))
+        return shifted.length > 0 ? [...prev, ...shifted] : prev
+      })
+      setHasMore(targetPage < refreshed.pagination.total)
+      setLoadMoreError(null)
+      setLoadMoreRetryFocused(false)
+      return true
+    } catch (refreshErr) {
+      if (
+        !mountedRef.current ||
+        viewModeRef.current !== 'items' ||
+        activeFolderIdRef.current !== targetFolderId ||
+        folderSessionGenRef.current !== folderGen
+      ) {
+        return false
+      }
+      if (import.meta.env.DEV) console.error('Failed to refresh bookmark page boundary:', refreshErr)
+      pendingBoundaryRefreshRef.current = {
+        folderId: targetFolderId,
+        page: targetPage,
+        deletedItemId
+      }
+      setLoadMoreError(t.errorLoading)
+      return false
+    } finally {
+      if (mountedRef.current && folderSessionGenRef.current === folderGen) {
+        loadingMoreRef.current = false
+        setLoadingMore(false)
+      }
+    }
+  }, [t.errorLoading])
+
   const loadMore = useCallback(() => {
-    if (!selectedFolder || loadingMore || loadingMoreRef.current || !hasMore) return
+    if (!selectedFolder || deletingRef.current || loadingMore || loadingMoreRef.current) return
+    const pendingBoundary = pendingBoundaryRefreshRef.current
+    if (pendingBoundary && pendingBoundary.folderId === selectedFolder.id) {
+      // Retry the failed boundary page GET before advancing the cursor to currentPage + 1 (#48/#50).
+      void refreshBoundaryPage(
+        pendingBoundary.folderId,
+        pendingBoundary.page,
+        folderSessionGenRef.current,
+        pendingBoundary.deletedItemId
+      )
+      return
+    }
+    if (!hasMore) return
     void loadFolderItemsPage(selectedFolder, savedFolderIndex, currentPage + 1, true)
-  }, [selectedFolder, loadingMore, hasMore, savedFolderIndex, currentPage, loadFolderItemsPage])
+  }, [selectedFolder, loadingMore, hasMore, savedFolderIndex, currentPage, loadFolderItemsPage, refreshBoundaryPage])
 
   const goBackToFolders = useCallback(() => {
-    requestIdRef.current += 1
+    folderSessionGenRef.current += 1
+    pageLoadGenRef.current += 1
     loadingMoreRef.current = false
+    deletingRef.current = false
+    pendingBoundaryRefreshRef.current = null
     activeFolderIdRef.current = null
     viewModeRef.current = 'folders'
     setActionLoading(false)
@@ -276,14 +372,19 @@ export function BookmarksScreen({
   }, [folders, focusedIndex, actionLoading])
 
   const handleRemoveItem = useCallback(async () => {
-    if (!selectedFolder || actionLoading) return
+    if (!selectedFolder || actionLoading || deletingRef.current) return
     const item = items[focusedIndex]
     if (!item) return
     const targetFolderId = selectedFolder.id
-    const capturedRequestId = requestIdRef.current
+    const capturedFolderGen = folderSessionGenRef.current
     const targetPage = currentPage
     const hadMore = hasMore
     const removeSeq = ++removeSeqRef.current
+    deletingRef.current = true
+    // Cancel any racing pagination load in this folder while delete + boundary refresh runs (#48).
+    pageLoadGenRef.current += 1
+    loadingMoreRef.current = false
+    setLoadingMore(false)
     setActionLoading(true)
     try {
       await removeFromBookmark(item.id, targetFolderId)
@@ -292,11 +393,11 @@ export function BookmarksScreen({
       setFolders(prev => prev.map(f => (
         f.id === targetFolderId ? { ...f, count: Math.max(0, f.count - 1) } : f
       )))
-      // Only mutate the currently displayed items if we are still in the same folder & generation.
+      // Only mutate the currently displayed items if we are still in the same folder session.
       if (
         viewModeRef.current !== 'items' ||
         activeFolderIdRef.current !== targetFolderId ||
-        requestIdRef.current !== capturedRequestId
+        folderSessionGenRef.current !== capturedFolderGen
       ) {
         return
       }
@@ -307,34 +408,19 @@ export function BookmarksScreen({
       // When deleting from a multi-page folder, refresh the affected page boundary so
       // an item shifted up from page + 1 by the server is not skipped by subsequent loadMore.
       if (hadMore || targetPage > 1) {
-        try {
-          const refreshed = await getBookmarkItems(targetFolderId, targetPage, BOOKMARKS_PER_PAGE)
-          if (
-            !mountedRef.current ||
-            viewModeRef.current !== 'items' ||
-            activeFolderIdRef.current !== targetFolderId ||
-            requestIdRef.current !== capturedRequestId
-          ) {
-            return
-          }
-          setItems(prev => {
-            const seen = new Set(prev.map(i => i.id))
-            const shifted = refreshed.items.filter(i => i.id !== item.id && !seen.has(i.id))
-            return shifted.length > 0 ? [...prev, ...shifted] : prev
-          })
-          setHasMore(targetPage < refreshed.pagination.total)
-        } catch (refreshErr) {
-          if (import.meta.env.DEV) console.error('Failed to refresh bookmark page boundary:', refreshErr)
-        }
+        await refreshBoundaryPage(targetFolderId, targetPage, capturedFolderGen, item.id)
       }
     } catch (err) {
       if (import.meta.env.DEV) console.error('Failed to remove bookmark item:', err)
     } finally {
-      if (mountedRef.current && removeSeqRef.current === removeSeq) {
-        setActionLoading(false)
+      if (removeSeqRef.current === removeSeq) {
+        deletingRef.current = false
+        if (mountedRef.current) {
+          setActionLoading(false)
+        }
       }
     }
-  }, [selectedFolder, items, focusedIndex, actionLoading, currentPage, hasMore])
+  }, [selectedFolder, items, focusedIndex, actionLoading, currentPage, hasMore, refreshBoundaryPage])
 
   useEffect(() => {
     if (showCreateDialog && dialogFocusIndex !== 0) {
@@ -421,7 +507,10 @@ export function BookmarksScreen({
   const itemsHandlers = useMemo(() => {
     if (loadMoreRetryFocused) {
       return {
-        onUp: () => setLoadMoreRetryFocused(false),
+        onUp: () => {
+          setScrollWithFocus(true)
+          setLoadMoreRetryFocused(false)
+        },
         onLeft: onNavigateToMenu,
         onBack: goBackToFolders,
         onEnter: loadMore
@@ -475,6 +564,12 @@ export function BookmarksScreen({
     loading ? loadingHandlers : (viewMode === 'folders' ? foldersHandlers : itemsHandlers),
     isActive && !showFoldersError && !showItemsError
   )
+
+  useLayoutEffect(() => {
+    if (loadMoreRetryFocused && loadMoreRetryRef.current) {
+      scrollElementIntoContainer(containerRef.current, loadMoreRetryRef.current, 24)
+    }
+  }, [loadMoreRetryFocused, loadMoreError])
 
   useScrollToFocused({
     containerRef,
@@ -551,6 +646,7 @@ export function BookmarksScreen({
           <div class="category-load-more-error" role="alert">
             <span class="error-message">{loadMoreError}</span>
             <button
+              ref={loadMoreRetryRef}
               type="button"
               class={`error-retry-button ${loadMoreRetryFocused ? 'focused' : ''}`}
               onMouseEnter={() => setLoadMoreRetryFocused(true)}

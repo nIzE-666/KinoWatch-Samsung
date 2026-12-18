@@ -1845,6 +1845,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 let scopedAuthGeneration: number | null = null
+let scopedRequestSignal: AbortSignal | undefined = undefined
 
 export function runWithAuthSessionGeneration<T>(generation: number, fn: () => T): T {
   const prev = scopedAuthGeneration
@@ -1853,6 +1854,16 @@ export function runWithAuthSessionGeneration<T>(generation: number, fn: () => T)
     return fn()
   } finally {
     scopedAuthGeneration = prev
+  }
+}
+
+export function runWithRequestSignal<T>(signal: AbortSignal | undefined, fn: () => T): T {
+  const prev = scopedRequestSignal
+  scopedRequestSignal = signal
+  try {
+    return fn()
+  } finally {
+    scopedRequestSignal = prev
   }
 }
 
@@ -2311,15 +2322,19 @@ export async function getMediaLinks(mediaId: number | string, options?: { refres
   })
 }
 
-export async function getItem(id: number): Promise<ItemDetails> {
+export async function getItem(
+  id: number,
+  options?: { refresh?: boolean; bypassInflight?: boolean; signal?: AbortSignal }
+): Promise<ItemDetails> {
   const cacheKey = createCacheKey('item', 'nolinks', id)
-  const cached = getCached<ItemDetails>(cacheKey)
-  if (cached) return cached
-
-  return withInflight(cacheKey, async (isCurrent) => {
+  const effectiveSignal = options?.signal ?? scopedRequestSignal
+  const fetchItem = async (transportSignal?: AbortSignal): Promise<ItemDetails> => {
     const { response, data } = await authFetchJson<{ item: Record<string, unknown> }>(
       `/v1/items/${id}?nolinks=1`,
-      { validateJson: (raw) => isPlainRecord(raw) && isPlainRecord(raw.item) }
+      {
+        ...(transportSignal ? { signal: transportSignal } : {}),
+        validateJson: (raw) => isPlainRecord(raw) && isPlainRecord(raw.item)
+      }
     )
 
     if (!response.ok || !data || !data.item || typeof data.item !== 'object') {
@@ -2399,12 +2414,18 @@ export async function getItem(id: number): Promise<ItemDetails> {
       trailer: item.trailer ? (extractTrailerFromRecord({ trailer: item.trailer }) || undefined) : undefined
     }
 
-    if (isCurrent()) {
-      setCache(cacheKey, result)
-      setCache(createCacheKey('item-meta', id), itemDetailsToMeta(result))
-    }
     return result
+  }
+
+  const item = await fetchWithRefresh<ItemDetails>(cacheKey, fetchItem, {
+    refresh: options?.refresh,
+    bypassInflight: options?.bypassInflight,
+    signal: effectiveSignal
   })
+  if (getCached<ItemDetails>(cacheKey) === item) {
+    setCache(createCacheKey('item-meta', id), itemDetailsToMeta(item))
+  }
+  return item
 }
 
 export interface MarkTimeParams {

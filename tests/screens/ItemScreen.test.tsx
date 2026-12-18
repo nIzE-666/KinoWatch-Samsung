@@ -9,6 +9,7 @@ import * as storage from '../../src/storage'
 
 vi.mock('../../src/api/kinopub', () => ({
   getItem: vi.fn(),
+  runWithRequestSignal: vi.fn((_signal: AbortSignal | undefined, fn: () => unknown) => fn()),
   getMediaLinks: vi.fn().mockResolvedValue({ files: [], subtitles: [] }),
   getSimilarItems: vi.fn(),
   getBookmarkFolders: vi.fn(),

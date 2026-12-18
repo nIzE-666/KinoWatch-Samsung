@@ -21,6 +21,7 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  padding-bottom: 24px;
 }
 
 .collections-toolbar {

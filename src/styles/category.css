@@ -49,6 +49,7 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  padding-bottom: 24px;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }

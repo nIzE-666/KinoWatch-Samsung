@@ -99,6 +99,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     let timer = 0
     let firstTime = false
     let retryAbort: AbortController | null = null
+    let retryGen = 0
     playerDiagnostic('html-load', { host: safeHostname(source), kind: 'mp4', resume: position })
     const hls = effectiveFiles?.find(file => file.quality === effectiveQuality)?.url.hls
     if (hls) void probeManifest(hls)
@@ -124,6 +125,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       }
     }
     const cancelPendingRetry = () => {
+      retryGen += 1
       if (timer) {
         window.clearTimeout(timer)
         timer = 0
@@ -136,8 +138,9 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
     const error = () => {
       setBuffering(false)
       playerDiagnostic('html-error', { code: video.error?.code || 0 })
-      if (video.error?.code !== 2 || isHidden() || attempts.current >= 2 || timer) return
+      if (video.error?.code !== 2 || isHidden() || attempts.current >= 2 || timer || retryAbort) return
       attempts.current++
+      const attemptGen = retryGen
       const resume = video.currentTime > 0 ? video.currentTime : position
       const wasPaused = video.paused || pausedByHiddenRef.current
       const currentSource = video.currentSrc || source
@@ -145,8 +148,12 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
       const selected = currentFiles.find(file => file.url.http === currentSource)?.quality || effectiveQuality
       timer = window.setTimeout(async () => {
         timer = 0
-        if (!active || isHidden()) return
+        if (!active || retryGen !== attemptGen || isHidden()) return
         let files = currentFiles
+        if (retryAbort) {
+          retryAbort.abort()
+          retryAbort = null
+        }
         const reqAbort = new AbortController()
         retryAbort = reqAbort
         if (latest.current.mediaId) {
@@ -156,7 +163,7 @@ export function SamsungPlaybackScreen(props: PlayerProps) {
           } catch { /* retry the existing URL if API is temporarily unavailable */ }
         }
         if (retryAbort === reqAbort) retryAbort = null
-        if (!active || reqAbort.signal.aborted || isHidden()) return
+        if (!active || reqAbort.signal.aborted || retryGen !== attemptGen || isHidden()) return
         const url = files.find(file => file.quality === selected)?.url.http || currentSource
         playerDiagnostic('html-reconnect', { resume, attempt: attempts.current })
         setRestart(previous => ({

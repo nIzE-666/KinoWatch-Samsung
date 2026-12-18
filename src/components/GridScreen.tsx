@@ -3,6 +3,32 @@ import { VirtualGrid } from './VirtualGrid'
 import { LoadingState } from './LoadingSpinner'
 import { ErrorState } from './ErrorState'
 
+/**
+ * Explicitly scroll a focused footer/action element into its scroll container's
+ * visible viewport (e.g. bottom pagination Retry button on 1080p TV screens).
+ */
+export function scrollElementIntoContainer(
+  container: HTMLElement | null,
+  element: HTMLElement | null,
+  padding = 24
+): void {
+  if (!container || !element) return
+  const containerRect = container.getBoundingClientRect()
+  const elemRect = element.getBoundingClientRect()
+  if (containerRect.height > 0 && elemRect.height > 0) {
+    if (elemRect.bottom > containerRect.bottom - padding) {
+      container.scrollTop += elemRect.bottom - (containerRect.bottom - padding)
+    } else if (elemRect.top < containerRect.top + padding) {
+      container.scrollTop -= (containerRect.top + padding) - elemRect.top
+    }
+    return
+  }
+  const targetBottom = element.offsetTop + element.offsetHeight + padding
+  if (container.clientHeight > 0 && targetBottom > container.scrollTop + container.clientHeight) {
+    container.scrollTop = Math.max(0, targetBottom - container.clientHeight)
+  }
+}
+
 interface GridScreenProps<T> {
   title: string
   loading: boolean

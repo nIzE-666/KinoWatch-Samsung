@@ -43,7 +43,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const [focusedRow, setFocusedRow] = useState(0)
   const [focusedCol, setFocusedCol] = useState(0)
   const [upcomingFocusIndex, setUpcomingFocusIndex] = useState<number | null>(null)
-  const upcomingEntryEdgeRef = useRef<'top' | 'bottom'>('bottom')
+  const upcomingEntryEdgeRef = useRef<'top' | 'bottom' | 'right'>('bottom')
   const upcomingListRef = useRef<HTMLDivElement>(null)
   const [confirmClearSeasonRow, setConfirmClearSeasonRow] = useState<number | null>(null)
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
@@ -345,11 +345,17 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
 
     if (upcomingFocusIndex !== null && upcomingForSelectedSeason.length > 0) {
       return {
-        onLeft: onNavigateToMenu,
+        onLeft: () => {
+          if (upcomingEntryEdgeRef.current === 'right') {
+            setUpcomingFocusIndex(null)
+          } else {
+            onNavigateToMenu()
+          }
+        },
         onUp: () => {
           if (upcomingFocusIndex > 0) {
             setUpcomingFocusIndex(upcomingFocusIndex - 1)
-          } else if (upcomingEntryEdgeRef.current === 'bottom') {
+          } else if (upcomingEntryEdgeRef.current === 'bottom' || upcomingEntryEdgeRef.current === 'right') {
             setUpcomingFocusIndex(null)
           }
         },
@@ -373,51 +379,61 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     const hasUpcoming = upcomingForSelectedSeason.length > 0
 
     if (isGridMode) {
-      return {
-        ...createGridNavigationHandlers({
-          itemCount: episodeCount,
-          itemsPerRow: episodesPerRow,
-          focusedIndex: focusedCol,
-          setFocusedIndex: (index) => focusByKeyboard(() => setFocusedCol(index)),
-          onSelect: (index) => {
-            const episode = currentSeason?.episodes?.[index]
-            if (episode) {
-              onPlay(itemId, currentSeason.number, episode.number)
+      const gridHandlers = createGridNavigationHandlers({
+        itemCount: episodeCount,
+        itemsPerRow: episodesPerRow,
+        focusedIndex: focusedCol,
+        setFocusedIndex: (index) => focusByKeyboard(() => setFocusedCol(index)),
+        onSelect: (index) => {
+          const episode = currentSeason?.episodes?.[index]
+          if (episode) {
+            onPlay(itemId, currentSeason.number, episode.number)
+          }
+        },
+        onLeftEdge: onNavigateToMenu,
+        onTopEdge: focusedRow > 0
+          ? () => {
+              focusByKeyboard(() => {
+                const prevCount = seasons[focusedRow - 1]?.episodes?.length || 0
+                const col = focusedCol % episodesPerRow
+                const lastRowStart = Math.floor(Math.max(0, prevCount - 1) / episodesPerRow) * episodesPerRow
+                setFocusedRow(focusedRow - 1)
+                setFocusedCol(Math.min(lastRowStart + col, Math.max(0, prevCount - 1)))
+              })
             }
-          },
-          onLeftEdge: onNavigateToMenu,
-          onTopEdge: focusedRow > 0
+          : hasUpcoming
             ? () => {
-                focusByKeyboard(() => {
-                  const prevCount = seasons[focusedRow - 1]?.episodes?.length || 0
-                  const col = focusedCol % episodesPerRow
-                  const lastRowStart = Math.floor(Math.max(0, prevCount - 1) / episodesPerRow) * episodesPerRow
-                  setFocusedRow(focusedRow - 1)
-                  setFocusedCol(Math.min(lastRowStart + col, Math.max(0, prevCount - 1)))
-                })
+                upcomingEntryEdgeRef.current = 'top'
+                setUpcomingFocusIndex(0)
               }
-            : hasUpcoming
-              ? () => {
-                  upcomingEntryEdgeRef.current = 'top'
-                  setUpcomingFocusIndex(0)
-                }
-              : undefined,
-          onBottomEdge: focusedRow < seasons.length - 1
+            : undefined,
+        onBottomEdge: focusedRow < seasons.length - 1
+          ? () => {
+              focusByKeyboard(() => {
+                const nextCount = seasons[focusedRow + 1]?.episodes?.length || 0
+                const col = focusedCol % episodesPerRow
+                setFocusedRow(focusedRow + 1)
+                setFocusedCol(Math.min(col, Math.max(0, nextCount - 1)))
+              })
+            }
+          : hasUpcoming
             ? () => {
-                focusByKeyboard(() => {
-                  const nextCount = seasons[focusedRow + 1]?.episodes?.length || 0
-                  const col = focusedCol % episodesPerRow
-                  setFocusedRow(focusedRow + 1)
-                  setFocusedCol(Math.min(col, Math.max(0, nextCount - 1)))
-                })
+                upcomingEntryEdgeRef.current = 'bottom'
+                setUpcomingFocusIndex(0)
               }
-            : hasUpcoming
-              ? () => {
-                  upcomingEntryEdgeRef.current = 'bottom'
-                  setUpcomingFocusIndex(0)
-                }
-              : undefined
-        }),
+            : undefined
+      })
+
+      return {
+        ...gridHandlers,
+        onRight: () => {
+          if (focusedCol >= episodeCount - 1 && hasUpcoming) {
+            upcomingEntryEdgeRef.current = 'right'
+            setUpcomingFocusIndex(0)
+            return
+          }
+          gridHandlers.onRight?.()
+        },
         onBack,
         onGreen: handleToggleWatched,
         onRed: openClearSeasonConfirm
@@ -436,6 +452,9 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       onRight: () => {
         if (focusedCol < episodeCount - 1) {
           focusByKeyboard(() => setFocusedCol(prev => prev + 1))
+        } else if (hasUpcoming) {
+          upcomingEntryEdgeRef.current = 'right'
+          setUpcomingFocusIndex(0)
         }
       },
       onUp: () => {

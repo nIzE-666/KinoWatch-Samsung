@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef, useState } from 'preact/hooks'
 import {
   getItem,
+  runWithRequestSignal,
   getMediaLinks,
   getSimilarItems,
   getBookmarkFolders,
@@ -362,6 +363,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
   const commentsRequestSeqRef = useRef(0)
   const loadSeqRef = useRef(0)
   const actionGenRef = useRef(0)
+  const folderDialogOpenGenRef = useRef(0)
   const activeItemIdRef = useRef(itemId)
   activeItemIdRef.current = itemId
   const mountedRef = useRef(true)
@@ -393,6 +395,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       window.clearTimeout(feedbackTimerRef.current)
       commentsRequestSeqRef.current += 1
       actionGenRef.current += 1
+      folderDialogOpenGenRef.current += 1
       loadSeqRef.current += 1
     }
   }, [])
@@ -435,20 +438,32 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     let cancelled = false
     let safetyTimer = 0
     const loadSeq = ++loadSeqRef.current
+    const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const isExplicitRetry = loadRetryToken > 0
 
     async function loadItem() {
       try {
         dispatch({ type: 'LOAD_START' })
-        // If getItem hangs without rejecting, invalidate the request and unblock the spinner.
+        // If getItem hangs without rejecting, abort this screen's subscriber cleanly
+        // (leaving other active subscribers undisturbed) and unblock the spinner (#42).
         safetyTimer = window.setTimeout(() => {
           if (!cancelled && loadSeqRef.current === loadSeq) {
             cancelled = true
             loadSeqRef.current += 1
+            try { abortController?.abort() } catch { /* ignore */ }
             dispatch({ type: 'LOAD_ERROR', error: t.errorLoading })
           }
         }, 25000)
 
-        const data = await getItem(itemId)
+        const data = isExplicitRetry
+          ? await getItem(itemId, {
+              refresh: true,
+              bypassInflight: true,
+              ...(abortController ? { signal: abortController.signal } : {})
+            })
+          : await (typeof runWithRequestSignal === 'function'
+              ? runWithRequestSignal(abortController?.signal, () => getItem(itemId))
+              : getItem(itemId))
         if (cancelled || loadSeqRef.current !== loadSeq) return
         window.clearTimeout(safetyTimer)
 
@@ -537,6 +552,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     return () => {
       cancelled = true
       window.clearTimeout(safetyTimer)
+      try { abortController?.abort() } catch { /* ignore */ }
     }
   }, [itemId, loadRetryToken, t.errorLoading])
 
@@ -630,17 +646,29 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     handleContinuePlay()
   }, [focusArea, itemId, onSelectSeries, handleContinuePlay, movieVersions, selectedVideoNumber])
 
+  const closeFolderDialog = useCallback(() => {
+    folderDialogOpenGenRef.current += 1
+    dispatch({ type: 'CLOSE_FOLDER_DIALOG' })
+    dispatch({ type: 'SET_WATCHLIST_LOADING', value: false })
+  }, [])
+
   const handleOpenFolderDialog = useCallback(async () => {
     if (watchlistLoading) return
     const capturedItemId = itemId
     const capturedGen = actionGenRef.current
+    const dialogGen = ++folderDialogOpenGenRef.current
     dispatch({ type: 'SET_WATCHLIST_LOADING', value: true })
     try {
       const [folderList, itemFolders] = await Promise.all([
         getBookmarkFolders(),
         getItemFolders(capturedItemId)
       ])
-      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+      if (
+        !mountedRef.current ||
+        activeItemIdRef.current !== capturedItemId ||
+        actionGenRef.current !== capturedGen ||
+        folderDialogOpenGenRef.current !== dialogGen
+      ) {
         return
       }
       dispatch({
@@ -650,7 +678,12 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
         error: null
       })
     } catch (err) {
-      if (!mountedRef.current || activeItemIdRef.current !== capturedItemId || actionGenRef.current !== capturedGen) {
+      if (
+        !mountedRef.current ||
+        activeItemIdRef.current !== capturedItemId ||
+        actionGenRef.current !== capturedGen ||
+        folderDialogOpenGenRef.current !== dialogGen
+      ) {
         return
       }
       if (import.meta.env.DEV) console.error('Failed to load folders:', err)
@@ -773,6 +806,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     lastRandomEpisodeRef.current = null
     commentsRequestSeqRef.current += 1
     actionGenRef.current += 1
+    folderDialogOpenGenRef.current += 1
     window.clearTimeout(feedbackTimerRef.current)
     feedbackTimerRef.current = 0
     setFallbackTrailer(null)
@@ -1013,12 +1047,12 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
     if (showFolderDialog) {
       if (folderDialogError) {
         return {
-          onBack: () => dispatch({ type: 'CLOSE_FOLDER_DIALOG' }),
+          onBack: closeFolderDialog,
           onEnter: () => { void handleOpenFolderDialog() }
         }
       }
       return {
-        onBack: () => dispatch({ type: 'CLOSE_FOLDER_DIALOG' }),
+        onBack: closeFolderDialog,
         onUp: () => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index: Math.max(0, folderFocusIndex - 1) }),
         onDown: () => dispatch({ type: 'SET_FOLDER_FOCUS_INDEX', index: Math.min(Math.max(0, folders.length - 1), folderFocusIndex + 1) }),
         onEnter: () => { void handleToggleFolder() }
@@ -1344,7 +1378,7 @@ export function ItemScreen({ itemId, preview = null, onBack, onPlay, onPlayTrail
       },
       onYellow: handleOpenFolderDialog
     }
-  }, [item, preview, error, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleRetryLoad, handleOpenFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, directors, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, showFolderDialog, folderDialogError, folders, folderFocusIndex, triggerTrailerPlayback, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
+  }, [item, preview, error, focusArea, availableQualities, dropdownFocusIndex, selectedQuality, selectedVideoNumber, movieVersions, selectMovieVersion, onBack, onNavigateToMenu, handlePlayOrSelect, handleRetryLoad, handleOpenFolderDialog, closeFolderDialog, handleToggleFolder, handleToggleWatching, handlePlayRandomEpisode, canPickRandomEpisode, resolvedTrailerUrl, showCommentsModal, closeCommentsModal, openCommentsModal, scrollCommentsBy, commentsError, loadComments, handleVote, similarItems, similarFocusIndex, similarCount, similarPerRow, metaFocusIndex, genres, directors, cast, activeCast, onSelectItem, onSelectGenre, onSelectActor, onSelectDirector, showFolderDialog, folderDialogError, folders, folderFocusIndex, triggerTrailerPlayback, t, itemId, detailsExpanded, openDetails, closeDetails, scrollDetailsBy, scrollDetailsToTop])
 
   const shell: ItemDetailsType | null = item || (preview
     ? {
