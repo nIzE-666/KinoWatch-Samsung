@@ -11,7 +11,17 @@ let retryRequestId = 0
 let activeRetryCount = 0
 const retryWaitQueue: Array<() => void> = []
 
-function acquireRetrySlot(run: () => void): () => void {
+function scheduleDeferredRelease(onDone: () => void): void {
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(onDone, 16)
+    })
+    return
+  }
+  setTimeout(onDone, 32)
+}
+
+function acquireRetrySlot(run: () => void): (deferWake?: boolean) => void {
   let released = false
   let started = false
   const wrapped = () => {
@@ -25,13 +35,23 @@ function acquireRetrySlot(run: () => void): () => void {
   } else {
     retryWaitQueue.push(wrapped)
   }
-  return () => {
+  return (deferWake = false) => {
     if (released) return
     released = true
     if (started) {
-      activeRetryCount = Math.max(0, activeRetryCount - 1)
-      const next = retryWaitQueue.shift()
-      if (next) next()
+      const finishRelease = () => {
+        activeRetryCount = Math.max(0, activeRetryCount - 1)
+        const next = retryWaitQueue.shift()
+        if (next) next()
+      }
+      if (deferWake) {
+        // Defer waking the next queued retry until the browser has finished
+        // cancelling the aborted <img> request so real network concurrency
+        // never transiently spikes above MAX_CONCURRENT_RETRIES (#67).
+        scheduleDeferredRelease(finishRelease)
+      } else {
+        finishRelease()
+      }
     } else {
       const idx = retryWaitQueue.indexOf(wrapped)
       if (idx >= 0) retryWaitQueue.splice(idx, 1)
@@ -131,8 +151,15 @@ export function PosterImage({
   const pendingRetryRef = useRef(false)
   const onFailureRef = useRef(onFailure)
   onFailureRef.current = onFailure
+  const fallbackBaseSrcRef = useRef(fallbackBaseSrc)
+  fallbackBaseSrcRef.current = fallbackBaseSrc
+  const retryLimitRef = useRef(retryLimit)
+  retryLimitRef.current = retryLimit
+  const allowRetryQueryRef = useRef(allowRetryQuery)
+  allowRetryQueryRef.current = allowRetryQuery
   const handleFailureEventRef = useRef<() => void>(() => {})
   const handleLoadSuccessRef = useRef<() => void>(() => {})
+  const tryNewFallbackRef = useRef<((nextFallback: string) => void) | null>(null)
 
   useLayoutEffect(() => {
     retriesRef.current = 0
@@ -140,7 +167,14 @@ export function PosterImage({
     failureNotifiedRef.current = false
     loadedRef.current = false
     pendingRetryRef.current = false
-  }, [baseSrc, fallbackBaseSrc])
+  }, [baseSrc])
+
+  useEffect(() => {
+    if (!baseSrc || !shouldLoad || !fallbackBaseSrc || fallbackBaseSrc === baseSrc) return
+    if (failureNotifiedRef.current && activeSrcRef.current !== fallbackBaseSrc) {
+      tryNewFallbackRef.current?.(fallbackBaseSrc)
+    }
+  }, [baseSrc, fallbackBaseSrc, shouldLoad])
 
   useEffect(() => {
     if (!baseSrc || shouldLoad) return
@@ -148,42 +182,49 @@ export function PosterImage({
       setShouldLoad(true)
       return
     }
-    const img = imgRef.current
+    const observedImg = imgRef.current
     const observer = getSharedObserver()
-    if (!img || !observer) {
+    if (!observedImg || !observer) {
       setShouldLoad(true)
       return
     }
-    observerCallbacks.set(img, () => setShouldLoad(true))
-    observer.observe(img)
+    observerCallbacks.set(observedImg, () => setShouldLoad(true))
+    observer.observe(observedImg)
     return () => {
-      observerCallbacks.delete(img)
-      observer.unobserve(img)
+      observerCallbacks.delete(observedImg)
+      observer.unobserve(observedImg)
     }
   }, [baseSrc, loading, shouldLoad])
 
   useLayoutEffect(() => {
     if (!baseSrc || !shouldLoad) return
 
+    // Capture the specific <img> node owned by this effect so cleanup on `src`
+    // change A -> B can abort the old node without ever clearing the new node (#67).
+    const effectImg = imgRef.current
     let disposed = false
     let stallTimerId = 0
     let backoffTimerId = 0
     let deferReloadTimerId = 0
-    let releaseSlot: (() => void) | null = null
+    let releaseSlot: ((deferWake?: boolean) => void) | null = null
     let attemptToken = 0
     let loadInProgress = true
+    let activeAttemptSrc: string | null = baseSrc
 
-    const releaseCurrentSlot = () => {
+    const releaseCurrentSlot = (deferWake = false) => {
       if (releaseSlot) {
-        releaseSlot()
+        const fn = releaseSlot
         releaseSlot = null
+        fn(deferWake)
       }
     }
 
     const abortActiveLoad = (img: HTMLImageElement | null) => {
       attemptToken += 1
       loadInProgress = false
-      if (img) {
+      const expectedSrc = activeAttemptSrc
+      activeAttemptSrc = null
+      if (img && (expectedSrc === null || img.getAttribute('src') === expectedSrc)) {
         // Cancel any hung Chromium network request before releasing the retry slot,
         // without triggering a synchronous layout reflow or fetching document.URL (#67).
         img.removeAttribute('src')
@@ -202,31 +243,34 @@ export function PosterImage({
 
     const notifyFailure = () => {
       clearAllTimers()
-      releaseCurrentSlot()
+      releaseCurrentSlot(false)
       if (failureNotifiedRef.current) return
       failureNotifiedRef.current = true
       onFailureRef.current?.()
     }
 
     const applyReload = (img: HTMLImageElement, targetSrc: string, onApplied: (token: number) => void) => {
-      const nextSrc = retrySource(targetSrc, allowRetryQuery)
+      const nextSrc = retrySource(targetSrc, allowRetryQueryRef.current)
       const token = ++attemptToken
       loadInProgress = false
+      activeAttemptSrc = null
       img.removeAttribute('src')
       if (nextSrc === targetSrc) {
         deferReloadTimerId = window.setTimeout(() => {
           deferReloadTimerId = 0
           if (disposed || loadedRef.current || token !== attemptToken) {
-            releaseCurrentSlot()
+            releaseCurrentSlot(false)
             return
           }
           loadInProgress = true
+          activeAttemptSrc = nextSrc
           img.src = nextSrc
           onApplied(token)
         }, 0)
         return
       }
       loadInProgress = true
+      activeAttemptSrc = nextSrc
       img.src = nextSrc
       onApplied(token)
     }
@@ -236,12 +280,13 @@ export function PosterImage({
       stallTimerId = window.setTimeout(() => {
         stallTimerId = 0
         if (disposed || loadedRef.current || expectedToken !== attemptToken) return
-        const img = imgRef.current
+        const img = effectImg || imgRef.current
         if (!img) return
         if (img.complete && img.naturalWidth > 0) {
           loadedRef.current = true
           loadInProgress = false
-          releaseCurrentSlot()
+          activeAttemptSrc = null
+          releaseCurrentSlot(false)
           return
         }
         handleFailureEvent('stall', expectedToken)
@@ -259,16 +304,16 @@ export function PosterImage({
           pendingRetryRef.current = false
           return
         }
-        releaseCurrentSlot()
+        releaseCurrentSlot(false)
         releaseSlot = acquireRetrySlot(() => {
           pendingRetryRef.current = false
           if (disposed || loadedRef.current) {
-            releaseCurrentSlot()
+            releaseCurrentSlot(false)
             return
           }
-          const img = imgRef.current
+          const img = effectImg || imgRef.current
           if (!img) {
-            releaseCurrentSlot()
+            releaseCurrentSlot(false)
             return
           }
           applyReload(img, targetSrc, (token) => {
@@ -282,30 +327,36 @@ export function PosterImage({
       if (disposed || loadedRef.current || pendingRetryRef.current) return
       if (reason === 'stall' && tokenForStall !== attemptToken) return
       if (reason === 'error' && !loadInProgress) return
-      const img = imgRef.current
+      const img = effectImg || imgRef.current
       if (!img) return
       window.clearTimeout(stallTimerId)
       stallTimerId = 0
-      // Always stop any hung attempt and advance token BEFORE freeing the shared slot (#67).
+      // Always stop any hung attempt and advance token BEFORE freeing the shared slot.
+      // Defer slot hand-off on stall aborts so Chromium finishes cancelling the hung
+      // request before starting the next queued retry (#67).
       if (reason === 'stall') {
         abortActiveLoad(img)
+        releaseCurrentSlot(true)
       } else {
         attemptToken += 1
         loadInProgress = false
+        activeAttemptSrc = null
+        releaseCurrentSlot(false)
       }
-      releaseCurrentSlot()
 
-      if (retriesRef.current >= retryLimit) {
-        if (activeSrcRef.current === baseSrc && fallbackBaseSrc && fallbackBaseSrc !== baseSrc) {
-          activeSrcRef.current = fallbackBaseSrc
+      const currentRetryLimit = retryLimitRef.current
+      const currentFallback = fallbackBaseSrcRef.current
+      if (retriesRef.current >= currentRetryLimit) {
+        if (activeSrcRef.current === baseSrc && currentFallback && currentFallback !== baseSrc) {
+          activeSrcRef.current = currentFallback
           retriesRef.current = 0
           loadedRef.current = false
-          if (retryLimit === 0) {
-            applyReload(img, fallbackBaseSrc, (token) => {
+          if (currentRetryLimit === 0) {
+            applyReload(img, currentFallback, (token) => {
               scheduleStallCheck(token)
             })
           } else {
-            scheduleQueuedReload(fallbackBaseSrc, 1)
+            scheduleQueuedReload(currentFallback, 1)
           }
           return
         }
@@ -317,13 +368,31 @@ export function PosterImage({
       scheduleQueuedReload(activeSrcRef.current, retriesRef.current)
     }
 
+    tryNewFallbackRef.current = (nextFallback: string) => {
+      if (disposed || loadedRef.current) return
+      const img = effectImg || imgRef.current
+      if (!img) return
+      clearAllTimers()
+      failureNotifiedRef.current = false
+      activeSrcRef.current = nextFallback
+      retriesRef.current = 0
+      if (retryLimitRef.current === 0) {
+        applyReload(img, nextFallback, (token) => {
+          scheduleStallCheck(token)
+        })
+      } else {
+        scheduleQueuedReload(nextFallback, 1)
+      }
+    }
+
     handleFailureEventRef.current = () => handleFailureEvent('error')
     handleLoadSuccessRef.current = () => {
       if (!loadInProgress) return
       loadedRef.current = true
       loadInProgress = false
+      activeAttemptSrc = null
       clearAllTimers()
-      releaseCurrentSlot()
+      releaseCurrentSlot(false)
     }
 
     scheduleStallCheck(attemptToken)
@@ -332,18 +401,21 @@ export function PosterImage({
       disposed = true
       handleFailureEventRef.current = () => {}
       handleLoadSuccessRef.current = () => {}
+      tryNewFallbackRef.current = null
       clearAllTimers()
-      if (loadInProgress) {
-        abortActiveLoad(imgRef.current)
+      const hadActiveLoad = loadInProgress
+      if (hadActiveLoad) {
+        abortActiveLoad(effectImg)
       }
-      releaseCurrentSlot()
+      releaseCurrentSlot(hadActiveLoad && retryWaitQueue.length > 0)
     }
-  }, [baseSrc, fallbackBaseSrc, retryLimit, allowRetryQuery, shouldLoad])
+  }, [baseSrc, shouldLoad])
 
   if (!baseSrc) return null
 
   return (
     <img
+      key={baseSrc}
       ref={imgRef}
       src={shouldLoad ? baseSrc : undefined}
       alt={alt}

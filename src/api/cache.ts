@@ -373,12 +373,14 @@ export async function cachedFetch<T>(
   }, { signal })
 }
 
-export interface RefreshFetchOptions {
+export interface RefreshFetchOptions<T = unknown> {
   refresh?: boolean
   /** Start a fresh request even if a previous refresh is still held by another subscriber (#42). */
   bypassInflight?: boolean
   ttl?: number
   signal?: AbortSignal
+  /** Invoked when this fetch wins the key write revision (even if the full entry exceeds the LRU weight cap). */
+  onCommit?: (result: T) => void
 }
 
 /**
@@ -392,7 +394,7 @@ export interface RefreshFetchOptions {
 export function fetchWithRefresh<T>(
   key: string,
   fetchFn: (transportSignal?: AbortSignal) => Promise<T>,
-  options?: RefreshFetchOptions
+  options?: RefreshFetchOptions<T>
 ): Promise<T> {
   const signal = options?.signal
   if (signal?.aborted) {
@@ -413,8 +415,8 @@ export function fetchWithRefresh<T>(
     return withInflight(refreshKey, async (isCurrent, transportSignal) => {
       const rev = beginCacheWrite(key)
       const result = await fetchFn(transportSignal)
-      if (isCurrent()) {
-        setCacheIfCurrent(key, rev, result, options?.ttl)
+      if (isCurrent() && setCacheIfCurrent(key, rev, result, options?.ttl)) {
+        options?.onCommit?.(result)
       }
       return result
     }, { signal })
@@ -433,8 +435,8 @@ export function fetchWithRefresh<T>(
   return withInflight(key, async (isCurrent, transportSignal) => {
     const rev = beginCacheWrite(key)
     const result = await fetchFn(transportSignal)
-    if (isCurrent()) {
-      setCacheIfCurrent(key, rev, result, options?.ttl)
+    if (isCurrent() && setCacheIfCurrent(key, rev, result, options?.ttl)) {
+      options?.onCommit?.(result)
     }
     return result
   }, { signal })

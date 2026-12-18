@@ -1761,8 +1761,14 @@ export async function fetchItemCardMeta(
       // Keep only compact card metadata on the cold background path — never cache full
       // multi-season ItemDetails trees until the user actually opens ItemScreen (#60).
       const meta = rawItemRecordToMeta(data.item)
-      if (isCurrent() && getInvalidationVersion() === startVersion) {
-        setCacheIfCurrent(metaKey, rev, meta)
+      if (!isCurrent() || getInvalidationVersion() !== startVersion) {
+        return getCached<ItemCardMeta>(metaKey)
+      }
+      if (!setCacheIfCurrent(metaKey, rev, meta)) {
+        // Another fresher write (such as `getItem(id, { refresh: true })`) already
+        // advanced `metaKey`'s revision — return its newer cached metadata (or null)
+        // instead of leaking stale fields into derived lists like `watching_v2` (#60).
+        return getCached<ItemCardMeta>(metaKey)
       }
       return meta
     }, options?.signal ? { signal: options.signal } : undefined)
@@ -2527,19 +2533,22 @@ export async function getItem(
   }
 
   const startVersion = getInvalidationVersion()
-  const item = await fetchWithRefresh<ItemDetails>(cacheKey, fetchItem, {
+  const startAuthGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+  return fetchWithRefresh<ItemDetails>(cacheKey, fetchItem, {
     refresh: options?.refresh,
     bypassInflight: options?.bypassInflight,
-    signal: effectiveSignal
+    signal: effectiveSignal,
+    onCommit: (committed) => {
+      if (getInvalidationVersion() !== startVersion) return
+      if (typeof getAuthSessionGeneration === 'function' && getAuthSessionGeneration() !== startAuthGen) return
+      // Always publish compact `item-meta:{id}` and advance its write revision for
+      // every winning full `getItem` — even when the full ItemDetails exceeds the
+      // LRU weight cap and is skipped from `item:nolinks:{id}` (#60).
+      const metaKey = createCacheKey('item-meta', id)
+      const metaRev = beginCacheWrite(metaKey)
+      setCacheIfCurrent(metaKey, metaRev, itemDetailsToMeta(committed))
+    }
   })
-  if (getInvalidationVersion() === startVersion && getCached<ItemDetails>(cacheKey) === item) {
-    // Advance the shared `item-meta:{id}` write revision so an earlier in-flight
-    // `fetchItemCardMeta` OLD response cannot overwrite this fresh full item (#60).
-    const metaKey = createCacheKey('item-meta', id)
-    const metaRev = beginCacheWrite(metaKey)
-    setCacheIfCurrent(metaKey, metaRev, itemDetailsToMeta(item))
-  }
-  return item
 }
 
 export interface MarkTimeParams {

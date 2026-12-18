@@ -94,6 +94,9 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   hasMoreRef.current = hasMore
   const currentPageRef = useRef(currentPage)
   currentPageRef.current = currentPage
+  const pendingScanOpRef = useRef<PendingScanOp | null>(pendingScanOp)
+  pendingScanOpRef.current = pendingScanOp
+  const runScanOperationRef = useRef<(op: PendingScanOp) => Promise<void>>(async () => {})
   const { itemsPerRow, cardWidth } = useGridLayout('.category-grid', 240, [items.length, viewMode])
 
   const loadCollectionsPage = useCallback(async (page: number, append: boolean) => {
@@ -115,12 +118,18 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       if (append) {
         setCollections(prev => {
           const seen = new Set(prev.map(c => c.id))
-          return [...prev, ...response.items.filter(c => !seen.has(c.id))]
+          const next = [...prev, ...response.items.filter(c => !seen.has(c.id))]
+          collectionsRef.current = next
+          return next
         })
       } else {
+        collectionsRef.current = response.items
         setCollections(response.items)
       }
-      setHasMore(page < response.pagination.total)
+      const more = page < response.pagination.total
+      hasMoreRef.current = more
+      currentPageRef.current = page
+      setHasMore(more)
       setCurrentPage(page)
       setTotalKnownPages(Math.max(page, response.pagination.total || page))
       setCollectionsError(null)
@@ -148,6 +157,7 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
     scanSeqRef.current += 1
     scanActiveRef.current = false
     ensureAllInflightRef.current = null
+    pendingScanOpRef.current = null
     setScanProgress(null)
     setPendingScanOp(null)
     if (!loadingMoreRef.current) {
@@ -168,9 +178,16 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   }, [loadCollectionsPage])
 
   const loadMore = useCallback(() => {
-    if (!loadingMore && !loadingMoreRef.current && !scanActiveRef.current && hasMoreRef.current) {
-      void loadCollectionsPage(currentPageRef.current + 1, true)
+    if (loadingMore || loadingMoreRef.current || scanActiveRef.current || !hasMoreRef.current) return
+    // While an A–Z or shuffle scan is paused mid-catalog, route normal Down,
+    // yellow page-jump, and retry continuations through the same scan operation
+    // so loading the final page completes and applies the pending order (#64).
+    const pendingOp = pendingScanOpRef.current
+    if (pendingOp) {
+      void runScanOperationRef.current(pendingOp)
+      return
     }
+    void loadCollectionsPage(currentPageRef.current + 1, true)
   }, [loadingMore, loadCollectionsPage])
 
   /**
@@ -346,23 +363,23 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
   }, [])
 
   const runScanOperation = useCallback(async (op: PendingScanOp) => {
+    pendingScanOpRef.current = op
     setPendingScanOp(op)
     const result = await ensureAllLoaded()
     if (result.cancelled || result.failed || !mountedRef.current || viewModeRef.current !== 'collections') return
     // Keep original catalog order until every page has been fetched; apply A–Z or
     // shuffle exactly once when `result.complete === true` (#64).
     if (!result.complete) return
+    pendingScanOpRef.current = null
     setPendingScanOp(null)
-    if (op === 'shuffle') {
-      setCollections(shuffleInPlace(result.items))
-    } else {
-      const locale = language === 'en' ? 'en' : language
-      setCollections(
-        [...result.items].sort((a, b) => a.title.localeCompare(b.title, locale, { sensitivity: 'base' }))
-      )
-    }
+    const ordered = op === 'shuffle'
+      ? shuffleInPlace(result.items)
+      : [...result.items].sort((a, b) => a.title.localeCompare(b.title, language === 'en' ? 'en' : language, { sensitivity: 'base' }))
+    collectionsRef.current = ordered
+    setCollections(ordered)
     setFocusedIndex(0)
   }, [ensureAllLoaded, language])
+  runScanOperationRef.current = runScanOperation
 
   const shuffleCollections = useCallback(() => runScanOperation('shuffle'), [runScanOperation])
 
@@ -373,7 +390,14 @@ export function CollectionsScreen({ onSelectItem, onNavigateToMenu, isActive }: 
       return {
         onUp: () => setLoadMoreRetryFocused(false),
         onLeft: onNavigateToMenu,
-        onBack: onNavigateToMenu,
+        onBack: () => {
+          if (scanActiveRef.current || pendingScanOp !== null) {
+            cancelScan()
+            setLoadMoreRetryFocused(false)
+            return
+          }
+          onNavigateToMenu()
+        },
         onEnter: loadMore
       }
     }

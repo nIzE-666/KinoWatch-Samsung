@@ -68,6 +68,10 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   const seenIdsRef = useRef<Set<number>>(new Set())
   const listPageRef = useRef(listPage)
   listPageRef.current = listPage
+  const focusedIndexRef = useRef(focusedIndex)
+  focusedIndexRef.current = focusedIndex
+  /** Prevent immediate auto-prefetch chaining after a completed scan until focus moves (#64). */
+  const autoPrefetchSettledFocusRef = useRef<number | null>(null)
   const hubApiHasMoreRef = useRef(hubApiHasMore)
   hubApiHasMoreRef.current = hubApiHasMore
 
@@ -188,6 +192,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setFocusedIndex(0)
     seenIdsRef.current = new Set()
     listRawItemsRef.current = []
+    listPageRef.current = 0
+    autoPrefetchSettledFocusRef.current = 0
     historyRecoveringRef.current = false
     pendingHistoryRecoveryRef.current = null
     loadingMoreRef.current = false
@@ -228,6 +234,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         paused = true
       }
       listRawItemsRef.current = rawFetched
+      listPageRef.current = lastSuccessfulPage
+      autoPrefetchSettledFocusRef.current = 0
       setListItems(collected)
       setListPage(lastSuccessfulPage)
       setListHasMore(hasMore)
@@ -240,6 +248,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       if (lastSuccessfulPage > 0) {
         // Preserve already-confirmed pages, cursor, and seenIds atomically on mid-scan error (#64).
         listRawItemsRef.current = rawFetched
+        listPageRef.current = lastSuccessfulPage
+        autoPrefetchSettledFocusRef.current = 0
         setListItems(collected)
         setListPage(lastSuccessfulPage)
         setListHasMore(true)
@@ -337,9 +347,9 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setLoadMoreError(null)
     setLoadMorePaused(false)
     setLoadMoreRetryFocused(false)
-    let page = listPage + 1
-    let lastSuccessfulPage = listPage
-    let totalPages = Math.max(page, listPage + 1)
+    let page = listPageRef.current + 1
+    let lastSuccessfulPage = listPageRef.current
+    let totalPages = Math.max(page, listPageRef.current + 1)
     let pagesFetched = 0
     let paused = false
     const initialListCount = listItemsRef.current.length
@@ -371,6 +381,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         if (pageAdded.length > 0) {
           setListItems(prev => [...prev, ...pageAdded])
         }
+        listPageRef.current = lastSuccessfulPage
         setListPage(lastSuccessfulPage)
         setListHasMore(hasMore)
         setScanProgress({ fetched: lastSuccessfulPage, total: totalPages })
@@ -381,12 +392,16 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       if (hasMore && (pagesFetched >= MAX_SCAN_PAGES_PER_ACTION || appended.length < batchTarget)) {
         paused = true
       }
+      // Latch the current focusedIndex so a single "Load more" click or focus step
+      // cannot immediately chain a second 5-page auto-prefetch batch (#64).
+      autoPrefetchSettledFocusRef.current = focusedIndexRef.current
       setLoadMorePaused(paused)
       setLoadMoreRetryFocused(initialListCount + appended.length === 0 && hasMore && paused)
       setLoadMoreError(null)
     } catch (err) {
       if (listRequestIdRef.current !== requestId) return
       if (import.meta.env.DEV) console.error('Failed to load more history:', err)
+      autoPrefetchSettledFocusRef.current = focusedIndexRef.current
       setLoadMorePaused(true)
       setLoadMoreError(t.errorLoading)
     } finally {
@@ -396,7 +411,19 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
         setLoadingMore(false)
       }
     }
-  }, [viewMode, listHasMore, listPage, listPerRow, t.errorLoading, runSeriesHistoryRecovery])
+  }, [viewMode, listHasMore, listPerRow, t.errorLoading, runSeriesHistoryRecovery])
+
+  const cancelLoadMoreScan = useCallback(() => {
+    listRequestIdRef.current += 1
+    loadingMoreRef.current = false
+    autoPrefetchSettledFocusRef.current = focusedIndexRef.current
+    setScanProgress(null)
+    setLoadingMore(false)
+    setLoadMorePaused(true)
+    if (listItemsRef.current.length === 0) {
+      setLoadMoreRetryFocused(true)
+    }
+  }, [])
 
   const backToHub = useCallback(() => {
     listRequestIdRef.current += 1
@@ -404,6 +431,8 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     historyRecoveringRef.current = false
     pendingHistoryRecoveryRef.current = null
     listRawItemsRef.current = []
+    listPageRef.current = 0
+    autoPrefetchSettledFocusRef.current = null
     setLoading(false)
     setLoadingMore(false)
     setListError(null)
@@ -714,11 +743,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       onRed: openClearDialog,
       onBack: () => {
         if (loadingMoreRef.current) {
-          listRequestIdRef.current += 1
-          loadingMoreRef.current = false
-          setScanProgress(null)
-          setLoadingMore(false)
-          setLoadMorePaused(true)
+          cancelLoadMoreScan()
           return
         }
         backToHub()
@@ -734,6 +759,7 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     focusedIndex,
     onSelectItem,
     backToHub,
+    cancelLoadMoreScan,
     listHasMore,
     loadMoreList,
     openClearDialog
@@ -760,9 +786,19 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   }), [clearDialogOptionCount, clearFocusIndex, canClearSingleEpisode, closeClearDialog, executeClearHistory])
 
   const loadingHandlers = useMemo(() => ({
-    onBack: viewMode === 'hub' ? onNavigateToMenu : backToHub,
+    onBack: () => {
+      if (viewMode === 'hub') {
+        onNavigateToMenu()
+        return
+      }
+      if (loadingMoreRef.current) {
+        cancelLoadMoreScan()
+        return
+      }
+      backToHub()
+    },
     onLeft: onNavigateToMenu
-  }), [viewMode, onNavigateToMenu, backToHub])
+  }), [viewMode, onNavigateToMenu, backToHub, cancelLoadMoreScan])
 
   const showFullHubError = viewMode === 'hub' && Boolean(hubError) && hubItems.length === 0 && !loading
   const showFullListError = viewMode !== 'hub' && Boolean(listError) && listItems.length === 0 && !loading
@@ -779,6 +815,10 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
   useEffect(() => {
     if (viewMode === 'hub' || !listHasMore || loadingMore || loadMoreError || loadMorePaused) return
     if (historyRecoveringRef.current || pendingHistoryRecoveryRef.current) return
+    if (autoPrefetchSettledFocusRef.current !== null) {
+      if (autoPrefetchSettledFocusRef.current === focusedIndex) return
+      autoPrefetchSettledFocusRef.current = null
+    }
     const remaining = listItems.length - 1 - focusedIndex
     if (remaining <= listPerRow * 2) void loadMoreList()
   }, [viewMode, listHasMore, loadingMore, loadMoreError, loadMorePaused, listItems.length, focusedIndex, listPerRow, loadMoreList])
@@ -932,6 +972,11 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
           <h1 class="category-title">
             {t.menuHistory} · {viewMode === 'series' ? t.categorySeries : t.categoryMovies}
           </h1>
+          {scanProgress && (
+            <div class="category-loading-more" role="status">
+              {t.loadingMore} ({scanProgress.fetched}/{scanProgress.total})
+            </div>
+          )}
           <LoadingState />
           {clearDialog}
         </div>

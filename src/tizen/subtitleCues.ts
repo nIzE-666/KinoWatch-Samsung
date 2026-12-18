@@ -37,61 +37,115 @@ export function parseSubtitleTimestamp(value: string): number {
 }
 
 /**
- * Incrementally scan SRT/WebVTT cue blocks line-by-line with early exit at `maxCues`
- * (never splitting the entire subtitle file into an array upfront, #62).
+ * Matches SRT/WebVTT timing lines with optional horizontal whitespace around `-->`
+ * and optional WebVTT cue settings after the end timestamp (#62).
+ */
+const TIMING_LINE_RE = /^[ \t]*(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)[ \t]*-->[ \t]*(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)([ \t]+.*)?$/
+const IGNORED_VTT_BLOCK_RE = /^(?:NOTE|STYLE|REGION)(?:$|[ \t])/
+
+/**
+ * Incrementally scan SRT/WebVTT cues line-by-line with early exit at `maxCues`
+ * (never splitting the entire subtitle file into an array upfront, #62):
+ * - Supports CRLF (`\r\n`), LF (`\n`), and standalone CR (`\r`) line endings;
+ * - Splits immediately whenever a new timing line (`...-->...`) appears even if
+ *   the blank separator line between cues is missing;
+ * - Never leaks a line containing `-->` into emitted cue text so native WebVTT
+ *   `<track>` parsers cannot interpret extra cues beyond `maxCues`.
  */
 export function scanSubtitleBlocks(
   text: string,
   maxCues: number,
   onCue: (startRaw: string, endRaw: string, settings: string, bodyLines: string[]) => boolean
 ): void {
+  if (maxCues <= 0) return
   const len = text.length
   let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0
   let emitted = 0
-  const blockLines: string[] = []
+  let currentTiming: { startRaw: string; endRaw: string; settings: string } | null = null
+  let inIgnoredBlock = false
+  const bodyLines: string[] = []
 
-  const flushBlock = () => {
-    if (blockLines.length === 0 || emitted >= maxCues) {
-      blockLines.length = 0
+  const flushCue = (stripTrailingIndex = false) => {
+    if (!currentTiming || emitted >= maxCues) {
+      currentTiming = null
+      bodyLines.length = 0
       return
     }
-    let timingIdx = -1
-    for (let i = 0; i < blockLines.length; i += 1) {
-      if (blockLines[i].includes('-->')) {
-        timingIdx = i
-        break
-      }
+    if (stripTrailingIndex && bodyLines.length > 1 && /^\d+$/.test(bodyLines[bodyLines.length - 1].trim())) {
+      bodyLines.pop()
     }
-    if (timingIdx >= 0) {
-      const match = blockLines[timingIdx].trim().match(/^(\S+)\s+-->\s+(\S+)(.*)$/)
-      if (match) {
-        const bodyLines = blockLines.slice(timingIdx + 1)
-        if (onCue(match[1], match[2], match[3] || '', bodyLines)) {
-          emitted += 1
-        }
-      }
+    const { startRaw, endRaw, settings } = currentTiming
+    const lines = bodyLines.slice()
+    currentTiming = null
+    bodyLines.length = 0
+    if (onCue(startRaw, endRaw, settings, lines)) {
+      emitted += 1
     }
-    blockLines.length = 0
   }
 
   while (pos < len && emitted < maxCues) {
-    const nl = text.indexOf('\n', pos)
-    const lineEnd = nl === -1 ? len : nl
-    let cleanEnd = lineEnd
-    if (cleanEnd > pos && text.charCodeAt(cleanEnd - 1) === 13) {
-      cleanEnd -= 1
+    let lineEnd = pos
+    while (lineEnd < len) {
+      const code = text.charCodeAt(lineEnd)
+      if (code === 10 || code === 13) break
+      lineEnd += 1
     }
-    const line = text.slice(pos, cleanEnd)
-    pos = nl === -1 ? len : nl + 1
-
-    if (line.trim().length === 0) {
-      flushBlock()
+    const line = text.slice(pos, lineEnd)
+    if (lineEnd < len) {
+      if (text.charCodeAt(lineEnd) === 13 && lineEnd + 1 < len && text.charCodeAt(lineEnd + 1) === 10) {
+        pos = lineEnd + 2
+      } else {
+        pos = lineEnd + 1
+      }
     } else {
-      blockLines.push(line)
+      pos = len
+    }
+
+    const trimmed = line.trim()
+    if (trimmed.length === 0) {
+      inIgnoredBlock = false
+      flushCue(false)
+      continue
+    }
+
+    if (inIgnoredBlock) {
+      continue
+    }
+
+    if (currentTiming === null && IGNORED_VTT_BLOCK_RE.test(trimmed)) {
+      inIgnoredBlock = true
+      continue
+    }
+
+    if (line.includes('-->')) {
+      if (currentTiming !== null) {
+        flushCue(true)
+        if (emitted >= maxCues) break
+      }
+      const match = line.match(TIMING_LINE_RE)
+      if (match) {
+        currentTiming = {
+          startRaw: match[1],
+          endRaw: match[2],
+          settings: match[3] || ''
+        }
+        bodyLines.length = 0
+      } else {
+        // Never allow a malformed `-->` line into cue body where a native WebVTT
+        // `<track>` parser could misinterpret it as a new cue boundary.
+        currentTiming = null
+        bodyLines.length = 0
+      }
+      continue
+    }
+
+    if (currentTiming !== null) {
+      bodyLines.push(line)
     }
   }
+
   if (emitted < maxCues) {
-    flushBlock()
+    flushCue(false)
   }
 }
 

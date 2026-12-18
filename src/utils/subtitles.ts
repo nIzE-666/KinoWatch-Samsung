@@ -162,7 +162,8 @@ export function srtToVtt(input: string, maxCues: number = MAX_SUBTITLE_CUES): st
     if (nonEmptyBody.length === 0) return false
     const normalizedStart = startRaw.replace(/,/g, '.')
     const normalizedEnd = endRaw.replace(/,/g, '.')
-    const cleanSettings = settings ? ` ${settings.trim()}` : ''
+    const trimmedSettings = settings ? settings.trim() : ''
+    const cleanSettings = trimmedSettings ? ` ${trimmedSettings}` : ''
     parts.push(`${normalizedStart} --> ${normalizedEnd}${cleanSettings}\n${nonEmptyBody.join('\n')}\n\n`)
     return true
   })

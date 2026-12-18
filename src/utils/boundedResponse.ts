@@ -44,11 +44,35 @@ function checkContentLength(response: Response, maxBytes: number): number | null
   return contentLength
 }
 
+function isProvenUncompressedLength(response: Response): boolean {
+  const responseType = typeof response.type === 'string' ? response.type : ''
+  if (responseType === 'opaque' || responseType === 'opaqueredirect' || responseType === 'error') {
+    return false
+  }
+  const rawEncoding = response.headers?.get?.('content-encoding')
+  const encoding = rawEncoding ? rawEncoding.trim().toLowerCase() : ''
+  if (encoding && encoding !== 'identity') {
+    return false
+  }
+  // On cross-origin CORS responses, `Content-Encoding` is not a CORS-safelisted
+  // header; unless `identity` is explicitly visible, `Content-Length` may be a
+  // compressed wire length that expands far beyond `maxBytes` (#62, #65).
+  if (responseType === 'cors' && encoding !== 'identity') {
+    return false
+  }
+  const rawTransfer = response.headers?.get?.('transfer-encoding')
+  const transfer = rawTransfer ? rawTransfer.trim().toLowerCase() : ''
+  if (transfer && transfer !== 'identity' && transfer !== 'chunked') {
+    return false
+  }
+  return true
+}
+
 /**
  * Stream-read an HTTP response body into bytes while strictly bounding memory
  * to `maxBytes`. When `response.body.getReader` is unavailable, refuses to
- * allocate unbounded `arrayBuffer()`/`text()` reads unless a valid
- * `Content-Length <= maxBytes` header is declared (#62, #65).
+ * allocate unbounded `arrayBuffer()`/`text()` reads unless the response has a
+ * proven uncompressed `Content-Length <= maxBytes` header (#62, #65).
  */
 export async function readBoundedResponseBytes(
   response: Response,
@@ -96,10 +120,13 @@ export async function readBoundedResponseBytes(
   }
 
   // Without ReadableStream incremental reading, never allocate an unbounded
-  // unknown-size payload via arrayBuffer()/text() (#62, #65).
-  if (declaredLength === null) {
+  // unknown-size or compressed payload via arrayBuffer()/text() (#62, #65).
+  if (declaredLength === null || !isProvenUncompressedLength(response)) {
     cancelResponseBody(response)
-    throw new ResponseTooLargeError(maxBytes, 'Response size cannot be bounded without ReadableStream or Content-Length')
+    throw new ResponseTooLargeError(
+      maxBytes,
+      'Response decoded size cannot be bounded without ReadableStream and proven uncompressed Content-Length'
+    )
   }
 
   if (typeof response.arrayBuffer === 'function') {
