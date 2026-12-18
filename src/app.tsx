@@ -22,15 +22,15 @@ import { LoadingState } from './components/LoadingSpinner'
 import { getVisibleMenuCount, getMenuIdByIndex, getMenuIndexById } from './components/SideMenu'
 import { KEY_CODES } from './hooks'
 import { ScreenManager } from './components/ScreenManager'
-import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getLocalSettings, saveLocalSettings, revokeTrustedCustomApiOrigin, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
-import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, flushPendingMarkTime, getCachedDeviceInfo, resetApiBaseState, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
+import { isAuthenticated, clearTokens, getTokens, getAuthSessionGeneration, getLocalSettings, saveLocalSettings, revokeTrustedCustomApiOrigin, saveReturnTo, getReturnTo, clearReturnTo, getContentTypesCache, saveContentTypesCache, getSavedAudioPreference, findAudioIndex, getLocalPlaybackProgress, getLocalPlaybackProgressEntry, hasDurablePendingMarkTime, clearAllPlaybackProgress, ReturnToState, type PlayerType } from './storage'
+import { isAuthFailure, TOKEN_CLOCK_SKEW_MS, forceRefreshTokens, cancelPendingMarkTime, flushPendingMarkTime, getCurrentAuthOwnerTag, getCachedDeviceInfo, resetApiBaseState, getItem, getMediaLinks, setOnAuthError, getDeviceInfo, markTime, invalidatePlaybackLists, getWatchingProgress, getContentTypes, registerDevice, VideoFile, Audio, Subtitle, MovieItem, TVChannel } from './api/kinopub'
 import { applyPreferredDeviceDefaultsOnce, clearDeviceDefaultsApplied } from './preferredDefaults'
 import { invalidateCache } from './api/cache'
 import { launchNativePlayer, getStreamUrl, getStreamUrlWithType, withHlsAudioIndex, getAvailableQualities } from './webos/player'
 import { platformBack } from './platform/service'
 import { mergeResumeTime } from './utils/watching'
 import { buildSeasonsSummary, getEpisodeNeighbors, type EpisodeNavigationTarget, type SeasonSummary } from './utils/episodes'
-import { buildVideosSummary, findVideoByNumber } from './utils/videoVersions'
+import { buildVideosSummary, findVideoByNumber, findExactVideoByNumber } from './utils/videoVersions'
 import { formatImdbId } from './utils/imdb'
 import { useI18n } from './i18n'
 import { Translations } from './i18n/translations'
@@ -151,6 +151,16 @@ function applyReturnTo(state: AppState, saved: ReturnToState): AppState {
 }
 
 const OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS = 4000
+const TIZEN_DEFAULTS_PREFLIGHT_TIMEOUT_MS = 1500
+
+function clearOwnerSessionData(): void {
+  if (typeof cancelPendingMarkTime === 'function') cancelPendingMarkTime()
+  clearTokens()
+  clearReturnTo()
+  if (typeof clearAllPlaybackProgress === 'function') clearAllPlaybackProgress()
+  if (typeof clearDeviceDefaultsApplied === 'function') clearDeviceDefaultsApplied()
+  invalidateCache()
+}
 
 function withOptionalPreflightTimeout<T>(
   factory: (signal?: AbortSignal) => Promise<T>,
@@ -279,7 +289,7 @@ export function App() {
       } catch (err) {
         if (typeof getAuthSessionGeneration !== 'function' || generation === getAuthSessionGeneration()) {
           if (isAuthFailure(err)) {
-            clearTokens()
+            clearOwnerSessionData()
             setState(prev => ({ ...prev, authenticated: false }))
           } else {
             setStartupNetworkError(true)
@@ -379,12 +389,7 @@ export function App() {
     playCancelRef.current?.()
     playCancelRef.current = null
     screenFocusRef.current = {}
-    if (typeof cancelPendingMarkTime === 'function') cancelPendingMarkTime()
-    clearTokens()
-    clearReturnTo()
-    clearAllPlaybackProgress()
-    clearDeviceDefaultsApplied()
-    invalidateCache()
+    clearOwnerSessionData()
     setState(prev => ({
       ...prev,
       authenticated: false,
@@ -776,13 +781,25 @@ export function App() {
 
     void (async () => {
       try {
+        const preflightDeadline = Date.now() + OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS
         // Ensure the service knows this TV client's codec capabilities before
-        // requesting playback links, without letting transient API errors block VOD.
+        // requesting playback links, bounded strictly so a hung device-info/POST
+        // call never blocks HLS VOD startup (#26).
         if (isTizen()) {
-          await applyPreferredDeviceDefaultsOnce().catch(err => {
-            if (isAuthFailure(err)) throw err
-            if (import.meta.env.DEV) console.warn('applyPreferredDeviceDefaultsOnce preflight failed:', err)
-          })
+          let defaultsAuthError: unknown = null
+          await withOptionalPreflightTimeout(
+            () => applyPreferredDeviceDefaultsOnce().catch(err => {
+              if (isAuthFailure(err)) {
+                defaultsAuthError = err
+                return
+              }
+              if (import.meta.env.DEV) console.warn('applyPreferredDeviceDefaultsOnce preflight failed:', err)
+            }),
+            TIZEN_DEFAULTS_PREFLIGHT_TIMEOUT_MS,
+            undefined,
+            playAbort ? playAbort.signal : undefined
+          )
+          if (defaultsAuthError) throw defaultsAuthError
         }
         if (!isStillCurrent()) { settle(false); return }
         const item = await getItem(itemId)
@@ -798,14 +815,14 @@ export function App() {
               ?.id
           : undefined
 
-        let files = !isSeries ? item.videos?.[0]?.files : undefined
-        let audios = !isSeries ? (item.videos?.[0]?.audios || []) : []
-        let subtitles = !isSeries ? (item.videos?.[0]?.subtitles || []) : []
+        let files: VideoFile[] | undefined
+        let audios: Audio[] = []
+        let subtitles: Subtitle[] = []
         let title = item.title
-        let videoNumber = !isSeries ? (item.videos?.[0]?.number || 1) : (episode ?? 1)
-        let mediaId = !isSeries ? item.videos?.[0]?.id : undefined
-        let serverWatching = !isSeries ? item.videos?.[0]?.watching : undefined
-        let durationForResume = !isSeries ? item.videos?.[0]?.duration : undefined
+        let videoNumber = isSeries ? (episode ?? 1) : 1
+        let mediaId: number | string | undefined
+        let serverWatching: { status?: number; time?: number; updated?: number } | undefined
+        let durationForResume: number | undefined
 
         if (isSeries && season !== undefined && episode !== undefined) {
           const seasonData = item.seasons?.find(s => s.number === season)
@@ -823,16 +840,29 @@ export function App() {
           }
         } else {
           const requestedVideo = options?.video ?? (!isSeries && episode !== undefined ? episode : undefined)
-          const video = findVideoByNumber(item.videos, requestedVideo)
+          const video = requestedVideo !== undefined
+            ? findExactVideoByNumber(item.videos, requestedVideo)
+            : findVideoByNumber(item.videos, undefined)
+          if (requestedVideo !== undefined && !video) {
+            // Explicit selected movie version no longer exists after refresh: return to ItemScreen
+            // for re-selection instead of silently playing version 1 with version 1's progress (#29).
+            setState(prev => ({
+              ...prev,
+              itemId,
+              player: null,
+              playerPreparing: false,
+              playbackError: null
+            }))
+            settle(false)
+            return
+          }
           if (video) {
             files = video.files
             audios = video.audios || []
             subtitles = video.subtitles || []
             videoNumber = video.number || 1
             mediaId = video.id
-            serverWatching = requestedVideo === undefined || video.number === requestedVideo
-              ? video.watching
-              : undefined
+            serverWatching = video.watching
             durationForResume = video.duration
             const versionName = (video.title || '').trim()
             if (versionName) title = `${item.title} — ${versionName}`
@@ -842,6 +872,7 @@ export function App() {
         const cachedDeviceFallback = typeof getCachedDeviceInfo === 'function'
           ? getCachedDeviceInfo()
           : null
+        const remainingPreflightMs = Math.max(1000, preflightDeadline - Date.now())
 
         const [linksResult, progressResult, deviceResult] = await Promise.all([
           mediaId
@@ -855,15 +886,15 @@ export function App() {
               itemId,
               videoNumber,
               isSeries ? season : undefined,
-              { timeoutMs: OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS, signal }
+              { timeoutMs: remainingPreflightMs, signal }
             ),
-            OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS,
+            remainingPreflightMs,
             null,
             playAbort ? playAbort.signal : undefined
           ),
           withOptionalPreflightTimeout(
-            signal => getDeviceInfo({ timeoutMs: OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS, signal }),
-            OPTIONAL_PLAYBACK_PREFLIGHT_TIMEOUT_MS,
+            signal => getDeviceInfo({ timeoutMs: remainingPreflightMs, signal }),
+            remainingPreflightMs,
             cachedDeviceFallback,
             playAbort ? playAbort.signal : undefined
           )
@@ -874,10 +905,21 @@ export function App() {
           if (linksResult.files.length > 0) files = linksResult.files
           if (linksResult.subtitles.length > 0) subtitles = linksResult.subtitles
         }
+        const localEntry = typeof getLocalPlaybackProgressEntry === 'function'
+          ? getLocalPlaybackProgressEntry(itemId, videoNumber, isSeries ? season : undefined)
+          : null
+        const localTime = localEntry
+          ? localEntry.time
+          : getLocalPlaybackProgress(itemId, videoNumber, isSeries ? season : undefined)
+        const ownerTag = typeof getCurrentAuthOwnerTag === 'function' ? getCurrentAuthOwnerTag() : ''
+        const hasPendingSync = typeof hasDurablePendingMarkTime === 'function'
+          ? hasDurablePendingMarkTime(itemId, videoNumber, isSeries ? season : undefined, ownerTag || undefined)
+          : false
         const startTime = mergeResumeTime(
           progressResult || serverWatching,
-          getLocalPlaybackProgress(itemId, videoNumber, isSeries ? season : undefined),
-          durationForResume
+          localTime,
+          durationForResume,
+          { localUpdatedAt: localEntry?.updatedAt, hasPendingSync }
         )
 
         const preferredQuality = options?.quality || (localSettings.defaultQuality === 'auto' ? undefined : localSettings.defaultQuality)

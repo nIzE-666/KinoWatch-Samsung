@@ -6,14 +6,18 @@ import {
   isTrustedDefaultApiBase,
   getAuthSessionGeneration,
   bumpAuthSessionGeneration,
+  getAuthOwnerId,
   getTokens,
   saveTokens,
+  playbackProgressKey,
   saveLocalPlaybackProgress,
   clearPlaybackProgressForVideo,
   clearPlaybackProgressForSeason,
   clearPlaybackProgressForItem,
   saveDurablePendingMarkTime,
   getDurablePendingMarkTimes,
+  getDurablePendingMarkTime,
+  getMaxDurablePendingRevision,
   clearDurablePendingMarkTime,
   clearDurablePendingMarkTimeByScope,
   clearAllDurablePendingMarkTimes,
@@ -24,6 +28,7 @@ import {
   removeStorage,
   Tokens
 } from '../storage'
+import { normalizeTimestampMs, shouldPreferServerProgress, WatchingStatus } from '../utils/watching'
 import { getTranslations, isLanguage } from '../i18n/translations'
 import { detectSystemLanguage } from '../i18n/systemLanguage'
 import {
@@ -269,28 +274,47 @@ export interface Subtitle {
 export interface WatchingProgress {
   status?: number
   time?: number
+  updated?: number
 }
 
 /**
- * Kinopub returns progress either as nested `watching: { time, status }`
- * or as flat `time` / `status` on the video/episode (see /v1/watching docs).
+ * Kinopub returns progress either as nested `watching: { time, status, updated }`
+ * or as flat `time` / `status` / `updated` on the video/episode (see /v1/watching docs).
  */
 export function normalizeWatchingProgress(
   source: Record<string, unknown> | null | undefined
 ): WatchingProgress | undefined {
   if (!source || typeof source !== 'object') return undefined
 
+  const extractUpdated = (primary: Record<string, unknown>, fallback?: Record<string, unknown>): number | undefined => {
+    const raw =
+      primary.updated ??
+      primary.updated_at ??
+      primary.updatedAt ??
+      fallback?.updated ??
+      fallback?.updated_at ??
+      fallback?.updatedAt
+    const ms = normalizeTimestampMs(raw as number | string | null | undefined)
+    return ms ?? undefined
+  }
+
   const nested = source.watching
   if (nested && typeof nested === 'object') {
     const watching = nested as Record<string, unknown>
     const time = typeof watching.time === 'number' ? watching.time : undefined
     const status = typeof watching.status === 'number' ? watching.status : undefined
-    if (time !== undefined || status !== undefined) return { time, status }
+    const updated = extractUpdated(watching, source)
+    if (time !== undefined || status !== undefined) {
+      return updated !== undefined ? { time, status, updated } : { time, status }
+    }
   }
 
   const time = typeof source.time === 'number' ? source.time : undefined
   const status = typeof source.status === 'number' ? source.status : undefined
-  if (time !== undefined || status !== undefined) return { time, status }
+  const updated = extractUpdated(source)
+  if (time !== undefined || status !== undefined) {
+    return updated !== undefined ? { time, status, updated } : { time, status }
+  }
   return undefined
 }
 
@@ -518,8 +542,79 @@ function discardResponse(response: Response): void {
   lifecycle?.cleanup()
 }
 
+function decodeUtf8Chunks(chunks: Uint8Array[]): string {
+  if (chunks.length === 0) return ''
+  let totalLength = 0
+  for (const chunk of chunks) {
+    totalLength += chunk.byteLength
+  }
+  const merged = new Uint8Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8').decode(merged)
+  }
+  let out = ''
+  for (let i = 0; i < merged.length; i += 0x8000) {
+    out += String.fromCharCode.apply(null, Array.from(merged.subarray(i, i + 0x8000)))
+  }
+  return out
+}
+
+function canReadViaStreamReader(response: Response): boolean {
+  return Boolean(
+    response &&
+    response.body &&
+    typeof response.body.getReader === 'function' &&
+    !response.bodyUsed
+  )
+}
+
+async function readStreamBodyText(response: Response, lifecycle?: ResponseLifecycle): Promise<string> {
+  const reader = response.body!.getReader()
+  const chunks: Uint8Array[] = []
+  try {
+    for (;;) {
+      if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+      if (lifecycle?.isExternalAborted()) throw createAbortError()
+      const readPromise = reader.read()
+      if (lifecycle) {
+        readPromise.catch(() => {})
+      }
+      const result = lifecycle
+        ? await Promise.race([readPromise, lifecycle.abortPromise])
+        : await readPromise
+      if (result.done) break
+      if (result.value && result.value.byteLength > 0) {
+        chunks.push(result.value)
+      }
+    }
+    if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+    if (lifecycle?.isExternalAborted()) throw createAbortError()
+    return decodeUtf8Chunks(chunks)
+  } catch (err) {
+    try {
+      const cancelPromise = reader.cancel().catch(() => {})
+      await Promise.race([cancelPromise, Promise.resolve()])
+    } catch { /* ignore */ }
+    if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
+    if (lifecycle?.isExternalAborted()) throw createAbortError()
+    throw err
+  } finally {
+    try { reader.releaseLock() } catch { /* ignore */ }
+    lifecycle?.cleanup()
+  }
+}
+
 async function readResponseJson<T = unknown>(response: Response): Promise<T> {
   const lifecycle = responseLifecycles.get(response)
+  if (canReadViaStreamReader(response)) {
+    const rawText = await readStreamBodyText(response, lifecycle)
+    return JSON.parse(rawText) as T
+  }
   try {
     if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
     if (lifecycle?.isExternalAborted()) throw createAbortError()
@@ -539,6 +634,9 @@ async function readResponseJson<T = unknown>(response: Response): Promise<T> {
 
 async function readResponseText(response: Response): Promise<string> {
   const lifecycle = responseLifecycles.get(response)
+  if (canReadViaStreamReader(response)) {
+    return await readStreamBodyText(response, lifecycle)
+  }
   try {
     if (lifecycle?.isTimedOut()) throw new ApiError('Request timeout', 408)
     if (lifecycle?.isExternalAborted()) throw createAbortError()
@@ -562,6 +660,106 @@ function isExplicitNonJsonResponse(response: Pick<Response, 'headers'>): boolean
   const contentType = (headers.get('content-type') || '').trim().toLowerCase()
   if (!contentType) return false
   return !contentType.includes('json')
+}
+
+function isExplicitHtmlResponse(response: Pick<Response, 'headers'>): boolean {
+  const headers = response.headers
+  if (!headers || typeof headers.get !== 'function') return false
+  const contentType = (headers.get('content-type') || '').trim().toLowerCase()
+  if (!contentType) return false
+  return contentType.includes('text/html') || contentType.includes('application/xhtml+xml')
+}
+
+function getJsonApiErrorMessage(parsed: unknown): { message: string; status: number } | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  if (typeof record.error === 'string' && record.error.trim().length > 0) {
+    const status = typeof record.status === 'number' && record.status >= 400 ? record.status : 502
+    return { message: record.error.trim(), status }
+  }
+  if (record.error === true || (record.error && typeof record.error === 'object')) {
+    const status = typeof record.status === 'number' && record.status >= 400 ? record.status : 502
+    return { message: typeof record.message === 'string' && record.message.trim() ? record.message.trim() : 'API error response', status }
+  }
+  if (record.ok === false || record.success === false) {
+    const status = typeof record.status === 'number' && record.status >= 400 ? record.status : 502
+    return { message: typeof record.message === 'string' && record.message.trim() ? record.message.trim() : 'API error response', status }
+  }
+  if (typeof record.status === 'number' && record.status >= 400) {
+    return { message: typeof record.message === 'string' && record.message.trim() ? record.message.trim() : `API status ${record.status}`, status: record.status }
+  }
+  return null
+}
+
+/**
+ * Validate a mutating endpoint response:
+ * - Reject non-OK HTTP statuses.
+ * - Accept 204 No Content immediately.
+ * - Reject explicit HTML proxy stubs immediately.
+ * - Read text under timeout FIRST so empty 200 bodies (including fetch default
+ *   `text/plain;charset=UTF-8` from `new Response('', { status: 200 })`) succeed,
+ *   while non-empty bodies must be valid JSON without API-level error fields.
+ */
+async function assertMutationResponseOk(response: Response, errorMessage: string): Promise<void> {
+  if (!response.ok) {
+    discardResponse(response)
+    throw new ApiError(errorMessage, response.status)
+  }
+
+  if (response.status === 204) {
+    discardResponse(response)
+    return
+  }
+
+  if (isExplicitHtmlResponse(response)) {
+    discardResponse(response)
+    throw new ApiError(errorMessage, 502, true)
+  }
+
+  if (canReadViaStreamReader(response) || typeof response.text === 'function') {
+    const rawText = await readResponseText(response)
+    const trimmed = rawText.trim()
+    if (!trimmed) {
+      return
+    }
+    if (isExplicitNonJsonResponse(response) || trimmed.startsWith('<')) {
+      throw new ApiError(errorMessage, 502, true)
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      throw new ApiError(errorMessage, 502, true)
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ApiError(errorMessage, 502)
+    }
+    const apiErr = getJsonApiErrorMessage(parsed)
+    if (apiErr) {
+      throw new ApiError(apiErr.message || errorMessage, apiErr.status)
+    }
+    return
+  }
+
+  if (typeof response.json === 'function') {
+    if (isExplicitNonJsonResponse(response)) {
+      discardResponse(response)
+      throw new ApiError(errorMessage, 502, true)
+    }
+    const parsed = await readResponseJson(response)
+    if (parsed !== undefined && parsed !== null) {
+      if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new ApiError(errorMessage, 502)
+      }
+      const apiErr = getJsonApiErrorMessage(parsed)
+      if (apiErr) {
+        throw new ApiError(apiErr.message || errorMessage, apiErr.status)
+      }
+    }
+    return
+  }
+
+  discardResponse(response)
 }
 
 async function fetchWithTimeout(
@@ -671,6 +869,8 @@ export interface ApiFetchOptions extends RequestInit {
   idempotent?: boolean
   /** Enforce same-origin non-redirecting HTTPS transport for OAuth token exchanges. */
   isOAuth?: boolean
+  /** Optional response-shape validator checked before pinning lastGoodApiBase (#34). */
+  validateJson?: (data: unknown) => boolean
 }
 
 const NON_IDEMPOTENT_PATH_PATTERNS: RegExp[] = [
@@ -718,6 +918,7 @@ async function fetchApiPath(
   delete restOptions.allowFailoverRetry
   delete restOptions.idempotent
   delete restOptions.isOAuth
+  delete restOptions.validateJson
   const fetchOptions: RequestInit = isOAuth ? { ...restOptions, redirect: 'error' } : restOptions
   const initialCandidates = getApiBaseCandidates()
   const candidates = allowFailover ? initialCandidates : [initialCandidates[0]]
@@ -796,6 +997,7 @@ async function fetchApiJson<T = unknown>(
   delete restOptions.allowFailoverRetry
   delete restOptions.idempotent
   delete restOptions.isOAuth
+  delete restOptions.validateJson
   const fetchOptions: RequestInit = isOAuth ? { ...restOptions, redirect: 'error' } : restOptions
   const initialCandidates = getApiBaseCandidates()
   const candidates = allowFailover ? initialCandidates : [initialCandidates[0]]
@@ -885,7 +1087,13 @@ async function fetchApiJson<T = unknown>(
       throw err
     }
 
-    if (parsed === null || typeof parsed !== 'object') {
+    const isBadPayload =
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Boolean(getJsonApiErrorMessage(parsed)) ||
+      (typeof options.validateJson === 'function' && !options.validateJson(parsed))
+
+    if (isBadPayload) {
       if (allowFailover && hasAllowedFallbackAfter(i)) {
         continue
       }
@@ -993,6 +1201,25 @@ function parseRetryAfterMs(rawHeader: string | null | undefined): number | undef
   return undefined
 }
 
+/**
+ * Strictly parse a positive finite number without accepting booleans, arrays,
+ * objects, null, or malformed strings via loose `Number(...)` coercion (#32).
+ */
+function parseStrictPositiveNumber(raw: unknown, min = 0, inclusiveMin = false): number | null {
+  let num: number
+  if (typeof raw === 'number') {
+    num = raw
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null
+    num = Number(trimmed)
+  } else {
+    return null
+  }
+  if (!Number.isFinite(num)) return null
+  return inclusiveMin ? (num >= min ? num : null) : (num > min ? num : null)
+}
+
 function normalizeTokenResponse(
   data: unknown,
   options?: { fallbackRefreshToken?: string }
@@ -1002,8 +1229,8 @@ function normalizeTokenResponse(
   }
   const record = data as Record<string, unknown>
   const accessToken = typeof record.access_token === 'string' ? record.access_token.trim() : ''
-  const rawExpiresIn = Number(record.expires_in)
-  if (!accessToken || !Number.isFinite(rawExpiresIn) || rawExpiresIn <= 0) {
+  const rawExpiresIn = parseStrictPositiveNumber(record.expires_in, 0, false)
+  if (!accessToken || rawExpiresIn === null) {
     throw new ApiError('Malformed token response', 502)
   }
   const rawRefreshToken = typeof record.refresh_token === 'string' ? record.refresh_token.trim() : ''
@@ -1051,17 +1278,15 @@ export async function requestDeviceCode(): Promise<DeviceCodeResponse> {
   const code = typeof data?.code === 'string' ? data.code.trim() : ''
   const userCode = typeof data?.user_code === 'string' ? data.user_code.trim() : ''
   const verificationUri = typeof data?.verification_uri === 'string' ? data.verification_uri.trim() : ''
-  const expiresIn = Number(data?.expires_in)
-  const interval = Number(data?.interval)
+  const expiresIn = parseStrictPositiveNumber(data?.expires_in, 0, false)
+  const interval = parseStrictPositiveNumber(data?.interval, 1, true)
 
   if (
     !code ||
     !userCode ||
     !verificationUri ||
-    !Number.isFinite(expiresIn) ||
-    expiresIn <= 0 ||
-    !Number.isFinite(interval) ||
-    interval < 1
+    expiresIn === null ||
+    interval === null
   ) {
     throw new ApiError('Malformed device code response', 502)
   }
@@ -1172,9 +1397,11 @@ export async function refreshAccessToken(refreshToken: string): Promise<TokenRes
       const errDesc = typeof errBody.error_description === 'string'
         ? errBody.error_description
         : (typeof errBody.message === 'string' ? errBody.message : '')
-      const isRevoked =
-        OAUTH_REVOCATION_ERRORS.has(oauthError) ||
-        /invalid[_\s-]?grant|invalid[_\s-]?token|token.*(?:revok|expir|invalid)/i.test(errDesc)
+      // Prioritize machine-readable OAuth error code; only inspect description
+      // when no explicit error code is provided (avoid wiping tokens on e.g. invalid_request).
+      const isRevoked = oauthError
+        ? OAUTH_REVOCATION_ERRORS.has(oauthError)
+        : /\b(?:invalid[_\s-]?grant|invalid[_\s-]?token|token[_\s-]?revoked|token[_\s-]?expired)\b/i.test(errDesc)
       if (isRevoked) {
         throw new ApiError(oauthError || 'Failed to refresh token', 400, false, true)
       }
@@ -1249,8 +1476,8 @@ export async function forceRefreshTokens(
     entry.promise = (async () => {
       try {
         const newTokens = await refreshAccessToken(refreshToken)
-        const rawExpiresIn = Number(newTokens?.expiresIn)
-        if (!newTokens?.accessToken || !Number.isFinite(rawExpiresIn) || rawExpiresIn <= 0) {
+        const rawExpiresIn = parseStrictPositiveNumber(newTokens?.expiresIn, 0, false)
+        if (!newTokens?.accessToken || rawExpiresIn === null) {
           throw new ApiError('Malformed token refresh response', 502)
         }
         const updatedTokens: Tokens = {
@@ -1613,6 +1840,22 @@ export async function getWatchingSerials(): Promise<WatchingItem[]> {
   })
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+let scopedAuthGeneration: number | null = null
+
+export function runWithAuthSessionGeneration<T>(generation: number, fn: () => T): T {
+  const prev = scopedAuthGeneration
+  scopedAuthGeneration = generation
+  try {
+    return fn()
+  } finally {
+    scopedAuthGeneration = prev
+  }
+}
+
 export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse> {
   const query = buildItemsQuery(params)
   const cacheKey = query ? `items:${query}` : 'items'
@@ -1623,7 +1866,9 @@ export async function getItems(params: ItemsParams = {}): Promise<ItemsResponse>
     const { response, data } = await authFetchJson<{
       items: Record<string, unknown>[]
       pagination: { current: number; total: number; total_items: number; perpage: number }
-    }>(`/v1/items?${query}`)
+    }>(`/v1/items?${query}`, {
+      validateJson: (raw) => isPlainRecord(raw) && Array.isArray(raw.items) && isPlainRecord(raw.pagination)
+    })
 
     if (!response.ok || !data) {
       throw new ApiError('Failed to fetch items', response.status)
@@ -1666,7 +1911,9 @@ async function getItemsShortcut(
     const { response, data } = await authFetchJson<{
       items?: Record<string, unknown>[]
       pagination?: { current?: number; total?: number; total_items?: number; perpage?: number }
-    }>(`/v1/items/${path}?${searchParams}`)
+    }>(`/v1/items/${path}?${searchParams}`, {
+      validateJson: (raw) => isPlainRecord(raw) && Array.isArray(raw.items)
+    })
 
     if (!response.ok || !data) {
       throw new ApiError(`Failed to fetch ${path} items`, response.status)
@@ -1737,7 +1984,9 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
     const { response, data } = await authFetchJson<{
       items?: Record<string, unknown>[]
       pagination?: { current: number; total: number; total_items: number; perpage: number }
-    }>(`/v1/items/search?${searchParams}`)
+    }>(`/v1/items/search?${searchParams}`, {
+      validateJson: (raw) => isPlainRecord(raw) && Array.isArray(raw.items)
+    })
 
     if (!response.ok || !data) {
       throw new ApiError('Failed to search items', response.status)
@@ -1824,7 +2073,10 @@ export async function getDeviceInfo(options?: { timeoutMs?: number; signal?: Abo
           streamingType?: { value?: SelectOption[] }
         }
       }
-    }>(`/v1/device/info`, { ...(transportSignal ? { signal: transportSignal } : {}) }, options?.timeoutMs ?? 20000)
+    }>(`/v1/device/info`, {
+      ...(transportSignal ? { signal: transportSignal } : {}),
+      validateJson: (raw) => isPlainRecord(raw) && isPlainRecord(raw.device)
+    }, options?.timeoutMs ?? 20000)
 
     if (!response.ok || !data) {
       throw new ApiError('Failed to fetch device info', response.status)
@@ -1864,42 +2116,33 @@ export interface UpdateSettingsParams {
   streamingType?: number
 }
 
-export async function updateDeviceSettings(deviceId: number, settings: UpdateSettingsParams): Promise<void> {
-  const response = await authFetch(`/v1/device/${deviceId}/settings`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(settings),
-    allowFailoverRetry: false
-  })
-
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to update settings', response.status)
+export async function updateDeviceSettings(
+  deviceId: number,
+  settings: UpdateSettingsParams,
+  options?: { authGeneration?: number }
+): Promise<void> {
+  const generation = options?.authGeneration ?? scopedAuthGeneration ?? getAuthSessionGeneration()
+  if (generation !== getAuthSessionGeneration()) {
+    throw new ApiError('Auth session invalidated', 401)
   }
 
-  if (response.status === 204) {
-    discardResponse(response)
-  } else if (isExplicitNonJsonResponse(response)) {
-    discardResponse(response)
-    throw new ApiError('Unexpected non-JSON settings response', 502, true)
-  } else if (typeof response.text === 'function') {
-    const rawText = await readResponseText(response)
-    const trimmed = rawText.trim()
-    if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed)
-        if (parsed === null || typeof parsed !== 'object') {
-          throw new ApiError('Invalid settings update response', 502)
-        }
-      } catch (err) {
-        if (err instanceof ApiError) throw err
-        throw new ApiError('Invalid settings update response', 502)
-      }
-    }
-  } else if (typeof response.json === 'function') {
-    await readResponseJson(response)
-  } else {
-    discardResponse(response)
+  const response = await authFetch(
+    `/v1/device/${deviceId}/settings`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+      allowFailoverRetry: false
+    },
+    20000,
+    false,
+    generation
+  )
+
+  await assertMutationResponseOk(response, 'Failed to update settings')
+
+  if (generation !== getAuthSessionGeneration()) {
+    return
   }
 
   lastKnownDeviceInfo = null
@@ -1941,16 +2184,19 @@ export async function registerDevice(): Promise<void> {
 }
 
 export async function unlinkDevice(): Promise<void> {
-  const response = await authFetch('/v1/device/unlink', {
-    method: 'POST',
-    allowFailoverRetry: false
-  })
+  const generation = getAuthSessionGeneration()
+  const response = await authFetch(
+    '/v1/device/unlink',
+    {
+      method: 'POST',
+      allowFailoverRetry: false
+    },
+    20000,
+    false,
+    generation
+  )
 
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to unlink device', response.status)
-  }
-  discardResponse(response)
+  await assertMutationResponseOk(response, 'Failed to unlink device')
 }
 
 export interface UserSubscription {
@@ -1972,7 +2218,9 @@ export async function getUser(): Promise<User> {
       avatar?: string
       subscription?: { active?: boolean; end_time?: number; days?: number }
     }
-  }>(`/v1/user`)
+  }>(`/v1/user`, {
+    validateJson: (raw) => isPlainRecord(raw) && isPlainRecord(raw.user)
+  })
 
   if (!response.ok || !data) {
     throw new ApiError('Failed to fetch user', response.status)
@@ -2069,7 +2317,10 @@ export async function getItem(id: number): Promise<ItemDetails> {
   if (cached) return cached
 
   return withInflight(cacheKey, async (isCurrent) => {
-    const { response, data } = await authFetchJson<{ item: Record<string, unknown> }>(`/v1/items/${id}?nolinks=1`)
+    const { response, data } = await authFetchJson<{ item: Record<string, unknown> }>(
+      `/v1/items/${id}?nolinks=1`,
+      { validateJson: (raw) => isPlainRecord(raw) && isPlainRecord(raw.item) }
+    )
 
     if (!response.ok || !data || !data.item || typeof data.item !== 'object') {
       throw new ApiError('Failed to fetch item', response.status)
@@ -2234,44 +2485,73 @@ export function invalidatePlaybackLists(itemId?: number): void {
   }
 }
 
-function hashOwnerFingerprint(secret: string): string {
-  let hash = 0x811c9dc5
-  for (let i = 0; i < secret.length; i++) {
-    hash ^= secret.charCodeAt(i)
-    hash = Math.imul(hash, 0x01000193)
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0')
-}
-
 export function getCurrentAuthOwnerTag(): string {
-  const tokens = getTokens()
-  if (!tokens?.refresh) return ''
-  return hashOwnerFingerprint(tokens.refresh)
+  return getAuthOwnerId()
 }
 
 interface PendingMarkTimeEntry {
+  kind: 'live' | 'retry'
   params: MarkTimeParams
   generation: number
+  ownerTag: string
   revision: number
+  writeId?: string
+  updatedAt: number
   resolvers: Array<{ resolve: () => void; reject: (err: unknown) => void }>
 }
 
 interface ActiveMarkTimeOp {
   generation: number
+  ownerTag: string
+  targetKey: string
+  kind: 'live' | 'retry'
   params: MarkTimeParams
   revision: number
+  writeId?: string
   controller: AbortController | null
+  abortedByScopeCancel: boolean
+  cancelSignalPromise: Promise<void>
+  triggerCancelSignal: () => void
   settleWaiters: () => void
+}
+
+interface SuspendedMarkTimeScope {
+  id: number
+  generation: number
+  ownerTag: string
+  scope: { itemId: number; season?: number; video?: number }
 }
 
 const pendingMarkTime = new Map<string, PendingMarkTimeEntry>()
 const activeMarkTimeOps = new Set<ActiveMarkTimeOp>()
+const activeScopeSuspensions = new Map<number, SuspendedMarkTimeScope>()
 let activeMarkTimeDrainGeneration: number | null = null
 let markTimeRevisionCounter = 0
+let markTimeWriteSeq = 0
+let scopeSuspensionSeq = 0
 let flushPendingInFlight: { generation: number; promise: Promise<void> } | null = null
 
+function allocateMarkTimeRevision(): number {
+  const persistedMax = getMaxDurablePendingRevision()
+  markTimeRevisionCounter = Math.max(markTimeRevisionCounter, persistedMax) + 1
+  return markTimeRevisionCounter
+}
+
+function createMarkTimeWriteId(revision: number): string {
+  markTimeWriteSeq += 1
+  return `mt_${Date.now().toString(36)}_${revision}_${markTimeWriteSeq}_${Math.random().toString(36).slice(2, 7)}`
+}
+
+function markTimeQueueKey(
+  generation: number,
+  ownerTag: string,
+  params: { id: number; video?: number; season?: number }
+): string {
+  return `${generation}:${ownerTag}:${playbackProgressKey(params.id, params.video, params.season)}`
+}
+
 function markTimeMatchesScope(
-  params: MarkTimeParams,
+  params: { id: number; season?: number; video?: number },
   scope: { itemId: number; season?: number; video?: number }
 ): boolean {
   if (params.id !== scope.itemId) return false
@@ -2283,25 +2563,81 @@ function markTimeMatchesScope(
   return true
 }
 
-export function cancelPendingMarkTimeForTarget(scope: {
-  itemId: number
-  season?: number
-  video?: number
-}): void {
-  clearDurablePendingMarkTimeByScope(scope)
+function isTargetSuspended(
+  generation: number,
+  params: { id: number; season?: number; video?: number }
+): boolean {
+  for (const suspended of activeScopeSuspensions.values()) {
+    if (suspended.generation === generation && markTimeMatchesScope(params, suspended.scope)) {
+      return true
+    }
+  }
+  return false
+}
+
+function abortActiveMarkTimeOp(op: ActiveMarkTimeOp): void {
+  op.abortedByScopeCancel = true
+  activeMarkTimeOps.delete(op)
+  try { op.controller?.abort() } catch { /* ignore */ }
+  op.triggerCancelSignal()
+  op.settleWaiters()
+}
+
+function abortActiveAndQueuedForScope(
+  scope: { itemId: number; season?: number; video?: number },
+  generation?: number
+): void {
   for (const op of Array.from(activeMarkTimeOps)) {
+    if (generation !== undefined && op.generation !== generation) continue
     if (!markTimeMatchesScope(op.params, scope)) continue
-    activeMarkTimeOps.delete(op)
-    try { op.controller?.abort() } catch { /* ignore */ }
-    op.settleWaiters()
+    abortActiveMarkTimeOp(op)
   }
   for (const [key, entry] of Array.from(pendingMarkTime.entries())) {
+    if (generation !== undefined && entry.generation !== generation) continue
     if (!markTimeMatchesScope(entry.params, scope)) continue
     pendingMarkTime.delete(key)
     for (const waiter of entry.resolvers) {
       waiter.resolve()
     }
   }
+}
+
+function suspendPendingMarkTimeForScope(
+  scope: { itemId: number; season?: number; video?: number },
+  generation: number,
+  ownerTag: string
+): number {
+  const id = ++scopeSuspensionSeq
+  activeScopeSuspensions.set(id, { id, generation, ownerTag, scope })
+  abortActiveAndQueuedForScope(scope, generation)
+  return id
+}
+
+function releaseScopeSuspension(id: number): void {
+  activeScopeSuspensions.delete(id)
+}
+
+function hasNewerPendingWriteInScope(
+  scope: { itemId: number; season?: number; video?: number },
+  ownerTag: string,
+  maxRevision: number
+): boolean {
+  if (!ownerTag) return false
+  const list = getDurablePendingMarkTimes(ownerTag)
+  return list.some(entry => entry.revision > maxRevision && markTimeMatchesScope(entry, scope))
+}
+
+export function cancelPendingMarkTimeForTarget(scope: {
+  itemId: number
+  season?: number
+  video?: number
+}): void {
+  const ownerTag = getCurrentAuthOwnerTag()
+  clearDurablePendingMarkTimeByScope({
+    ...scope,
+    ...(ownerTag ? { ownerTag } : {})
+  })
+  abortActiveAndQueuedForScope(scope)
 }
 
 /**
@@ -2314,11 +2650,10 @@ export function cancelPendingMarkTime(): void {
   lastKnownDeviceInfo = null
   activeMarkTimeDrainGeneration = null
   flushPendingInFlight = null
+  activeScopeSuspensions.clear()
   clearAllDurablePendingMarkTimes()
   for (const op of Array.from(activeMarkTimeOps)) {
-    activeMarkTimeOps.delete(op)
-    try { op.controller?.abort() } catch { /* ignore */ }
-    op.settleWaiters()
+    abortActiveMarkTimeOp(op)
   }
   for (const entry of pendingMarkTime.values()) {
     for (const waiter of entry.resolvers) {
@@ -2336,6 +2671,7 @@ async function sendMarkTime(
   controller: AbortController | null
 ): Promise<boolean> {
   if (generation !== getAuthSessionGeneration()) return false
+  if (controller?.signal.aborted) return false
   const searchParams = new URLSearchParams()
   searchParams.set('id', params.id.toString())
   searchParams.set('time', params.time.toString())
@@ -2352,15 +2688,14 @@ async function sendMarkTime(
     false,
     generation
   )
-  if (generation !== getAuthSessionGeneration()) {
+  if (generation !== getAuthSessionGeneration() || controller?.signal.aborted) {
     discardResponse(response)
     return false
   }
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to mark playback time', response.status)
+  await assertMutationResponseOk(response, 'Failed to mark playback time')
+  if (generation !== getAuthSessionGeneration() || controller?.signal.aborted) {
+    return false
   }
-  discardResponse(response)
   return true
 }
 
@@ -2369,6 +2704,25 @@ function nextPendingMarkTimeForGeneration(generation: number): [string, PendingM
     if (pair[1].generation === generation) return pair
   }
   return null
+}
+
+function isDurableEntryStillCurrent(entry: {
+  params: MarkTimeParams
+  generation: number
+  ownerTag: string
+  revision: number
+  writeId?: string
+}): boolean {
+  if (entry.generation !== getAuthSessionGeneration()) return false
+  if (!entry.ownerTag || entry.ownerTag !== getCurrentAuthOwnerTag()) return false
+  if (isTargetSuspended(entry.generation, entry.params)) return false
+  const current = getDurablePendingMarkTime(entry.params, entry.ownerTag)
+  if (!current) return false
+  if (current.revision !== entry.revision) return false
+  if (entry.writeId !== undefined) {
+    return current.writeId === entry.writeId
+  }
+  return current.writeId === undefined
 }
 
 async function drainMarkTimeQueue(drainGeneration: number): Promise<void> {
@@ -2399,23 +2753,131 @@ async function drainMarkTimeQueue(drainGeneration: number): Promise<void> {
         continue
       }
 
+      if (isTargetSuspended(entry.generation, entry.params)) {
+        resolveAll()
+        continue
+      }
+
+      if (entry.kind === 'retry' && !isDurableEntryStillCurrent(entry)) {
+        resolveAll()
+        continue
+      }
+
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+      let triggerCancelSignal!: () => void
+      const cancelSignalPromise = new Promise<void>(resolve => {
+        triggerCancelSignal = resolve
+      })
+      const targetKey = playbackProgressKey(entry.params.id, entry.params.video, entry.params.season)
       const op: ActiveMarkTimeOp = {
         generation: drainGeneration,
+        ownerTag: entry.ownerTag,
+        targetKey,
+        kind: entry.kind,
         params: entry.params,
         revision: entry.revision,
+        writeId: entry.writeId,
         controller,
+        abortedByScopeCancel: false,
+        cancelSignalPromise,
+        triggerCancelSignal,
         settleWaiters: resolveAll
       }
       activeMarkTimeOps.add(op)
+
+      const isOpCancelled = () => (
+        op.abortedByScopeCancel ||
+        Boolean(controller?.signal.aborted) ||
+        entry.generation !== getAuthSessionGeneration() ||
+        isTargetSuspended(entry.generation, entry.params)
+      )
+
       try {
-        const confirmed = await sendMarkTime(entry.params, entry.generation, controller)
-        if (confirmed && entry.generation === getAuthSessionGeneration()) {
-          clearDurablePendingMarkTime(entry.params, entry.revision)
+        if (entry.kind === 'retry') {
+          if (isOpCancelled() || !isDurableEntryStillCurrent(entry)) {
+            resolveAll()
+            continue
+          }
+
+          const checkPromise = getWatchingProgress(
+            entry.params.id,
+            entry.params.video,
+            entry.params.season,
+            { timeoutMs: 4000, signal: controller?.signal }
+          ).catch(() => null)
+
+          const serverProgress = await Promise.race([
+            checkPromise,
+            cancelSignalPromise.then(() => null)
+          ])
+
+          // Re-verify AFTER awaiting GET watching: a reset, clear, newer write, or logout
+          // during the server check MUST stop this retry immediately.
+          if (isOpCancelled() || !isDurableEntryStillCurrent(entry)) {
+            resolveAll()
+            continue
+          }
+
+          if (shouldPreferServerProgress(serverProgress, entry.params.time, {
+            localUpdatedAt: entry.updatedAt,
+            hasPendingSync: true
+          })) {
+            clearDurablePendingMarkTime(entry.params, {
+              ownerTag: entry.ownerTag,
+              revision: entry.revision,
+              writeId: entry.writeId
+            })
+            if (serverProgress?.status === WatchingStatus.Watched || (typeof serverProgress?.time === 'number' && serverProgress.time <= 0)) {
+              clearPlaybackProgressForVideo(entry.params.id, entry.params.video, entry.params.season)
+            } else if (typeof serverProgress?.time === 'number' && serverProgress.time > 0) {
+              saveLocalPlaybackProgress(entry.params.id, serverProgress.time, entry.params.video, entry.params.season)
+            }
+            resolveAll()
+            continue
+          }
+
+          // Final guard immediately before sending the HTTP marktime request.
+          if (isOpCancelled() || !isDurableEntryStillCurrent(entry)) {
+            resolveAll()
+            continue
+          }
+
+          const confirmed = await Promise.race([
+            sendMarkTime(entry.params, entry.generation, controller),
+            cancelSignalPromise.then(() => false)
+          ])
+          if (confirmed && !isOpCancelled() && isDurableEntryStillCurrent(entry)) {
+            clearDurablePendingMarkTime(entry.params, {
+              ownerTag: entry.ownerTag,
+              revision: entry.revision,
+              writeId: entry.writeId
+            })
+            invalidatePlaybackLists(entry.params.id)
+          }
+          resolveAll()
+          continue
+        }
+
+        // Regular live markTime delivery.
+        if (isOpCancelled()) {
+          resolveAll()
+          continue
+        }
+        const confirmed = await Promise.race([
+          sendMarkTime(entry.params, entry.generation, controller),
+          cancelSignalPromise.then(() => false)
+        ])
+        if (confirmed && !isOpCancelled()) {
+          clearDurablePendingMarkTime(entry.params, {
+            ownerTag: entry.ownerTag,
+            revision: entry.revision,
+            writeId: entry.writeId
+          })
         }
         resolveAll()
       } catch (err) {
-        if (entry.generation !== getAuthSessionGeneration()) {
+        if (entry.kind === 'retry' || op.abortedByScopeCancel || entry.generation !== getAuthSessionGeneration()) {
+          // Retry errors leave the durable record on disk without throwing unhandled errors to callers.
           resolveAll()
         } else {
           // Leave durable pending record in storage for retry on resume/next boot.
@@ -2443,7 +2905,9 @@ export function markTime(params: MarkTimeParams): Promise<void> {
   // Survive a TV power-off: localStorage is sync, the API call may never finish.
   saveLocalPlaybackProgress(params.id, params.time, params.video, params.season)
 
-  const revision = ++markTimeRevisionCounter
+  const revision = allocateMarkTimeRevision()
+  const writeId = createMarkTimeWriteId(revision)
+  const updatedAt = Date.now()
   const ownerTag = getCurrentAuthOwnerTag()
   if (ownerTag) {
     saveDurablePendingMarkTime({
@@ -2452,22 +2916,57 @@ export function markTime(params: MarkTimeParams): Promise<void> {
       video: params.video,
       season: params.season,
       revision,
-      updatedAt: Date.now(),
+      writeId,
+      updatedAt,
       ownerTag
     })
   }
 
-  // Serialize and coalesce per (generation, id, season, video) so rapid seeks
+  // Abort any in-flight retry for the same (generation, target) so an older retry
+  // can never finish and send a stale position after this newer write.
+  const targetKey = playbackProgressKey(params.id, params.video, params.season)
+  for (const op of Array.from(activeMarkTimeOps)) {
+    if (op.generation === generation && op.targetKey === targetKey && op.kind === 'retry') {
+      abortActiveMarkTimeOp(op)
+    }
+  }
+
+  // Serialize and coalesce per (generation, ownerTag, target) so rapid seeks
   // dispatch only the latest timestamp and sessions never cross-contaminate.
-  const key = `${generation}:${params.id}:${params.season ?? ''}:${params.video ?? ''}`
+  const key = markTimeQueueKey(generation, ownerTag, params)
   return new Promise<void>((resolve, reject) => {
     const existing = pendingMarkTime.get(key)
     if (existing) {
-      existing.params = params
-      existing.revision = revision
-      existing.resolvers.push({ resolve, reject })
+      if (existing.kind === 'retry') {
+        for (const waiter of existing.resolvers) waiter.resolve()
+        pendingMarkTime.set(key, {
+          kind: 'live',
+          params,
+          generation,
+          ownerTag,
+          revision,
+          writeId,
+          updatedAt,
+          resolvers: [{ resolve, reject }]
+        })
+      } else {
+        existing.params = params
+        existing.revision = revision
+        existing.writeId = writeId
+        existing.updatedAt = updatedAt
+        existing.resolvers.push({ resolve, reject })
+      }
     } else {
-      pendingMarkTime.set(key, { params, generation, revision, resolvers: [{ resolve, reject }] })
+      pendingMarkTime.set(key, {
+        kind: 'live',
+        params,
+        generation,
+        ownerTag,
+        revision,
+        writeId,
+        updatedAt,
+        resolvers: [{ resolve, reject }]
+      })
     }
     void drainMarkTimeQueue(generation)
   })
@@ -2475,7 +2974,7 @@ export function markTime(params: MarkTimeParams): Promise<void> {
 
 /**
  * Retry any unconfirmed durable markTime records from a previous interrupted flush
- * or app hide/close, guarded by auth session ownership and fresher-server comparison.
+ * or app hide/close, routed through the SAME cancellable queue per (owner, target).
  */
 export async function flushPendingMarkTime(): Promise<void> {
   const generation = getAuthSessionGeneration()
@@ -2490,59 +2989,45 @@ export async function flushPendingMarkTime(): Promise<void> {
     const pendingList = getDurablePendingMarkTimes(ownerTag)
     if (pendingList.length === 0) return
 
-    let deliveredAny = false
+    const waits: Promise<void>[] = []
     for (const entry of pendingList) {
       if (generation !== getAuthSessionGeneration()) return
-      // Skip if this target already has an active/queued markTime in the current drain.
-      const queueKey = `${generation}:${entry.id}:${entry.season ?? ''}:${entry.video ?? ''}`
+      if (ownerTag !== getCurrentAuthOwnerTag()) return
+      if (isTargetSuspended(generation, entry)) continue
+
+      const params: MarkTimeParams = {
+        id: entry.id,
+        time: entry.time,
+        video: entry.video,
+        season: entry.season,
+        authGeneration: generation
+      }
+      const targetKey = playbackProgressKey(entry.id, entry.video, entry.season)
+      const queueKey = markTimeQueueKey(generation, ownerTag, params)
       if (pendingMarkTime.has(queueKey)) continue
       const isActive = Array.from(activeMarkTimeOps).some(op =>
-        op.generation === generation &&
-        op.params.id === entry.id &&
-        op.params.season === entry.season &&
-        (op.params.video ?? 1) === (entry.video ?? 1)
+        op.generation === generation && op.targetKey === targetKey
       )
       if (isActive) continue
 
-      try {
-        const serverProgress = await getWatchingProgress(
-          entry.id,
-          entry.video,
-          entry.season,
-          { timeoutMs: 4000 }
-        ).catch(() => null)
-        if (generation !== getAuthSessionGeneration()) return
-        if (
-          serverProgress &&
-          (serverProgress.status === 1 || (typeof serverProgress.time === 'number' && serverProgress.time >= entry.time))
-        ) {
-          clearDurablePendingMarkTime(entry, entry.revision)
-          continue
-        }
-
-        const confirmed = await sendMarkTime(
-          {
-            id: entry.id,
-            time: entry.time,
-            video: entry.video,
-            season: entry.season,
-            authGeneration: generation
-          },
+      const wait = new Promise<void>((resolve, reject) => {
+        pendingMarkTime.set(queueKey, {
+          kind: 'retry',
+          params,
           generation,
-          null
-        )
-        if (confirmed && generation === getAuthSessionGeneration()) {
-          clearDurablePendingMarkTime(entry, entry.revision)
-          deliveredAny = true
-          invalidatePlaybackLists(entry.id)
-        }
-      } catch {
-        // Keep durable record in storage for the next retry opportunity.
-      }
+          ownerTag,
+          revision: entry.revision,
+          writeId: entry.writeId,
+          updatedAt: entry.updatedAt,
+          resolvers: [{ resolve, reject }]
+        })
+        void drainMarkTimeQueue(generation)
+      }).catch(() => {})
+      waits.push(wait)
     }
 
-    if (deliveredAny && generation === getAuthSessionGeneration()) {
-      invalidatePlaybackLists()
+    if (waits.length > 0) {
+      await Promise.all(waits)
     }
   })()
 
@@ -2561,6 +3046,22 @@ function hasNumericMatch(raw: unknown, expected: number): boolean {
   if (raw === undefined || raw === null || raw === '') return false
   const num = Number(raw)
   return Number.isFinite(num) && num === expected
+}
+
+function matchesExplicitFlatTarget(
+  record: Record<string, unknown>,
+  video?: number,
+  season?: number
+): boolean {
+  const rawSeason = record.season ?? record.season_number
+  if (season !== undefined && rawSeason !== undefined && rawSeason !== null && rawSeason !== '') {
+    if (!hasNumericMatch(rawSeason, season)) return false
+  }
+  const rawVideo = record.video ?? record.episode ?? record.number
+  if (video !== undefined && rawVideo !== undefined && rawVideo !== null && rawVideo !== '') {
+    if (!hasNumericMatch(rawVideo, video)) return false
+  }
+  return true
 }
 
 export async function getWatchingProgress(
@@ -2606,6 +3107,9 @@ export async function getWatchingProgress(
     if (Array.isArray(record.videos)) {
       return null
     }
+    if (!matchesExplicitFlatTarget(record, video, season)) {
+      return null
+    }
     const topLevel = normalizeWatchingProgress(record)
     return topLevel || null
   }
@@ -2621,6 +3125,9 @@ export async function getWatchingProgress(
     return (firstVideo ? normalizeWatchingProgress(firstVideo) : undefined) || null
   }
 
+  if (!matchesExplicitFlatTarget(record, video, season)) {
+    return null
+  }
   const topLevel = normalizeWatchingProgress(record)
   return topLevel || null
 }
@@ -2633,33 +3140,55 @@ export interface ToggleWatchedParams {
 }
 
 export async function toggleWatched(params: ToggleWatchedParams): Promise<void> {
+  const generation = getAuthSessionGeneration()
+  const ownerTag = getCurrentAuthOwnerTag()
+  const scope = {
+    itemId: params.id,
+    season: params.season,
+    video: params.video
+  }
+  const resetMaxRev = Math.max(markTimeRevisionCounter, getMaxDurablePendingRevision())
+
   const searchParams = new URLSearchParams()
   searchParams.set('id', params.id.toString())
   if (params.video !== undefined) searchParams.set('video', params.video.toString())
   if (params.season !== undefined) searchParams.set('season', params.season.toString())
   if (params.status !== undefined) searchParams.set('status', params.status.toString())
 
-  // Cancel any queued stale markTime for this target before resetting/toggling status.
-  cancelPendingMarkTimeForTarget({
-    itemId: params.id,
-    season: params.season,
-    video: params.video
+  // Pause active/queued markTime sends while preserving the durable record until server confirms (#30/#31).
+  const suspensionId = suspendPendingMarkTimeForScope(scope, generation, ownerTag)
+  try {
+    const response = await authFetch(
+      `/v1/watching/toggle?${searchParams}`,
+      { allowFailoverRetry: false },
+      20000,
+      false,
+      generation
+    )
+    await assertMutationResponseOk(response, 'Failed to toggle watched status')
+  } finally {
+    releaseScopeSuspension(suspensionId)
+  }
+
+  if (generation !== getAuthSessionGeneration()) {
+    return
+  }
+
+  clearDurablePendingMarkTimeByScope({
+    ...scope,
+    ...(ownerTag ? { ownerTag } : {}),
+    maxRevision: resetMaxRev
   })
 
-  const response = await authFetch(`/v1/watching/toggle?${searchParams}`, { allowFailoverRetry: false })
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to toggle watched status', response.status)
-  }
-  discardResponse(response)
-
-  // Clear local progress snapshot so old progress cannot resurrect after resetting watch status.
-  if (params.video !== undefined) {
-    clearPlaybackProgressForVideo(params.id, params.video, params.season)
-  } else if (params.season !== undefined) {
-    clearPlaybackProgressForSeason(params.id, params.season)
-  } else {
-    clearPlaybackProgressForItem(params.id)
+  // Clear local progress snapshot unless a newer markTime arrived during the reset.
+  if (!hasNewerPendingWriteInScope(scope, ownerTag, resetMaxRev)) {
+    if (params.video !== undefined) {
+      clearPlaybackProgressForVideo(params.id, params.video, params.season)
+    } else if (params.season !== undefined) {
+      clearPlaybackProgressForSeason(params.id, params.season)
+    } else {
+      clearPlaybackProgressForItem(params.id)
+    }
   }
 
   invalidateCache('watching'); invalidateCache('watching_v2')
@@ -3063,21 +3592,41 @@ function findCachedMediaScopeById(mediaId: number): { itemId: number; video?: nu
 }
 
 export async function clearHistoryForItem(itemId: number): Promise<void> {
-  cancelPendingMarkTimeForTarget({ itemId })
-  const response = await authFetch(`/v1/history/clear-for-item`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: itemId }),
-    allowFailoverRetry: false
-  })
-
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to clear history for item', response.status)
+  const generation = getAuthSessionGeneration()
+  const ownerTag = getCurrentAuthOwnerTag()
+  const scope = { itemId }
+  const resetMaxRev = Math.max(markTimeRevisionCounter, getMaxDurablePendingRevision())
+  const suspensionId = suspendPendingMarkTimeForScope(scope, generation, ownerTag)
+  try {
+    const response = await authFetch(
+      `/v1/history/clear-for-item`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: itemId }),
+        allowFailoverRetry: false
+      },
+      20000,
+      false,
+      generation
+    )
+    await assertMutationResponseOk(response, 'Failed to clear history for item')
+  } finally {
+    releaseScopeSuspension(suspensionId)
   }
-  discardResponse(response)
 
-  clearPlaybackProgressForItem(itemId)
+  if (generation !== getAuthSessionGeneration()) {
+    return
+  }
+
+  clearDurablePendingMarkTimeByScope({
+    ...scope,
+    ...(ownerTag ? { ownerTag } : {}),
+    maxRevision: resetMaxRev
+  })
+  if (!hasNewerPendingWriteInScope(scope, ownerTag, resetMaxRev)) {
+    clearPlaybackProgressForItem(itemId)
+  }
   invalidateCache('history')
   invalidateCache('watching')
   invalidateCache('watching_v2')
@@ -3091,24 +3640,44 @@ export async function clearHistoryForSeason(
   seasonId: number,
   target?: { itemId: number; season: number }
 ): Promise<void> {
+  const generation = getAuthSessionGeneration()
+  const ownerTag = getCurrentAuthOwnerTag()
   const scope = target ?? findCachedSeasonScopeById(seasonId)
-  if (scope) {
-    cancelPendingMarkTimeForTarget({ itemId: scope.itemId, season: scope.season })
+  const resetMaxRev = Math.max(markTimeRevisionCounter, getMaxDurablePendingRevision())
+  const suspensionId = scope
+    ? suspendPendingMarkTimeForScope({ itemId: scope.itemId, season: scope.season }, generation, ownerTag)
+    : null
+
+  try {
+    const response = await authFetch(
+      `/v1/history/clear-for-season?id=${encodeURIComponent(String(seasonId))}`,
+      {
+        method: 'POST',
+        allowFailoverRetry: false
+      },
+      20000,
+      false,
+      generation
+    )
+    await assertMutationResponseOk(response, 'Failed to clear history for season')
+  } finally {
+    if (suspensionId !== null) releaseScopeSuspension(suspensionId)
   }
 
-  const response = await authFetch(`/v1/history/clear-for-season?id=${encodeURIComponent(String(seasonId))}`, {
-    method: 'POST',
-    allowFailoverRetry: false
-  })
-
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to clear history for season', response.status)
+  if (generation !== getAuthSessionGeneration()) {
+    return
   }
-  discardResponse(response)
 
   if (scope) {
-    clearPlaybackProgressForSeason(scope.itemId, scope.season)
+    const seasonScope = { itemId: scope.itemId, season: scope.season }
+    clearDurablePendingMarkTimeByScope({
+      ...seasonScope,
+      ...(ownerTag ? { ownerTag } : {}),
+      maxRevision: resetMaxRev
+    })
+    if (!hasNewerPendingWriteInScope(seasonScope, ownerTag, resetMaxRev)) {
+      clearPlaybackProgressForSeason(scope.itemId, scope.season)
+    }
   }
   invalidateCache('history')
   invalidateCache('watching')
@@ -3122,24 +3691,44 @@ export async function clearHistoryForMedia(
   mediaId: number,
   target?: { itemId: number; video?: number; season?: number }
 ): Promise<void> {
+  const generation = getAuthSessionGeneration()
+  const ownerTag = getCurrentAuthOwnerTag()
   const scope = target ?? findCachedMediaScopeById(mediaId)
-  if (scope) {
-    cancelPendingMarkTimeForTarget({ itemId: scope.itemId, season: scope.season, video: scope.video })
+  const resetMaxRev = Math.max(markTimeRevisionCounter, getMaxDurablePendingRevision())
+  const suspensionId = scope
+    ? suspendPendingMarkTimeForScope({ itemId: scope.itemId, season: scope.season, video: scope.video }, generation, ownerTag)
+    : null
+
+  try {
+    const response = await authFetch(
+      `/v1/history/clear-for-media?id=${encodeURIComponent(String(mediaId))}`,
+      {
+        method: 'POST',
+        allowFailoverRetry: false
+      },
+      20000,
+      false,
+      generation
+    )
+    await assertMutationResponseOk(response, 'Failed to clear history for media')
+  } finally {
+    if (suspensionId !== null) releaseScopeSuspension(suspensionId)
   }
 
-  const response = await authFetch(`/v1/history/clear-for-media?id=${encodeURIComponent(String(mediaId))}`, {
-    method: 'POST',
-    allowFailoverRetry: false
-  })
-
-  if (!response.ok) {
-    discardResponse(response)
-    throw new ApiError('Failed to clear history for media', response.status)
+  if (generation !== getAuthSessionGeneration()) {
+    return
   }
-  discardResponse(response)
 
   if (scope) {
-    clearPlaybackProgressForVideo(scope.itemId, scope.video, scope.season)
+    const mediaScope = { itemId: scope.itemId, season: scope.season, video: scope.video }
+    clearDurablePendingMarkTimeByScope({
+      ...mediaScope,
+      ...(ownerTag ? { ownerTag } : {}),
+      maxRevision: resetMaxRev
+    })
+    if (!hasNewerPendingWriteInScope(mediaScope, ownerTag, resetMaxRev)) {
+      clearPlaybackProgressForVideo(scope.itemId, scope.video, scope.season)
+    }
   }
   invalidateCache('history')
   invalidateCache('watching')

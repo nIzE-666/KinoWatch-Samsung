@@ -297,7 +297,7 @@ describe('SeasonsScreen', () => {
       })
 
       await waitFor(() => {
-        expect(kinopub.clearHistoryForSeason).toHaveBeenCalledWith(501)
+        expect(kinopub.clearHistoryForSeason).toHaveBeenCalledWith(501, { itemId: 1, season: 1 })
       })
     })
   })

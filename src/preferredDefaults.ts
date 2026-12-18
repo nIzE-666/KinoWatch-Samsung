@@ -1,5 +1,12 @@
-import { getDeviceInfo, updateDeviceSettings, DeviceSettings, SelectOption, type UpdateSettingsParams } from './api/kinopub'
-import { readStorage, writeStorage, removeStorage } from './storage'
+import {
+  getDeviceInfo,
+  updateDeviceSettings,
+  runWithAuthSessionGeneration,
+  DeviceSettings,
+  SelectOption,
+  type UpdateSettingsParams
+} from './api/kinopub'
+import { readStorage, writeStorage, removeStorage, getAuthSessionGeneration } from './storage'
 import { isTizen, isHevcMain10UnsafeModel } from './platform/tizen'
 import { isUnsafeHevcMain10File } from './platform/media'
 
@@ -11,7 +18,7 @@ const TIZEN_DEFAULTS_KEY = 'kinowatch_tizen_avc_hls_defaults_applied_v2'
 const TIZEN_TU7000_HEVC_GUARD_KEY = 'kinowatch_tizen_tu7000_hevc_guard_v3'
 const TIZEN_HEVC_OVERRIDE_KEY = 'kinowatch_tizen_hevc_user_override'
 const defaultsKey = () => isTizen() ? TIZEN_DEFAULTS_KEY : DEVICE_DEFAULTS_KEY
-let defaultsPending: Promise<void> | null = null
+let defaultsPending: { generation: number; promise: Promise<void> } | null = null
 
 export function hasHevcUserOverride(): boolean {
   return readStorage(TIZEN_HEVC_OVERRIDE_KEY) === '1'
@@ -89,6 +96,7 @@ export function markDeviceDefaultsApplied(): void {
 }
 
 export function clearDeviceDefaultsApplied(): void {
+  defaultsPending = null
   removeStorage(defaultsKey())
   if (isTizen()) {
     removeStorage(LEGACY_TIZEN_DEFAULTS_KEY)
@@ -101,7 +109,19 @@ export function clearDeviceDefaultsApplied(): void {
 export async function applyPreferredDeviceDefaults(force = false): Promise<void> {
   if (!force && hasAppliedDeviceDefaults()) return
 
+  const generation = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+  const isSameSession = () => (
+    typeof getAuthSessionGeneration !== 'function' || getAuthSessionGeneration() === generation
+  )
+  const applySettings = (deviceId: number, patch: UpdateSettingsParams) => (
+    typeof runWithAuthSessionGeneration === 'function'
+      ? runWithAuthSessionGeneration(generation, () => updateDeviceSettings(deviceId, patch))
+      : updateDeviceSettings(deviceId, patch)
+  )
+
   const deviceInfo = await getDeviceInfo()
+  if (!isSameSession()) return
+
   if (isTizen() && !force && readStorage(TIZEN_DEFAULTS_KEY) === '1') {
     // One-time v3 TU7000 HEVC/HDR guard for installs already marked v2=1:
     // disable only HEVC/HDR unless the user explicitly opted in, preserving 4K, server, and streamingType.
@@ -110,7 +130,8 @@ export async function applyPreferredDeviceDefaults(force = false): Promise<void>
       if (deviceInfo.settings.supportHevc === 1) patch.supportHevc = 0
       if (deviceInfo.settings.supportHdr === 1) patch.supportHdr = 0
       if (Object.keys(patch).length > 0) {
-        await updateDeviceSettings(deviceInfo.id, patch)
+        await applySettings(deviceInfo.id, patch)
+        if (!isSameSession()) return
       }
       writeStorage(TIZEN_TU7000_HEVC_GUARD_KEY, '1')
     }
@@ -133,22 +154,34 @@ export async function applyPreferredDeviceDefaults(force = false): Promise<void>
       if (deviceInfo.settings.supportHdr === 1) patch.supportHdr = 0
     }
     if (Object.keys(patch).length > 0) {
-      await updateDeviceSettings(deviceInfo.id, patch)
+      await applySettings(deviceInfo.id, patch)
+      if (!isSameSession()) return
     }
     markDeviceDefaultsApplied()
     return
   }
 
   const preferred = buildPreferredDeviceSettings(deviceInfo.settings)
-  await updateDeviceSettings(deviceInfo.id, preferred)
+  await applySettings(deviceInfo.id, preferred)
+  if (!isSameSession()) return
   if (isTizen()) setHevcUserOverride(false)
   markDeviceDefaultsApplied()
 }
 
 /** Apply preferred device settings once per install after login. */
 export async function applyPreferredDeviceDefaultsOnce(): Promise<void> {
-  if (!defaultsPending) {
-    defaultsPending = applyPreferredDeviceDefaults(false).finally(() => { defaultsPending = null })
+  const generation = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+  if (!defaultsPending || defaultsPending.generation !== generation) {
+    const entry: { generation: number; promise: Promise<void> } = {
+      generation,
+      promise: Promise.resolve()
+    }
+    entry.promise = applyPreferredDeviceDefaults(false).finally(() => {
+      if (defaultsPending === entry) {
+        defaultsPending = null
+      }
+    })
+    defaultsPending = entry
   }
-  await defaultsPending
+  await defaultsPending.promise
 }

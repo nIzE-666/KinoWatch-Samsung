@@ -1,6 +1,7 @@
 import { isTizen } from './platform/tizen'
 
 const STORAGE_KEY = 'kpuppy_tokens'
+const AUTH_OWNER_KEY = 'kpuppy_auth_owner_id'
 const SETTINGS_KEY = 'kpuppy_settings'
 const TRUSTED_API_ORIGIN_KEY = 'kpuppy_trusted_api_origin'
 const RETURN_TO_KEY = 'kpuppy_return_to'
@@ -210,34 +211,35 @@ function evictRecoverableStorageCaches(excludeKey?: string): boolean {
   }
 
   // Trim oldest half of local playback progress entries to reclaim quota without wiping all progress.
-  const rawProgress = readStorage(PLAYBACK_PROGRESS_KEY)
-  if (rawProgress) {
-    try {
-      const parsed = JSON.parse(rawProgress) as LocalPlaybackMap
-      if (parsed && typeof parsed === 'object') {
-        const entries = Object.entries(parsed)
-        if (entries.length > 0) {
-          entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
-          const keepCount = excludeKey === PLAYBACK_PROGRESS_KEY
-            ? Math.floor(entries.length / 2)
-            : Math.min(10, Math.floor(entries.length / 2))
-          if (keepCount <= 0) {
-            removeStorage(PLAYBACK_PROGRESS_KEY)
-          } else {
-            const trimmed: LocalPlaybackMap = {}
-            for (const [k, v] of entries.slice(0, keepCount)) {
-              trimmed[k] = v
-            }
-            if (!writeStorage(PLAYBACK_PROGRESS_KEY, JSON.stringify(trimmed))) {
+  // Skip when the caller itself is writing PLAYBACK_PROGRESS_KEY (writePlaybackProgressMap shrinks it directly).
+  if (excludeKey !== PLAYBACK_PROGRESS_KEY) {
+    const rawProgress = readStorage(PLAYBACK_PROGRESS_KEY)
+    if (rawProgress) {
+      try {
+        const parsed = JSON.parse(rawProgress) as LocalPlaybackMap
+        if (parsed && typeof parsed === 'object') {
+          const entries = Object.entries(parsed)
+          if (entries.length > 0) {
+            entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+            const keepCount = Math.min(10, Math.floor(entries.length / 2))
+            if (keepCount <= 0) {
               removeStorage(PLAYBACK_PROGRESS_KEY)
+            } else {
+              const trimmed: LocalPlaybackMap = {}
+              for (const [k, v] of entries.slice(0, keepCount)) {
+                trimmed[k] = v
+              }
+              if (!writeStorage(PLAYBACK_PROGRESS_KEY, JSON.stringify(trimmed))) {
+                removeStorage(PLAYBACK_PROGRESS_KEY)
+              }
             }
+            evicted = true
           }
-          evicted = true
         }
+      } catch {
+        removeStorage(PLAYBACK_PROGRESS_KEY)
+        evicted = true
       }
-    } catch {
-      removeStorage(PLAYBACK_PROGRESS_KEY)
-      evicted = true
     }
   }
 
@@ -267,6 +269,49 @@ let memoryFallbackTokens: Tokens | null = null
 let fallbackObservedTokensRaw: string | null | undefined = undefined
 let tokenStorageFallbackActive = false
 let authSessionGeneration = 0
+let authOwnerSeq = 0
+let memoryFallbackAuthOwnerId: string | null = null
+let fallbackObservedAuthOwnerRaw: string | null | undefined = undefined
+
+function generateAuthOwnerId(): string {
+  authOwnerSeq += 1
+  return `sess_${Date.now().toString(36)}_${authOwnerSeq}_${Math.random().toString(36).slice(2, 10)}`
+}
+
+function ensureAuthOwnerId(rotate: boolean): string {
+  const stored = readStorage(AUTH_OWNER_KEY)
+  if (!rotate) {
+    if (stored) {
+      memoryFallbackAuthOwnerId = null
+      fallbackObservedAuthOwnerRaw = undefined
+      return stored
+    }
+    if (memoryFallbackAuthOwnerId) {
+      const clearedExternally = fallbackObservedAuthOwnerRaw !== null && stored === null
+      if (!clearedExternally) {
+        return memoryFallbackAuthOwnerId
+      }
+      memoryFallbackAuthOwnerId = null
+      fallbackObservedAuthOwnerRaw = undefined
+    }
+  }
+
+  const nextOwnerId = generateAuthOwnerId()
+  const persisted = writeStorageWithRecovery(AUTH_OWNER_KEY, nextOwnerId, true)
+  if (persisted) {
+    memoryFallbackAuthOwnerId = null
+    fallbackObservedAuthOwnerRaw = undefined
+  } else {
+    memoryFallbackAuthOwnerId = nextOwnerId
+    fallbackObservedAuthOwnerRaw = readStorage(AUTH_OWNER_KEY)
+  }
+  return nextOwnerId
+}
+
+export function getAuthOwnerId(): string {
+  if (!getTokens()) return ''
+  return ensureAuthOwnerId(false)
+}
 
 export function isTokenStorageFallbackActive(): boolean {
   return tokenStorageFallbackActive
@@ -382,6 +427,9 @@ export function saveLocalSettings(settings: Partial<LocalSettings>): boolean {
 export function saveTokens(tokens: Tokens, options?: { newSession?: boolean }): boolean {
   if (options?.newSession) {
     bumpAuthSessionGeneration()
+    ensureAuthOwnerId(true)
+  } else {
+    ensureAuthOwnerId(false)
   }
   const raw = JSON.stringify(tokens)
   const persisted = writeStorageWithRecovery(STORAGE_KEY, raw, true)
@@ -440,11 +488,14 @@ export function getTokens(): Tokens | null {
 export function clearTokens(): void {
   bumpAuthSessionGeneration()
   removeStorage(STORAGE_KEY)
+  removeStorage(AUTH_OWNER_KEY)
   clearAllDurablePendingMarkTimes()
   cachedTokensRaw = null
   cachedTokensValue = null
   memoryFallbackTokens = null
   fallbackObservedTokensRaw = undefined
+  memoryFallbackAuthOwnerId = null
+  fallbackObservedAuthOwnerRaw = undefined
   tokenStorageFallbackActive = false
 }
 
@@ -603,28 +654,60 @@ function saveIndexedPreference(
   payload: string
 ): boolean {
   const prevIndex = readIndex()
-  const existed = prevIndex.includes(itemId)
   const nextIndex = prevIndex.filter(id => id !== itemId)
   nextIndex.push(itemId)
 
-  // Evict oldest entries BEFORE writing the new entry to free quota headroom first.
-  if (nextIndex.length > limit) {
-    const evicted = nextIndex.splice(0, nextIndex.length - limit)
-    for (const oldId of evicted) {
-      removeStorage(`${prefix}${oldId}`)
-    }
-  }
+  const evictedIds = nextIndex.length > limit
+    ? nextIndex.splice(0, nextIndex.length - limit)
+    : []
 
   const itemKey = `${prefix}${itemId}`
-  if (!writeStorageWithRecovery(itemKey, payload)) {
-    return false
+  const prevItemRaw = readStorage(itemKey)
+  const evictedSnapshots: Array<{ key: string; value: string }> = []
+  let removedEvictedEarly = false
+
+  let itemPersisted = writeStorageWithRecovery(itemKey, payload, true)
+  if (!itemPersisted && evictedIds.length > 0) {
+    // Only remove overflow items early when quota headroom is needed to write the new item,
+    // snapshotting them so we can roll back if either item or index write fails.
+    for (const oldId of evictedIds) {
+      const oldKey = `${prefix}${oldId}`
+      const oldRaw = readStorage(oldKey)
+      if (oldRaw !== null) {
+        evictedSnapshots.push({ key: oldKey, value: oldRaw })
+      }
+      removeStorage(oldKey)
+    }
+    removedEvictedEarly = true
+    itemPersisted = writeStorageWithRecovery(itemKey, payload, true)
   }
-  if (!writeStorageWithRecovery(indexKey, JSON.stringify(nextIndex))) {
-    // Roll back newly added key if the index update fails so no orphaned key leaks.
-    if (!existed) {
-      removeStorage(itemKey)
+
+  if (!itemPersisted) {
+    for (const snap of evictedSnapshots) {
+      writeStorage(snap.key, snap.value)
     }
     return false
+  }
+
+  const indexPayload = JSON.stringify(nextIndex)
+  if (!writeStorageWithRecovery(indexKey, indexPayload, true)) {
+    // Roll back item write and restore any evicted entries so no orphaned or lost keys remain.
+    if (prevItemRaw !== null) {
+      writeStorage(itemKey, prevItemRaw)
+    } else {
+      removeStorage(itemKey)
+    }
+    for (const snap of evictedSnapshots) {
+      writeStorage(snap.key, snap.value)
+    }
+    return false
+  }
+
+  // Defer deleting overflow items until both item and index writes are confirmed by read-back.
+  if (!removedEvictedEarly && evictedIds.length > 0) {
+    for (const oldId of evictedIds) {
+      removeStorage(`${prefix}${oldId}`)
+    }
   }
   return true
 }
@@ -670,21 +753,50 @@ function readPlaybackProgressMap(): LocalPlaybackMap {
   }
 }
 
-function writePlaybackProgressMap(map: LocalPlaybackMap): boolean {
+function writePlaybackProgressMap(map: LocalPlaybackMap, priorityKey?: string): boolean {
   const entries = Object.entries(map)
   if (entries.length === 0) {
     removeStorage(PLAYBACK_PROGRESS_KEY)
     return true
   }
-  if (entries.length <= PLAYBACK_PROGRESS_LIMIT) {
-    return writeStorageWithRecovery(PLAYBACK_PROGRESS_KEY, JSON.stringify(map))
+
+  entries.sort((a, b) => {
+    if (priorityKey) {
+      if (a[0] === priorityKey && b[0] !== priorityKey) return -1
+      if (b[0] === priorityKey && a[0] !== priorityKey) return 1
+    }
+    return (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0)
+  })
+
+  const buildPayload = (slice: Array<[string, { time: number; updatedAt: number }]>): string => {
+    const out: LocalPlaybackMap = {}
+    for (const [k, v] of slice) {
+      out[k] = v
+    }
+    return JSON.stringify(out)
   }
-  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-  const trimmed: LocalPlaybackMap = {}
-  for (const [key, value] of entries.slice(0, PLAYBACK_PROGRESS_LIMIT)) {
-    trimmed[key] = value
+
+  const tryPersist = (payload: string): boolean => (
+    writeStorage(PLAYBACK_PROGRESS_KEY, payload) && readStorage(PLAYBACK_PROGRESS_KEY) === payload
+  )
+
+  const capped = entries.slice(0, PLAYBACK_PROGRESS_LIMIT)
+  const initialPayload = buildPayload(capped)
+  if (tryPersist(initialPayload)) return true
+
+  // Reclaim non-progress recoverable caches first, then retry full capped set.
+  evictRecoverableStorageCaches(PLAYBACK_PROGRESS_KEY)
+  if (tryPersist(initialPayload)) return true
+
+  // Still over quota: progressively evict oldest entries while preserving the new priority entry.
+  let keepCount = capped.length
+  while (keepCount > 1) {
+    keepCount = keepCount <= 8 ? keepCount - 1 : Math.max(1, Math.floor(keepCount / 2))
+    const shrunkPayload = buildPayload(capped.slice(0, keepCount))
+    if (tryPersist(shrunkPayload)) return true
   }
-  return writeStorageWithRecovery(PLAYBACK_PROGRESS_KEY, JSON.stringify(trimmed))
+
+  return false
 }
 
 /** Sync snapshot so a power-off still has the last known position. */
@@ -697,8 +809,9 @@ export function saveLocalPlaybackProgress(
   const seconds = Math.floor(time)
   if (itemId <= 0 || seconds <= 0) return false
   const map = readPlaybackProgressMap()
-  map[playbackProgressKey(itemId, video, season)] = { time: seconds, updatedAt: Date.now() }
-  return writePlaybackProgressMap(map)
+  const key = playbackProgressKey(itemId, video, season)
+  map[key] = { time: seconds, updatedAt: Date.now() }
+  return writePlaybackProgressMap(map, key)
 }
 
 export function getLocalPlaybackProgressEntry(
@@ -773,8 +886,31 @@ export interface DurablePendingMarkTime {
   video?: number
   season?: number
   revision: number
+  writeId?: string
   updatedAt: number
   ownerTag: string
+}
+
+export function getMaxDurablePendingRevision(): number {
+  const map = readDurablePendingMarkTimeMap()
+  let maxRev = 0
+  for (const entry of Object.values(map)) {
+    if (entry && typeof entry.revision === 'number' && Number.isFinite(entry.revision) && entry.revision > maxRev) {
+      maxRev = entry.revision
+    }
+  }
+  return maxRev
+}
+
+export function getDurablePendingMarkTime(
+  target: { id: number; video?: number; season?: number },
+  ownerTag?: string
+): DurablePendingMarkTime | null {
+  const map = readDurablePendingMarkTimeMap()
+  const entry = map[playbackProgressKey(target.id, target.video, target.season)]
+  if (!entry || typeof entry.id !== 'number' || typeof entry.time !== 'number') return null
+  if (ownerTag !== undefined && entry.ownerTag !== ownerTag) return null
+  return entry
 }
 
 type DurablePendingMarkTimeMap = Record<string, DurablePendingMarkTime>
@@ -841,14 +977,29 @@ export function hasDurablePendingMarkTime(
 
 export function clearDurablePendingMarkTime(
   target: { id: number; video?: number; season?: number },
-  confirmedRevision?: number
+  confirmed?: number | { revision?: number; writeId?: string; ownerTag?: string }
 ): void {
   const map = readDurablePendingMarkTimeMap()
   const key = playbackProgressKey(target.id, target.video, target.season)
   const existing = map[key]
   if (!existing) return
-  if (confirmedRevision !== undefined && existing.revision > confirmedRevision) {
-    return
+  if (typeof confirmed === 'number') {
+    if (existing.revision > confirmed) {
+      return
+    }
+  } else if (confirmed && typeof confirmed === 'object') {
+    if (confirmed.ownerTag !== undefined && existing.ownerTag !== confirmed.ownerTag) {
+      return
+    }
+    if (confirmed.writeId !== undefined) {
+      if (existing.writeId !== confirmed.writeId) return
+    } else if (existing.writeId !== undefined) {
+      // Confirming a legacy entry without writeId must never delete a newer writeId-tagged record.
+      return
+    }
+    if (confirmed.revision !== undefined && existing.revision !== confirmed.revision) {
+      return
+    }
   }
   delete map[key]
   writeDurablePendingMarkTimeMap(map)
@@ -858,19 +1009,27 @@ export function clearDurablePendingMarkTimeByScope(scope: {
   itemId: number
   season?: number
   video?: number
+  ownerTag?: string
+  maxRevision?: number
 }): void {
   const map = readDurablePendingMarkTimeMap()
   let changed = false
+  const shouldDelete = (entry: DurablePendingMarkTime | undefined): boolean => {
+    if (!entry) return false
+    if (scope.ownerTag !== undefined && entry.ownerTag !== scope.ownerTag) return false
+    if (scope.maxRevision !== undefined && entry.revision > scope.maxRevision) return false
+    return true
+  }
   if (scope.video !== undefined) {
     const key = playbackProgressKey(scope.itemId, scope.video, scope.season)
-    if (key in map) {
+    if (key in map && shouldDelete(map[key])) {
       delete map[key]
       changed = true
     }
   } else if (scope.season !== undefined) {
     const prefix = `${scope.itemId}:${scope.season}:`
     for (const key of Object.keys(map)) {
-      if (key.startsWith(prefix)) {
+      if (key.startsWith(prefix) && shouldDelete(map[key])) {
         delete map[key]
         changed = true
       }
@@ -878,7 +1037,7 @@ export function clearDurablePendingMarkTimeByScope(scope: {
   } else {
     const prefix = `${scope.itemId}:`
     for (const key of Object.keys(map)) {
-      if (key.startsWith(prefix)) {
+      if (key.startsWith(prefix) && shouldDelete(map[key])) {
         delete map[key]
         changed = true
       }

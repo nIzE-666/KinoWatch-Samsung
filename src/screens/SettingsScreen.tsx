@@ -3,6 +3,7 @@ import {
   DEFAULT_API_BASE_URL,
   getActiveApiBaseUrl,
   getDeviceInfo,
+  runWithAuthSessionGeneration,
   setLastGoodApiBase,
   updateDeviceSettings,
   DeviceSettings,
@@ -15,6 +16,7 @@ import {
   type SpeedtestResult
 } from '../api/speedtest'
 import {
+  getAuthSessionGeneration,
   getLocalSettings,
   isTrustedDefaultApiBase,
   normalizeApiBaseUrl,
@@ -129,7 +131,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   const [statusIsError, setStatusIsError] = useState(false)
   const mountedRef = useRef(true)
   const confirmedSettingsRef = useRef<DeviceSettings | null>(null)
-  const settingQueuesRef = useRef<Map<string, Promise<void>>>(new Map())
+  const deviceSettingsQueueRef = useRef<Promise<void>>(Promise.resolve())
   const settingSeqRef = useRef<Map<string, number>>(new Map())
   const activeSavesRef = useRef(0)
 
@@ -182,10 +184,12 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
   }, [])
 
   useEffect(() => {
+    const loadGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
     async function loadSettings() {
       try {
         const deviceInfo = await getDeviceInfo()
         if (!mountedRef.current) return
+        if (typeof getAuthSessionGeneration === 'function' && getAuthSessionGeneration() !== loadGen) return
         setDeviceId(deviceInfo.id)
         confirmedSettingsRef.current = deviceInfo.settings
         setSettings(deviceInfo.settings)
@@ -208,6 +212,10 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
   ): Promise<boolean> => {
     if (!deviceId) return Promise.resolve(false)
+    const capturedGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+    const isSameSession = () => (
+      typeof getAuthSessionGeneration !== 'function' || getAuthSessionGeneration() === capturedGen
+    )
     const seq = (settingSeqRef.current.get(key) || 0) + 1
     settingSeqRef.current.set(key, seq)
     const applyField = (target: DeviceSettings): DeviceSettings => {
@@ -220,14 +228,30 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     activeSavesRef.current += 1
     setSaving(true)
 
-    const prevQueue = settingQueuesRef.current.get(key) || Promise.resolve()
+    const prevQueue = deviceSettingsQueueRef.current
     const run = async (): Promise<boolean> => {
       try {
-        await updateDeviceSettings(deviceId, { [key]: value })
-        if (!mountedRef.current) return true
+        // Verify active session BEFORE dispatching so queued writes from a logged-out
+        // account A never fire with account B's Bearer token (#35/#02).
+        if (!isSameSession()) return false
+        const invoke = () => updateDeviceSettings(deviceId, { [key]: value })
+        await (typeof runWithAuthSessionGeneration === 'function'
+          ? runWithAuthSessionGeneration(capturedGen, invoke)
+          : invoke())
+        if (!isSameSession()) return false
         if (confirmedSettingsRef.current) {
           confirmedSettingsRef.current = applyField(confirmedSettingsRef.current)
         }
+        // Persist TU7000 HEVC user override strictly from the confirmed server HEVC/HDR
+        // pair for this active session, independent of mounted UI and optimistic state (#35/#06).
+        if ((key === 'supportHevc' || key === 'supportHdr') && typeof setHevcUserOverride === 'function') {
+          const confirmedPair = confirmedSettingsRef.current
+          const confirmedEnabled = confirmedPair
+            ? Boolean(confirmedPair.supportHevc || confirmedPair.supportHdr)
+            : Boolean(value)
+          setHevcUserOverride(confirmedEnabled)
+        }
+        if (!mountedRef.current) return true
         if (settingSeqRef.current.get(key) === seq) {
           const confirmed = confirmedSettingsRef.current
           if (confirmed) {
@@ -241,6 +265,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         return true
       } catch (err) {
         if (import.meta.env.DEV) console.error('Failed to save setting:', err)
+        if (!isSameSession()) return false
         if (!mountedRef.current) return false
         if (settingSeqRef.current.get(key) === seq) {
           const confirmed = confirmedSettingsRef.current
@@ -261,7 +286,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
     }
 
     const nextPromise = prevQueue.catch(() => {}).then(run)
-    settingQueuesRef.current.set(key, nextPromise.then(() => undefined))
+    deviceSettingsQueueRef.current = nextPromise.then(() => undefined)
     return nextPromise
   }, [deviceId, t.settingsSaveFailed])
 
@@ -417,17 +442,8 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       return
     }
     const key = hevcConfirmKey
-    const otherKey = key === 'supportHevc' ? 'supportHdr' : 'supportHevc'
-    const otherWasEnabled = Boolean(confirmedSettingsRef.current?.[otherKey] ?? settings[otherKey])
     setHevcConfirmKey(null)
-    if (typeof setHevcUserOverride === 'function') setHevcUserOverride(true)
-    void saveSettingChange(key, 1, {
-      onRollback: () => {
-        if (!otherWasEnabled && typeof setHevcUserOverride === 'function') {
-          setHevcUserOverride(false)
-        }
-      }
-    })
+    void saveSettingChange(key, 1)
   }, [hevcConfirmKey, settings, saveSettingChange])
 
   const openMenuSectionsModal = useCallback(() => {
@@ -598,23 +614,46 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       return
     }
     if (item.type === 'action' && item.id === 'applyRecommended') {
+      const capturedGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
+      const isSameSession = () => (
+        typeof getAuthSessionGeneration !== 'function' || getAuthSessionGeneration() === capturedGen
+      )
+      const clientKeys: Array<keyof DeviceSettings> = [
+        'support4k',
+        'supportHevc',
+        'supportHdr',
+        'supportSsl',
+        'mixedPlaylist',
+        'serverLocation',
+        'streamingType'
+      ]
+      for (const k of clientKeys) {
+        settingSeqRef.current.set(k, (settingSeqRef.current.get(k) || 0) + 1)
+      }
       activeSavesRef.current += 1
       setSaving(true)
       setStatusMessage(null)
       setStatusIsError(false)
-      void (async () => {
+      const prevQueue = deviceSettingsQueueRef.current
+      const runRecommended = async () => {
         try {
-          await applyPreferredDeviceDefaults(true)
+          if (!isSameSession()) return
+          const invoke = () => applyPreferredDeviceDefaults(true)
+          await (typeof runWithAuthSessionGeneration === 'function'
+            ? runWithAuthSessionGeneration(capturedGen, invoke)
+            : invoke())
+          if (!isSameSession()) return
           const deviceInfo = await getDeviceInfo()
+          if (!isSameSession()) return
+          confirmedSettingsRef.current = deviceInfo.settings
           if (!mountedRef.current) return
           setDeviceId(deviceInfo.id)
-          confirmedSettingsRef.current = deviceInfo.settings
           setSettings(deviceInfo.settings)
           setStatusIsError(false)
           setStatusMessage(t.recommendedSettingsApplied)
         } catch (err) {
           if (import.meta.env.DEV) console.error('applyPreferredDeviceDefaults failed:', err)
-          if (mountedRef.current) {
+          if (isSameSession() && mountedRef.current) {
             setStatusIsError(true)
             setStatusMessage(t.settingsSaveFailed)
           }
@@ -624,7 +663,8 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
             setSaving(false)
           }
         }
-      })()
+      }
+      deviceSettingsQueueRef.current = prevQueue.catch(() => {}).then(runRecommended)
       return
     }
     if (item.type === 'toggle' && item.id === 'preferAc3') {
@@ -671,12 +711,6 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
         setHevcConfirmKey(item.key)
         setHevcConfirmFocusIndex(0)
         return
-      }
-      if (newValue === 0 && (item.key === 'supportHevc' || item.key === 'supportHdr')) {
-        const otherKey = item.key === 'supportHevc' ? 'supportHdr' : 'supportHevc'
-        if (!settings[otherKey] && typeof setHevcUserOverride === 'function') {
-          setHevcUserOverride(false)
-        }
       }
       void saveSettingChange(item.key, newValue)
     } else if (item.type === 'select') {

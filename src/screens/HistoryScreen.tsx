@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
-import { getHistory, clearHistoryForItem, clearHistoryForMedia, cancelPendingMarkTimeForTarget, HistoryItem, MovieItem } from '../api/kinopub'
-import { clearPlaybackProgressForVideo, clearPlaybackProgressForItem } from '../storage'
+import { getHistory, clearHistoryForItem, clearHistoryForMedia, HistoryItem, MovieItem } from '../api/kinopub'
 import { MovieCard } from '../components/MovieCard'
 import { VirtualGrid } from '../components/VirtualGrid'
 import { LoadingState } from '../components/LoadingSpinner'
@@ -308,18 +307,12 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
     setActionLoading(true)
     try {
       if (mode === 'media' && target.mediaId && typeof clearHistoryForMedia === 'function') {
-        await clearHistoryForMedia(target.mediaId)
+        await clearHistoryForMedia(target.mediaId, {
+          itemId: target.id,
+          season: target.episodeInfo?.season,
+          video: target.episodeInfo?.episode
+        })
         if (!mountedRef.current) return
-        if (typeof clearPlaybackProgressForVideo === 'function') {
-          clearPlaybackProgressForVideo(target.id, target.episodeInfo?.episode, target.episodeInfo?.season)
-        }
-        if (typeof cancelPendingMarkTimeForTarget === 'function') {
-          cancelPendingMarkTimeForTarget({
-            itemId: target.id,
-            season: target.episodeInfo?.season,
-            video: target.episodeInfo?.episode
-          })
-        }
         setClearTarget(null)
         setClearFocusIndex(0)
 
@@ -385,12 +378,6 @@ export function HistoryScreen({ onSelectItem, onNavigateToMenu, isActive }: Hist
       } else {
         await clearHistoryForItem(target.id)
         if (!mountedRef.current) return
-        if (typeof clearPlaybackProgressForItem === 'function') {
-          clearPlaybackProgressForItem(target.id)
-        }
-        if (typeof cancelPendingMarkTimeForTarget === 'function') {
-          cancelPendingMarkTimeForTarget({ itemId: target.id })
-        }
         setHubItems(prev => prev.filter(i => i.id !== target.id))
         setListItems(prev => prev.filter(i => i.id !== target.id))
         seenIdsRef.current.delete(target.id)

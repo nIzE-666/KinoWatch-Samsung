@@ -214,7 +214,7 @@ describe('HistoryScreen', () => {
       fireEvent.keyDown(document, { keyCode: 39 })
       fireEvent.keyDown(document, { keyCode: 13 })
       await waitFor(() => {
-        expect(kinopub.clearHistoryForMedia).toHaveBeenCalledWith(901)
+        expect(kinopub.clearHistoryForMedia).toHaveBeenCalledWith(901, { itemId: 10, season: 1, video: 2 })
       })
     })
 

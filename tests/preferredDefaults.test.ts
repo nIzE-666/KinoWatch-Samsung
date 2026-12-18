@@ -5,6 +5,7 @@ import type { DeviceSettings } from '../src/api/kinopub'
 vi.mock('../src/api/kinopub', () => ({
   getDeviceInfo: vi.fn(),
   updateDeviceSettings: vi.fn(),
+  runWithAuthSessionGeneration: vi.fn((_gen: number, fn: () => unknown) => fn()),
 }))
 
 import { getDeviceInfo, updateDeviceSettings } from '../src/api/kinopub'

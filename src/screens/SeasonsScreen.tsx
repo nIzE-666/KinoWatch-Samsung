@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'preact/hooks'
-import { getItem, toggleWatched, clearHistoryForSeason, cancelPendingMarkTimeForTarget, ItemDetails } from '../api/kinopub'
+import { getItem, toggleWatched, clearHistoryForSeason, ItemDetails } from '../api/kinopub'
 import { fetchTvMazeSchedule, getUpcomingEpisodesForSeason, type TvMazeEpisode } from '../api/tvmaze'
 import { EpisodeRow } from '../components/EpisodeRow'
 import { EpisodeCard } from '../components/EpisodeCard'
@@ -8,7 +8,7 @@ import { useKeyboardNavigation, useScrollToFocused, useGridLayout, createGridNav
 import { LoadingState } from '../components/LoadingSpinner'
 import { ErrorState } from '../components/ErrorState'
 import { useI18n } from '../i18n'
-import { getLocalSettings, clearPlaybackProgressForVideo, clearPlaybackProgressForSeason } from '../storage'
+import { getLocalSettings } from '../storage'
 import { getContinueAction } from '../utils/episodes'
 import { formatShortIsoDate } from '../utils/formatDate'
 import { formatImdbId } from '../utils/imdb'
@@ -224,14 +224,6 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     applyWatchedToggle(row, col, !wasWatched)
 
     void toggleWatched({ id: item.id, season: currentSeason.number, video: episode.number })
-      .then(() => {
-        if (typeof clearPlaybackProgressForVideo === 'function') {
-          clearPlaybackProgressForVideo(item.id, episode.number, currentSeason.number)
-        }
-        if (typeof cancelPendingMarkTimeForTarget === 'function') {
-          cancelPendingMarkTimeForTarget({ itemId: item.id, season: currentSeason.number, video: episode.number })
-        }
-      })
       .catch(err => {
         applyWatchedToggle(row, col, wasWatched)
         if (import.meta.env.DEV) console.error('Failed to toggle watched:', err)
@@ -261,13 +253,10 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     const targetRow = confirmClearSeasonRow
     setClearingSeason(true)
     try {
-      await clearHistoryForSeason(targetSeason.id)
-      if (item && typeof clearPlaybackProgressForSeason === 'function') {
-        clearPlaybackProgressForSeason(item.id, targetSeason.number)
-      }
-      if (item && typeof cancelPendingMarkTimeForTarget === 'function') {
-        cancelPendingMarkTimeForTarget({ itemId: item.id, season: targetSeason.number })
-      }
+      await clearHistoryForSeason(
+        targetSeason.id,
+        { itemId: item?.id ?? itemId, season: targetSeason.number }
+      )
       setItem(prev => {
         if (!prev || !prev.seasons) return prev
         return {
@@ -296,7 +285,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     } finally {
       setClearingSeason(false)
     }
-  }, [confirmClearSeasonRow, clearingSeason, seasons])
+  }, [confirmClearSeasonRow, clearingSeason, seasons, item, itemId])
 
   const focusedSeason = seasons[focusedRow]
   const focusedEpisode = focusedSeason?.episodes?.[focusedCol]

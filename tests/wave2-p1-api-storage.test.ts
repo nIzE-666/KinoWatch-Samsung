@@ -384,7 +384,7 @@ describe('Wave 2 P1 (#26-#34, #37, #51): API, Cache, Progress, OAuth, Storage & 
       saveLocalPlaybackProgress(500, 240, 1, 2)
       saveLocalPlaybackProgress(600, 300, 1, 1)
 
-      global.fetch = vi.fn().mockResolvedValue(jsonResponse({ status: 200 }))
+      global.fetch = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse({ status: 200 })))
       await toggleWatched({ id: 500, season: 1, video: 2, status: 0 })
 
       expect(getLocalPlaybackProgress(500, 2, 1)).toBe(0)
@@ -406,7 +406,7 @@ describe('Wave 2 P1 (#26-#34, #37, #51): API, Cache, Progress, OAuth, Storage & 
     it('clears local progress and reconciles caches across clearHistoryForMedia, clearHistoryForSeason, clearHistoryForItem', async () => {
       saveLocalPlaybackProgress(700, 90, 2, 1)
       saveLocalPlaybackProgress(700, 150, 3, 1)
-      global.fetch = vi.fn().mockResolvedValue(jsonResponse({ status: 200 }))
+      global.fetch = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse({ status: 200 })))
 
       await clearHistoryForMedia(9001, { itemId: 700, season: 1, video: 2 })
       expect(getLocalPlaybackProgress(700, 2, 1)).toBe(0)

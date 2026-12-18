@@ -22,6 +22,12 @@ export function findVideoByNumber(videos: Video[] | undefined, number: number | 
   return videos.find(video => video.number === number) || pickDefaultVideo(videos)
 }
 
+/** Exact lookup for an explicit user-selected version without silently falling back to another version. */
+export function findExactVideoByNumber(videos: Video[] | undefined, number: number | undefined): Video | undefined {
+  if (!videos || videos.length === 0 || number == null) return undefined
+  return videos.find(video => video.number === number)
+}
+
 export function videoVersionLabel(video: Pick<Video, 'number' | 'title'>, unnamed: string): string {
   const title = (video.title || '').trim()
   return title || `${unnamed} ${video.number}`

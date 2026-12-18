@@ -34,7 +34,59 @@ export interface MergeResumeOptions {
   hasPendingSync?: boolean
 }
 
-/** Prefer the later of Kinopub progress and a local snapshot (power-off safe). */
+const MIN_UNIX_SECONDS = 1_000_000_000 // 2001-09-09; excludes boolean/flag values like updated: 1
+
+/** Normalize Unix seconds, Unix ms, or ISO timestamps to epoch milliseconds. */
+export function normalizeTimestampMs(raw?: number | string | null): number | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < MIN_UNIX_SECONDS) return null
+    return raw < 1e11 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed)
+      if (!Number.isFinite(num) || num < MIN_UNIX_SECONDS) return null
+      return num < 1e11 ? Math.round(num * 1000) : Math.round(num)
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) && parsed >= MIN_UNIX_SECONDS * 1000 ? Math.round(parsed) : null
+  }
+  return null
+}
+
+/**
+ * Unified freshness rule shared by startup resume and durable markTime retry:
+ * - Finished server status always wins.
+ * - When both server and local carry timestamps, the newer timestamp wins
+ *   (so a fresher server rewind beats an older pending local position).
+ * - When timestamps are absent, conservatively prefer server whenever it is
+ *   at or ahead of local, keeping local only when local is strictly ahead.
+ */
+export function shouldPreferServerProgress(
+  server: WatchingInfo | null | undefined,
+  localTime: number,
+  options?: MergeResumeOptions
+): boolean {
+  if (!server) return false
+  if (server.status === WatchingStatus.Watched) return true
+
+  const local = Math.floor(localTime ?? 0)
+  const serverTime = Math.floor(server.time ?? 0)
+  const serverUpdatedMs = normalizeTimestampMs(server.updated)
+  const localUpdatedMs = normalizeTimestampMs(options?.localUpdatedAt)
+
+  if (serverUpdatedMs !== null && localUpdatedMs !== null) {
+    if (serverUpdatedMs > localUpdatedMs) return true
+    if (localUpdatedMs > serverUpdatedMs) return false
+    return serverTime >= local
+  }
+
+  return serverTime >= local
+}
+
+/** Prefer the fresher of Kinopub progress and a local snapshot (power-off safe). */
 export function mergeResumeTime(
   server?: WatchingInfo | null,
   localTime?: number,
@@ -43,20 +95,10 @@ export function mergeResumeTime(
 ): number {
   if (server?.status === WatchingStatus.Watched) return 0
   const serverTime = getResumeTime(server, durationSeconds)
-  // If server carries an explicit update timestamp newer than the local snapshot
-  // and there is no unconfirmed local write pending, trust the newer server state.
-  if (
-    !options?.hasPendingSync &&
-    typeof server?.updated === 'number' &&
-    Number.isFinite(server.updated) &&
-    server.updated > 0 &&
-    typeof options?.localUpdatedAt === 'number' &&
-    Number.isFinite(options.localUpdatedAt) &&
-    server.updated * 1000 > options.localUpdatedAt
-  ) {
+  const local = Math.floor(localTime ?? 0)
+  if (local <= 0) return serverTime
+  if (shouldPreferServerProgress(server, local, options)) {
     return serverTime
   }
-  const local = Math.floor(localTime ?? 0)
-  if (local <= serverTime) return serverTime
   return getResumeTime({ time: local, status: WatchingStatus.Watching }, durationSeconds)
 }

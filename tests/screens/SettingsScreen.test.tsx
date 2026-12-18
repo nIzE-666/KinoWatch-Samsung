@@ -35,7 +35,8 @@ vi.mock('../../src/storage', () => ({
   },
   isTrustedDefaultApiBase: (raw?: string | null) => raw?.trim().replace(/\/+$/, '') === 'https://api.service-kp.com',
   trustCustomApiOrigin: vi.fn(),
-  revokeTrustedCustomApiOrigin: vi.fn()
+  revokeTrustedCustomApiOrigin: vi.fn(),
+  getAuthSessionGeneration: vi.fn(() => 0)
 }))
 
 vi.mock('../../src/preferredDefaults', () => ({
@@ -69,6 +70,7 @@ vi.mock('../../src/api/kinopub', () => ({
     }
   })),
   updateDeviceSettings: vi.fn(() => Promise.resolve()),
+  runWithAuthSessionGeneration: vi.fn((_gen: number, fn: () => unknown) => fn()),
 }))
 
 function renderWithI18n(component: preact.ComponentChild) {
