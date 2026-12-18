@@ -24,6 +24,7 @@ interface MovieCardProps {
   onHoverIndex?: (index: number) => void
   episodeInfo?: EpisodeInfo
   badge?: string
+  isLast?: boolean
 }
 
 /**
@@ -60,7 +61,8 @@ export const MovieCard = memo(function MovieCard({
   onSelectIndex,
   onHoverIndex,
   episodeInfo,
-  badge
+  badge,
+  isLast
 }: MovieCardProps) {
   const { language } = useI18n()
   const title = cardTitleForLanguage(movie.title, language)
@@ -75,6 +77,7 @@ export const MovieCard = memo(function MovieCard({
     <div
       class={`movie-card ${focused ? 'focused' : ''}`}
       data-card-index={index}
+      data-last-card={isLast ? 'true' : undefined}
       role="button"
       aria-label={title}
       aria-current={focused ? 'true' : undefined}

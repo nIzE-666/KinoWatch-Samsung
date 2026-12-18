@@ -54,6 +54,15 @@ let memoryCache: Map<string, TvMazeCacheEntry> | null = null
 let persistTimer = 0
 let persistDirty = false
 let lifecycleBound = false
+const activeTvMazeControllers = new Set<AbortController>()
+
+/** Abort all currently in-flight TVMaze lookups/episode fetches (#80). */
+export function abortActiveTvMazeRequests(): void {
+  for (const controller of Array.from(activeTvMazeControllers)) {
+    try { controller.abort() } catch { /* ignore */ }
+  }
+  activeTvMazeControllers.clear()
+}
 
 function formatCalendarIso(year: number, monthIndex: number, day: number): string {
   return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
@@ -305,7 +314,9 @@ export function clearTvMazeCache(): void {
   }
   persistDirty = false
   memoryCache = null
-  removeStorage(TVMAZE_CACHE_STORAGE_KEY)
+  if (typeof removeStorage === 'function') {
+    removeStorage(TVMAZE_CACHE_STORAGE_KEY)
+  }
 }
 
 function normalizeEpisodes(raw: unknown, nowMs: number = Date.now()): TvMazeEpisode[] {
@@ -369,6 +380,7 @@ export async function fetchTvMazeSchedule(
 
   const timeoutMs = options?.timeoutMs ?? TVMAZE_TIMEOUT_MS
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  if (controller) activeTvMazeControllers.add(controller)
   let onExternalAbort: (() => void) | null = null
   if (controller && externalSignal) {
     onExternalAbort = () => controller.abort()
@@ -432,6 +444,7 @@ export async function fetchTvMazeSchedule(
     return null
   } finally {
     window.clearTimeout(timer)
+    if (controller) activeTvMazeControllers.delete(controller)
     if (externalSignal && onExternalAbort) {
       externalSignal.removeEventListener('abort', onExternalAbort)
     }

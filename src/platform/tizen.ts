@@ -63,8 +63,8 @@ export function initializeTizen(): void {
     'MediaPlay', 'MediaPause', 'MediaPlayPause', 'MediaStop',
     'MediaRewind', 'MediaFastForward', 'MediaTrackPrevious', 'MediaTrackNext',
     'ColorF0Red', 'ColorF1Green', 'ColorF2Yellow', 'ColorF3Blue',
-    'ChannelUp', 'ChannelDown',
-    'Info', '1', '2', '3', '4', '5'
+    'ChannelUp', 'ChannelDown', 'PreviousChannel',
+    'Info', '0', '1', '2', '3', '4', '5'
   ])
   try {
     input.getSupportedKeys().forEach(key => {

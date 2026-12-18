@@ -198,8 +198,21 @@ html.avplay-active {
 
 .samsung-seek-badge-row {
   display: flex;
+  align-items: center;
   justify-content: center;
   min-height: 0;
+}
+
+.samsung-seek-target {
+  display: inline-block;
+  margin-right: 12px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: rgba(20, 20, 20, 0.9);
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  color: #ffffff;
+  font-size: 24px;
+  font-weight: 600;
 }
 
 .samsung-seek-badge {
@@ -211,6 +224,11 @@ html.avplay-active {
   color: #ffffff;
   font-size: 24px;
   font-weight: 600;
+}
+
+.live-prev-channel-item {
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .player-screen.samsung-live-player.live-engine-mse {

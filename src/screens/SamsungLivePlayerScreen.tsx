@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks'
-import { refreshTVChannelUrl, type TVChannel } from '../api/kinopub'
+import { getCachedTVChannels, refreshTVChannelUrl, type TVChannel } from '../api/kinopub'
 import { setScreensaver } from '../platform/tizen'
 import { extractAvplayErrorCode, SamsungAVPlayer } from '../tizen/avplay'
 import { liveStreamCandidates } from '../tizen/streamCandidates'
@@ -29,6 +29,7 @@ export interface SamsungLivePlayerProps {
   channels?: TVChannel[]
   channelIndex?: number
   onSelectChannel?: (channel: TVChannel, index: number) => void
+  onChannelsRefreshed?: (channels: TVChannel[]) => void
   onBack: () => void
 }
 
@@ -129,6 +130,13 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   displayIndexRef.current = displayIndex
   const committedIndexRef = useRef(initialIndex)
   const pendingZapRef = useRef<{ channel: TVChannel; index: number } | null>(null)
+  // Confirmed channel ID pair strictly in memory (never persisted to storage) for instant Previous Channel (#82).
+  const channelHistoryRef = useRef<{ currentId: number | null; previousId: number | null }>({
+    currentId: initialChannel.id ?? null,
+    previousId: null
+  })
+  const [previousChannelId, setPreviousChannelId] = useState<number | null>(null)
+  const refreshedChannelsRef = useRef<Map<number, { channel: TVChannel; replacedUrl?: string }>>(new Map())
 
   const [engine, setEngine] = useState<LiveEngine>(() => pickDefaultEngine(props.url, props.channelId))
   const engineRef = useRef<LiveEngine>(engine)
@@ -565,6 +573,43 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
             setDisplayChannel(updated)
           }
         }
+        let cachedSnapshot: TVChannel[] | null = null
+        try {
+          if (typeof getCachedTVChannels === 'function') {
+            cachedSnapshot = getCachedTVChannels()
+          }
+        } catch {
+          cachedSnapshot = null
+        }
+        if (cachedSnapshot && cachedSnapshot.length > 0) {
+          const currentList = latestProps.current.channels || []
+          const prevUrlById = new Map<number, string | undefined>()
+          for (const entry of currentList) prevUrlById.set(entry.id, entry.url)
+          for (const entry of cachedSnapshot) {
+            if (entry && typeof entry.id === 'number' && entry.url) {
+              refreshedChannelsRef.current.set(entry.id, {
+                channel: entry,
+                replacedUrl: prevUrlById.get(entry.id)
+              })
+            }
+          }
+          latestProps.current.onChannelsRefreshed?.(cachedSnapshot)
+        } else if (freshUrl) {
+          const patched: TVChannel = {
+            id: channel.id,
+            title: channel.title,
+            url: freshUrl,
+            currentTitle: channel.currentTitle
+          }
+          const currentList = latestProps.current.channels || []
+          const existing = currentList.find(entry => entry.id === channel.id)
+          const mergedPatch = existing ? { ...existing, url: freshUrl } : patched
+          refreshedChannelsRef.current.set(channel.id, {
+            channel: mergedPatch,
+            replacedUrl: existing?.url
+          })
+          latestProps.current.onChannelsRefreshed?.([mergedPatch])
+        }
       } catch {
         // Keep current stream URL if refresh fails transiently.
       } finally {
@@ -981,6 +1026,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     }
     committedChannelRef.current = nextChannel
     setDisplayChannel(nextChannel)
+    if (props.channelId !== undefined && props.url) {
+      const history = channelHistoryRef.current
+      if (history.currentId === null) {
+        channelHistoryRef.current = { currentId: props.channelId, previousId: null }
+      } else if (history.currentId !== props.channelId) {
+        const prevId = history.currentId
+        channelHistoryRef.current = { currentId: props.channelId, previousId: prevId }
+        setPreviousChannelId(prevId)
+      }
+    }
     if (currentProps.channelIndex !== undefined) {
       committedIndexRef.current = currentProps.channelIndex
       displayIndexRef.current = currentProps.channelIndex
@@ -1111,7 +1166,22 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     latestProps.current.onBack()
   }, [teardownAll])
 
-  const switchToChannel = useCallback((channel: TVChannel, index: number, debounceMs: number) => {
+  const resolveUpToDateChannel = useCallback((channel: TVChannel): TVChannel => {
+    const refreshed = refreshedChannelsRef.current.get(channel.id)
+    if (!refreshed || !refreshed.channel.url) return channel
+    if (refreshed.replacedUrl === undefined || refreshed.replacedUrl === channel.url) {
+      return {
+        ...channel,
+        url: refreshed.channel.url,
+        title: refreshed.channel.title || channel.title,
+        currentTitle: refreshed.channel.currentTitle !== undefined ? refreshed.channel.currentTitle : channel.currentTitle
+      }
+    }
+    return channel
+  }, [])
+
+  const switchToChannel = useCallback((rawChannel: TVChannel, index: number, debounceMs: number) => {
+    const channel = resolveUpToDateChannel(rawChannel)
     const next: ActiveChannel = {
       id: channel.id,
       title: channel.title,
@@ -1157,6 +1227,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       displayIndexRef.current = index
       setDisplayChannel(next)
       setDisplayIndex(index)
+      if (channel.id !== undefined) {
+        const history = channelHistoryRef.current
+        if (history.currentId === null) {
+          channelHistoryRef.current = { currentId: channel.id, previousId: null }
+        } else if (history.currentId !== channel.id) {
+          const prevId = history.currentId
+          channelHistoryRef.current = { currentId: channel.id, previousId: prevId }
+          setPreviousChannelId(prevId)
+        }
+      }
       if (latestProps.current.onSelectChannel) {
         const sameExternalTarget = latestProps.current.url === channel.url
           && latestProps.current.channelId === channel.id
@@ -1181,7 +1261,18 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       pendingZapRef.current = null
       commit()
     }
-  }, [teardownAll])
+  }, [teardownAll, resolveUpToDateChannel])
+
+  const switchToPreviousChannel = useCallback(() => {
+    const targetId = channelHistoryRef.current.previousId
+    if (targetId === null) return
+    const list = latestProps.current.channels || []
+    const targetIndex = list.findIndex(ch => ch.id === targetId)
+    if (targetIndex < 0) return
+    const target = list[targetIndex]
+    if (!target) return
+    switchToChannel(target, targetIndex, 0)
+  }, [switchToChannel])
 
   const zapChannel = useCallback((delta: 1 | -1) => {
     const list = latestProps.current.channels || []
@@ -1299,12 +1390,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
   }, [])
 
   const overlayVisible = Boolean(visible || error || notice)
-  const toolbarButtonCount = channels.length > 0 ? 3 : 2
+  const previousChannel = previousChannelId !== null && previousChannelId !== displayChannel.id
+    ? (channels.find(ch => ch.id === previousChannelId) || null)
+    : null
+  const toolbarButtonCount = 2 + (channels.length > 0 ? 1 : 0) + (previousChannel ? 1 : 0)
   const toolbarButtons = (overlayVisible || toolbar)
     ? [
         { id: 'refresh', label: `↻ ${t.liveRefresh}`, apply: handleManualRefresh },
         ...(channels.length > 0 ? [{ id: 'channels', label: t.liveChannels, apply: openChannelsList }] : []),
-        { id: 'engine', label: `${t.liveEngine}: ${engine === 'mse' ? 'MSE' : 'AVPlay'}`, apply: handleToggleEngine }
+        { id: 'engine', label: `${t.liveEngine}: ${engine === 'mse' ? 'MSE' : 'AVPlay'}`, apply: handleToggleEngine },
+        ...(previousChannel ? [{ id: 'prev-channel', label: `↩ ${t.livePreviousChannel}: ${previousChannel.title}`, apply: switchToPreviousChannel }] : [])
       ]
     : []
   const safeButtonIndex = Math.min(buttonIndex, Math.max(0, toolbarButtonCount - 1))
@@ -1317,6 +1412,8 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       zapChannel(1)
     } else if (key === KEY_CODES.CHANNEL_DOWN) {
       zapChannel(-1)
+    } else if (key === KEY_CODES.PRE_CH || key === KEY_CODES.ZERO) {
+      switchToPreviousChannel()
     } else if (key === KEY_CODES.STOP) {
       leave()
     } else if (key === KEY_CODES.BACK || key === KEY_CODES.TIZEN_BACK || key === KEY_CODES.BACKSPACE) {
@@ -1331,15 +1428,20 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
     } else if (key === KEY_CODES.PAUSE) {
       handlePause()
     } else if (channelsOpen) {
+      const minPanelIndex = previousChannel ? -1 : 0
       if (key === KEY_CODES.UP) {
         setChannelScrollAnchor(null)
-        setChannelPanelIndex(prev => Math.max(0, prev - 1))
+        setChannelPanelIndex(prev => Math.max(minPanelIndex, prev - 1))
       } else if (key === KEY_CODES.DOWN) {
         setChannelScrollAnchor(null)
         setChannelPanelIndex(prev => Math.min(Math.max(0, channels.length - 1), prev + 1))
       } else if (key === KEY_CODES.ENTER) {
-        const chosen = channels[channelPanelIndex]
-        if (chosen) switchToChannel(chosen, channelPanelIndex, 0)
+        if (channelPanelIndex === -1 && previousChannel) {
+          switchToPreviousChannel()
+        } else {
+          const chosen = channels[channelPanelIndex]
+          if (chosen) switchToChannel(chosen, channelPanelIndex, 0)
+        }
       } else {
         return
       }
@@ -1467,6 +1569,16 @@ export function SamsungLivePlayerScreen(props: SamsungLivePlayerProps) {
       {channelsOpen && channels.length > 0 && (
         <div class="player-panel live-channels-panel">
           <h2 class="player-panel-title">{t.liveChannels}</h2>
+          {previousChannel && (
+            <button
+              type="button"
+              class={`player-panel-item live-prev-channel-item${channelPanelIndex === -1 ? ' selected focused' : ''}`}
+              onClick={switchToPreviousChannel}
+            >
+              <span class="live-channel-num">↩</span>
+              <span class="live-channel-label">{t.livePreviousChannel}: {previousChannel.title}</span>
+            </button>
+          )}
           <div
             class="player-panel-list"
             onScroll={shouldWindowChannels ? (e) => {

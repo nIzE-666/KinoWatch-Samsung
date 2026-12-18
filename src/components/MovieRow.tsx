@@ -43,6 +43,30 @@ export interface HorizontalBand {
   end: number
 }
 
+/**
+ * Compute the exact trailing spacer width needed so the final card of an
+ * overflowing shelf can scroll into the horizontal center focus slot (#71).
+ * Returns 0 when all cards already fit inside the viewport (short shelf).
+ */
+export function computeTrailingCenterSpacer(params: {
+  total: number
+  viewportWidth: number
+  cardStep: number
+  cardGap: number
+  paddingLeft?: number
+}): number {
+  const { total, viewportWidth, cardStep, cardGap, paddingLeft = 0 } = params
+  if (total <= 0 || viewportWidth <= 0 || cardStep <= 0) return 0
+  const cardWidth = Math.max(1, cardStep - cardGap)
+  const cardsSpan = total * cardStep - cardGap
+  const totalTrackWidth = paddingLeft + cardsSpan
+  if (totalTrackWidth <= viewportWidth) return 0
+  const lastCardLeft = paddingLeft + (total - 1) * cardStep
+  const desiredCenterScrollLeft = Math.max(0, lastCardLeft - (viewportWidth - cardWidth) / 2)
+  const naturalMaxScrollLeft = Math.max(0, totalTrackWidth - viewportWidth)
+  return Math.max(0, Math.ceil(desiredCenterScrollLeft - naturalMaxScrollLeft))
+}
+
 export function computeHorizontalBands(
   total: number,
   scrollLeft: number,
@@ -107,12 +131,12 @@ export const MovieRow = memo(function MovieRow({
   onActivateRow
 }: MovieRowProps) {
   const gridRef = useRef<HTMLDivElement>(null)
-  const [scrollMetrics, setScrollMetrics] = useState({ left: 0, width: DEFAULT_VIEWPORT_WIDTH })
+  const [scrollMetrics, setScrollMetrics] = useState({ left: 0, width: DEFAULT_VIEWPORT_WIDTH, paddingLeft: 0 })
   const [cardStep, setCardStep] = useState(DEFAULT_CARD_STEP)
   const [cardGap, setCardGap] = useState(DEFAULT_CARD_GAP)
   const restoredScrollRef = useRef(false)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = gridRef.current
     if (!el) return
 
@@ -121,7 +145,13 @@ export const MovieRow = memo(function MovieRow({
       frame = 0
       const left = el.scrollLeft
       const width = el.clientWidth || DEFAULT_VIEWPORT_WIDTH
-      setScrollMetrics(prev => (prev.left === left && prev.width === width ? prev : { left, width }))
+      const style = window.getComputedStyle(el)
+      const paddingLeft = parseFloat(style.paddingLeft) || 0
+      setScrollMetrics(prev => (
+        prev.left === left && prev.width === width && prev.paddingLeft === paddingLeft
+          ? prev
+          : { left, width, paddingLeft }
+      ))
     }
 
     const onScroll = () => {
@@ -144,7 +174,7 @@ export const MovieRow = memo(function MovieRow({
   useEffect(() => {
     const el = gridRef.current
     if (!el || movies.length === 0) return
-    const first = el.querySelector('.movie-card') as HTMLElement | null
+    const first = (el.querySelector('.movie-card:not([data-last-card="true"])') || el.querySelector('.movie-card')) as HTMLElement | null
     if (!first) return
     const rect = first.getBoundingClientRect()
     if (rect.width <= 0) return
@@ -165,9 +195,10 @@ export const MovieRow = memo(function MovieRow({
     if (focusedIndex === null && rememberedCol > 0 && el.clientWidth > 0) {
       const clampedCol = Math.min(rememberedCol, movies.length - 1)
       const cardWidth = Math.max(1, cardStep - cardGap)
-      const targetLeft = Math.max(0, clampedCol * cardStep - (el.clientWidth - cardWidth) / 2)
+      const paddingLeft = parseFloat(window.getComputedStyle(el).paddingLeft) || 0
+      const targetLeft = Math.max(0, paddingLeft + clampedCol * cardStep - (el.clientWidth - cardWidth) / 2)
       el.scrollLeft = targetLeft
-      setScrollMetrics({ left: el.scrollLeft, width: el.clientWidth })
+      setScrollMetrics({ left: el.scrollLeft, width: el.clientWidth, paddingLeft })
     }
   }, [loading, movies.length, focusedIndex, rememberedCol, cardStep, cardGap])
 
@@ -178,6 +209,7 @@ export const MovieRow = memo(function MovieRow({
     indexAttribute: 'data-card-index',
     direction: 'horizontal',
     itemCount: movies.length,
+    viewportSize: scrollMetrics.width,
     enabled: scrollToFocused
   })
 
@@ -256,6 +288,7 @@ export const MovieRow = memo(function MovieRow({
           onHoverIndex={handleHoverIndex}
           onSelectIndex={handleSelectIndex}
           episodeInfo={movie.episodeInfo}
+          isLast={index === movies.length - 1}
         />
       )
     }
@@ -273,6 +306,24 @@ export const MovieRow = memo(function MovieRow({
         />
       )
     }
+  }
+  const trailingCenterSpacer = computeTrailingCenterSpacer({
+    total: movies.length,
+    viewportWidth: scrollMetrics.width,
+    cardStep,
+    cardGap,
+    paddingLeft: scrollMetrics.paddingLeft
+  })
+  if (trailingCenterSpacer > 0) {
+    children.push(
+      <div
+        key="row-spacer-end"
+        class="row-spacer row-spacer-end"
+        data-row-end-spacer="true"
+        aria-hidden="true"
+        style={{ width: `${trailingCenterSpacer}px`, flexShrink: 0 }}
+      />
+    )
   }
 
   return (

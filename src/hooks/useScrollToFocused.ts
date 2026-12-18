@@ -10,6 +10,8 @@ interface UseScrollToFocusedOptions {
   direction?: 'vertical' | 'horizontal'
   center?: boolean
   itemCount?: number
+  /** Re-align focused item when viewport/container size changes (e.g. SideMenu toggle). */
+  viewportSize?: number
   /** When false, skip auto-scroll (e.g. Magic Remote hover must not edge-cascade). */
   enabled?: boolean
 }
@@ -22,6 +24,7 @@ export function useScrollToFocused({
   direction = 'vertical',
   center = true,
   itemCount,
+  viewportSize,
   enabled = true
 }: UseScrollToFocusedOptions): void {
   useEffect(() => {
@@ -65,5 +68,5 @@ export function useScrollToFocused({
         container.scrollLeft = itemRight - container.clientWidth
       }
     }
-  }, [containerRef, focusedIndex, itemSelector, indexAttribute, direction, center, itemCount, enabled])
+  }, [containerRef, focusedIndex, itemSelector, indexAttribute, direction, center, itemCount, viewportSize, enabled])
 }

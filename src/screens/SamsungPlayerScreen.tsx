@@ -112,6 +112,17 @@ interface FlatEpisodeEntry {
 }
 
 const SEEK_DEBOUNCE_MS = 450
+const SEEK_REPEAT_WINDOW_MS = 450
+const SEEK_STEP_BASE_SEC = 10
+const SEEK_STEP_MEDIUM_SEC = 30
+const SEEK_STEP_FAST_SEC = 60
+
+/** Progressive seek step for rapid/held arrow repeats: 1..4 -> 10s, 5..9 -> 30s, 10+ -> 60s (#83). */
+export function computeAcceleratedSeekStep(streakCount: number): number {
+  if (streakCount >= 10) return SEEK_STEP_FAST_SEC
+  if (streakCount >= 5) return SEEK_STEP_MEDIUM_SEC
+  return SEEK_STEP_BASE_SEC
+}
 const MAX_RECOVERY_ATTEMPTS = 2
 const STABLE_PLAYBACK_TICKS_FOR_RESET = 5
 const BUFFER_THROTTLE_MS = 200
@@ -192,7 +203,11 @@ function formatClockTime(date: Date): string {
 
 function formatSeekDelta(delta: number, secondShort: string): string {
   const sign = delta > 0 ? '+' : '\u2212'
-  return `${sign}${Math.abs(delta)} ${secondShort}`
+  const abs = Math.abs(delta)
+  if (abs >= 60) {
+    return `${sign}${formatTime(abs)}`
+  }
+  return `${sign}${abs} ${secondShort}`
 }
 
 const ISO_LANG_CANON: Record<string, string> = {
@@ -584,6 +599,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const lastDisplayedSecond = useRef(-1)
   const pendingSeek = useRef<number | null>(null)
   const seekOriginRef = useRef<number | null>(null)
+  const seekStreakRef = useRef<{ direction: -1 | 1 | 0; count: number; lastAt: number }>({ direction: 0, count: 0, lastAt: 0 })
   const seekTimer = useRef(0)
   const seekInFlight = useRef(false)
   const commitPendingSeekRef = useRef<() => void>(() => {})
@@ -603,6 +619,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   const evaluateSkipRef = useRef<(seconds: number) => void>(() => {})
 
   const [currentTime, setCurrentTime] = useState(props.startTime || 0)
+  const [enableIntroSkip, setEnableIntroSkip] = useState<boolean>(() => getLocalSettings().enableIntroSkip !== false)
   const [activeSkip, setActiveSkip] = useState<ActiveSkipSegment | null>(null)
   const [duration, setDuration] = useState(0)
   const [seekDelta, setSeekDelta] = useState<number | null>(null)
@@ -714,14 +731,19 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     setVisible(true)
   }, [clearNoticeTimer])
 
+  const resetSeekAcceleration = useCallback(() => {
+    seekStreakRef.current = { direction: 0, count: 0, lastAt: 0 }
+  }, [])
+
   const clearPendingSeek = useCallback(() => {
     window.clearTimeout(seekTimer.current)
     seekTimer.current = 0
     pendingSeek.current = null
     seekOriginRef.current = null
     seekInFlight.current = false
+    resetSeekAcceleration()
     setSeekDelta(null)
-  }, [])
+  }, [resetSeekAcceleration])
 
   const flushWithTarget = useCallback((target?: PlaybackProgressTarget) => {
     const callback = latest.current.onTimeUpdate
@@ -2055,13 +2077,21 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   ])
 
   useEffect(() => {
+    const syncSettings = () => {
+      setEnableIntroSkip(getLocalSettings().enableIntroSkip !== false)
+    }
+    window.addEventListener('kpuppy-settings-changed', syncSettings)
+    return () => window.removeEventListener('kpuppy-settings-changed', syncSettings)
+  }, [])
+
+  useEffect(() => {
     introSegmentsRef.current = null
     handledSkipKeysRef.current = new Set()
     skipRetrySuppressUntilRef.current = new Map()
     clearActiveSkip()
 
     if (props.isLive || !props.imdbId) return
-    if (getLocalSettings().enableIntroSkip === false) return
+    if (!enableIntroSkip) return
 
     const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
     const isMovie = props.season === undefined
@@ -2083,7 +2113,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       cancelled = true
       abort?.abort()
     }
-  }, [props.imdbId, props.season, props.episode, props.url, props.isLive, clearActiveSkip])
+  }, [props.imdbId, props.season, props.episode, props.url, props.isLive, enableIntroSkip, clearActiveSkip])
 
   useEffect(() => {
     if (panel !== 'settings') {
@@ -2128,6 +2158,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
   }, [overlayVisible])
 
   const commitPendingSeek = () => {
+    resetSeekAcceleration()
     if (seekInFlight.current || loading.current) return
     const rawTarget = pendingSeek.current
     if (rawTarget === null) return
@@ -2194,6 +2225,15 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       seekTimer.current = 0
       commitPendingSeek()
     }, SEEK_DEBOUNCE_MS)
+  }
+
+  const seekAccelerated = (direction: -1 | 1) => {
+    const now = Date.now()
+    const streak = seekStreakRef.current
+    const isContinuous = streak.direction === direction && (now - streak.lastAt) <= SEEK_REPEAT_WINDOW_MS
+    const nextCount = isContinuous ? streak.count + 1 : 1
+    seekStreakRef.current = { direction, count: nextCount, lastAt: now }
+    seek(direction * computeAcceleratedSeekStep(nextCount))
   }
 
   const resumeFromPendingOrFailed = () => {
@@ -2971,6 +3011,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
     setChoiceIndex(nextIndex)
     setPanel(target)
     setVisible(true)
+    resetSeekAcceleration()
   }
 
   const handleDeadCdnAction = () => {
@@ -3057,8 +3098,8 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       try { session.current?.pause(); flush() } catch (pauseError) { reportError(pauseError) }
     }
     else if (key === KEY_CODES.STOP) leave()
-    else if (key === KEY_CODES.REWIND) seek(-30)
-    else if (key === KEY_CODES.FAST_FORWARD) seek(30)
+    else if (key === KEY_CODES.REWIND) { resetSeekAcceleration(); seek(-30) }
+    else if (key === KEY_CODES.FAST_FORWARD) { resetSeekAcceleration(); seek(30) }
     else if (panel) {
       if (key === KEY_CODES.UP) {
         setPanelScrollAnchor(null)
@@ -3073,18 +3114,23 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
           activatePanelChoice(activePanelChoices?.[choiceIndex])
         }
       } else return
-    } else if (key === KEY_CODES.UP) { setVisible(true); setToolbar(true); setButtonIndex(0) }
-    else if (key === KEY_CODES.DOWN) { setToolbar(false); setVisible(false) }
+    } else if (key === KEY_CODES.UP) { resetSeekAcceleration(); setVisible(true); setToolbar(true); setButtonIndex(0) }
+    else if (key === KEY_CODES.DOWN) { resetSeekAcceleration(); setToolbar(false); setVisible(false) }
     else if (key === KEY_CODES.LEFT || key === KEY_CODES.RIGHT) {
-      const delta = key === KEY_CODES.LEFT ? -1 : 1
-      if (toolbar) setButtonIndex(Math.max(0, Math.min(buttonCount - 1, safeButtonIndex + delta)))
-      else seek(delta * 10)
+      const delta: -1 | 1 = key === KEY_CODES.LEFT ? -1 : 1
+      if (toolbar) {
+        resetSeekAcceleration()
+        setButtonIndex(Math.max(0, Math.min(buttonCount - 1, safeButtonIndex + delta)))
+      } else {
+        seekAccelerated(delta)
+      }
     } else if (key === KEY_CODES.ENTER) {
+      resetSeekAcceleration()
       if (toolbar) buttons[safeButtonIndex]?.apply()
       else if (deadBannerVisible) handleDeadCdnAction()
       else if (skipPromptVisible && activeSkipRef.current) executeSkipSegment(activeSkipRef.current)
       else toggle()
-    } else if (key === 457) { setVisible(true); setToolbar(true) }
+    } else if (key === 457) { resetSeekAcceleration(); setVisible(true); setToolbar(true) }
     else return
     event.preventDefault()
     event.stopPropagation()
@@ -3092,9 +3138,18 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => keydownRef.current(event)
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.keyCode === KEY_CODES.LEFT || event.keyCode === KEY_CODES.RIGHT) {
+        resetSeekAcceleration()
+      }
+    }
     document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
-  }, [])
+    document.addEventListener('keyup', onKeyUp)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keyup', onKeyUp)
+    }
+  }, [resetSeekAcceleration])
 
   useEffect(() => {
     if (!panel) return
@@ -3266,6 +3321,7 @@ export function SamsungPlayerScreen(props: SamsungPlayerProps) {
       <div class="player-bottom">
         {seekDelta !== null && seekDelta !== 0 && (
           <div class="samsung-seek-badge-row">
+            <span class="samsung-seek-target">{formatTime(currentTime)}</span>
             <span class="samsung-seek-badge">{formatSeekDelta(seekDelta, t.secondShort)}</span>
           </div>
         )}

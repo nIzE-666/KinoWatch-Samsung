@@ -13,6 +13,7 @@ interface EpisodeCardProps {
   onHover?: () => void
   onSelectIndex?: (index: number) => void
   onHoverIndex?: (index: number) => void
+  isLast?: boolean
 }
 
 export const EpisodeCard = memo(function EpisodeCard({
@@ -23,7 +24,8 @@ export const EpisodeCard = memo(function EpisodeCard({
   onSelect,
   onHover,
   onSelectIndex,
-  onHoverIndex
+  onHoverIndex,
+  isLast
 }: EpisodeCardProps) {
   const { t } = useI18n()
   const episodeThumbnail = episode.thumbnail?.trim() || ''
@@ -55,6 +57,7 @@ export const EpisodeCard = memo(function EpisodeCard({
     <div
       class={`episode-card ${focused ? 'focused' : ''} ${isWatched ? 'watched' : ''}`}
       data-card-index={index}
+      data-last-card={isLast ? 'true' : undefined}
       onMouseEnter={handleHover}
       onClick={handleSelect}
     >

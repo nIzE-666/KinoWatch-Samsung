@@ -60,6 +60,15 @@ let memoryCache: Map<string, IntroDbCacheEntry> | null = null
 let persistTimer = 0
 let persistDirty = false
 let lifecycleBound = false
+const activeIntroDbControllers = new Set<AbortController>()
+
+/** Abort all currently in-flight IntroDB segment fetches (#80). */
+export function abortActiveIntroDbRequests(): void {
+  for (const controller of Array.from(activeIntroDbControllers)) {
+    try { controller.abort() } catch { /* ignore */ }
+  }
+  activeIntroDbControllers.clear()
+}
 
 function parseSegmentRange(raw: unknown): IntroDbSegmentRange | null {
   if (!raw || typeof raw !== 'object') return null
@@ -225,7 +234,9 @@ export function clearIntroDbCache(): void {
   }
   persistDirty = false
   memoryCache = null
-  removeStorage(INTRODB_CACHE_STORAGE_KEY)
+  if (typeof removeStorage === 'function') {
+    removeStorage(INTRODB_CACHE_STORAGE_KEY)
+  }
 }
 
 export function buildIntroDbUrl(imdbId: string, isMovie: boolean, season?: number, episode?: number): string {
@@ -260,6 +271,7 @@ export async function fetchIntroDbSegments(params: FetchIntroDbParams): Promise<
 
   const timeoutMs = params.timeoutMs ?? INTRODB_TIMEOUT_MS
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  if (controller) activeIntroDbControllers.add(controller)
   let onExternalAbort: (() => void) | null = null
   if (controller && params.signal) {
     onExternalAbort = () => controller.abort()
@@ -313,6 +325,7 @@ export async function fetchIntroDbSegments(params: FetchIntroDbParams): Promise<
     return null
   } finally {
     window.clearTimeout(timer)
+    if (controller) activeIntroDbControllers.delete(controller)
     if (params.signal && onExternalAbort) {
       params.signal.removeEventListener('abort', onExternalAbort)
     }

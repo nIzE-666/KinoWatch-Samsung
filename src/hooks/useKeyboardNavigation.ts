@@ -26,6 +26,8 @@ export const KEY_CODES = {
   FAST_FORWARD: 417,
   CHANNEL_UP: 427,
   CHANNEL_DOWN: 428,
+  PRE_CH: 10190,
+  ZERO: 48,
 } as const
 
 export interface KeyboardHandlers {

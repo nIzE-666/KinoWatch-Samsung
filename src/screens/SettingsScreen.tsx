@@ -10,6 +10,8 @@ import {
   SelectOption
 } from '../api/kinopub'
 import { invalidateCache } from '../api/cache'
+import { abortActiveIntroDbRequests, clearIntroDbCache } from '../api/introdb'
+import { abortActiveTvMazeRequests, clearTvMazeCache } from '../api/tvmaze'
 import {
   findFastestSpeedtestResult,
   runSpeedtest,
@@ -74,6 +76,7 @@ type SettingType = 'toggle' | 'select' | 'language' | 'action'
 interface SettingItem {
   id: string
   labelKey: keyof typeof import('../i18n/translations').translations.en
+  descriptionKey?: keyof typeof import('../i18n/translations').translations.en
   type: SettingType
   key?: keyof DeviceSettings
   section: 'client' | 'local'
@@ -96,9 +99,10 @@ const ALL_SETTINGS: SettingItem[] = [
   { id: 'showContinueWatching', labelKey: 'showContinueWatching', type: 'toggle', section: 'local' },
   { id: 'hideAnime', labelKey: 'hideAnime', type: 'toggle', section: 'local' },
   { id: 'showActorPortraits', labelKey: 'showActorPortraits', type: 'toggle', section: 'local' },
-  { id: 'enableIntroSkip', labelKey: 'enableIntroSkip', type: 'toggle', section: 'local' },
+  { id: 'enableIntroSkip', labelKey: 'enableIntroSkip', descriptionKey: 'enableIntroSkipDesc', type: 'toggle', section: 'local' },
   { id: 'autoSkipIntro', labelKey: 'autoSkipIntro', type: 'toggle', section: 'local' },
-  { id: 'showEpisodeSchedule', labelKey: 'showEpisodeSchedule', type: 'toggle', section: 'local' },
+  { id: 'showEpisodeSchedule', labelKey: 'showEpisodeSchedule', descriptionKey: 'showEpisodeScheduleDesc', type: 'toggle', section: 'local' },
+  { id: 'disableExternalMetadata', labelKey: 'disableExternalMetadata', descriptionKey: 'disableExternalMetadataDesc', type: 'action', section: 'local' },
   { id: 'pinSideMenu', labelKey: 'pinSideMenu', type: 'toggle', section: 'local' },
   { id: 'menuSections', labelKey: 'menuSections', type: 'action', section: 'local' },
   { id: 'language', labelKey: 'language', type: 'language', section: 'local' },
@@ -888,6 +892,23 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       openMenuSectionsModal()
       return
     }
+    if (item.type === 'action' && item.id === 'disableExternalMetadata') {
+      setEnableIntroSkip(false)
+      setAutoSkipIntro(false)
+      setShowEpisodeSchedule(false)
+      saveLocalSettings({
+        enableIntroSkip: false,
+        autoSkipIntro: false,
+        showEpisodeSchedule: false
+      })
+      abortActiveIntroDbRequests()
+      abortActiveTvMazeRequests()
+      clearIntroDbCache()
+      clearTvMazeCache()
+      setStatusIsError(false)
+      setStatusMessage(t.externalMetadataDisabled)
+      return
+    }
     if (item.type === 'action' && item.id === 'applyRecommended') {
       const capturedGen = typeof getAuthSessionGeneration === 'function' ? getAuthSessionGeneration() : 0
       const isSameSession = () => (
@@ -1002,6 +1023,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       const newValue = !enableIntroSkip
       setEnableIntroSkip(newValue)
       saveLocalSettings({ enableIntroSkip: newValue })
+      if (!newValue) abortActiveIntroDbRequests()
     } else if (item.type === 'toggle' && item.id === 'autoSkipIntro') {
       const newValue = !autoSkipIntro
       setAutoSkipIntro(newValue)
@@ -1010,6 +1032,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       const newValue = !showEpisodeSchedule
       setShowEpisodeSchedule(newValue)
       saveLocalSettings({ showEpisodeSchedule: newValue })
+      if (!newValue) abortActiveTvMazeRequests()
     } else if (item.type === 'toggle' && item.id === 'pinSideMenu') {
       const newValue = !pinSideMenu
       setPinSideMenu(newValue)
@@ -1040,7 +1063,7 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
       setSelectFocusIndex(Math.max(0, selectedIdx))
       setExpandedSelect('language')
     }
-  }, [deviceId, settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied, t.settingsSaveFailed])
+  }, [deviceId, settings, saveSettingChange, preferAc3, showContinueWatching, hideAnime, showActorPortraits, enableIntroSkip, autoSkipIntro, showEpisodeSchedule, pinSideMenu, startSpeedtest, openMirrorModal, openMenuSectionsModal, t.recommendedSettingsApplied, t.settingsSaveFailed, t.externalMetadataDisabled])
 
   const handleActivateItem = useCallback(() => {
     const currentItem = columns[focusedCol]?.[focusedRow]
@@ -1226,7 +1249,12 @@ export function SettingsScreen({ onNavigateToMenu, isActive }: SettingsScreenPro
           activateItem(item)
         }}
       >
-        <span class="settings-item-label">{t[item.labelKey]}</span>
+        <div class="settings-item-text">
+          <span class="settings-item-label">{t[item.labelKey]}</span>
+          {item.descriptionKey && (
+            <span class="settings-item-desc">{t[item.descriptionKey]}</span>
+          )}
+        </div>
         {item.type === 'toggle' && item.id === 'preferAc3' && (
           <div class={`settings-toggle ${preferAc3 ? 'on' : 'off'}`}>
             <div class="settings-toggle-track">

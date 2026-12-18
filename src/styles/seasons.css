@@ -160,7 +160,8 @@
   cursor: pointer;
 }
 
-.episode-card:last-child {
+.episode-card:last-child,
+.episode-card[data-last-card='true'] {
   margin-right: 0;
 }
 

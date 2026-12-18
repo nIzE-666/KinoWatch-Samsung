@@ -748,6 +748,58 @@ export function App() {
     })
   }, [])
 
+  const handleLiveChannelsRefreshed = useCallback((refreshed: TVChannel[]) => {
+    if (!refreshed.length) return
+    const byId = new Map<number, TVChannel>()
+    for (const channel of refreshed) {
+      if (channel && typeof channel.id === 'number') {
+        byId.set(channel.id, channel)
+      }
+    }
+    if (byId.size === 0) return
+    setState(prev => {
+      if (!prev.player || !prev.player.isLive || !prev.player.liveChannels) return prev
+      let changed = false
+      const nextChannels = prev.player.liveChannels.map(existing => {
+        const fresh = byId.get(existing.id)
+        if (!fresh) return existing
+        const nextUrl = fresh.url || existing.url
+        const nextTitle = fresh.title || existing.title
+        const nextCurrentTitle = fresh.currentTitle !== undefined ? fresh.currentTitle : existing.currentTitle
+        const nextLogo = fresh.logo || existing.logo
+        if (
+          nextUrl === existing.url &&
+          nextTitle === existing.title &&
+          nextCurrentTitle === existing.currentTitle &&
+          nextLogo === existing.logo
+        ) {
+          return existing
+        }
+        changed = true
+        return {
+          ...existing,
+          url: nextUrl,
+          title: nextTitle,
+          currentTitle: nextCurrentTitle,
+          logo: nextLogo
+        }
+      })
+      if (!changed) return prev
+      const activeFresh = prev.player.liveChannelId !== undefined
+        ? byId.get(prev.player.liveChannelId)
+        : undefined
+      // Update channel list in place WITHOUT mutating prev.player.url so the active stream does not restart (#82).
+      return {
+        ...prev,
+        player: {
+          ...prev.player,
+          liveChannels: nextChannels,
+          ...(activeFresh?.currentTitle !== undefined ? { liveCurrentTitle: activeFresh.currentTitle } : {})
+        }
+      }
+    })
+  }, [])
+
   const handlePlay = useCallback((
     itemId: number,
     season?: number,
@@ -1301,6 +1353,7 @@ export function App() {
               channels={state.player.liveChannels}
               channelIndex={state.player.liveChannelIndex}
               onSelectChannel={handleSelectLiveChannel}
+              onChannelsRefreshed={handleLiveChannelsRefreshed}
               onBack={handleClosePlayer}
             />
           ) : (

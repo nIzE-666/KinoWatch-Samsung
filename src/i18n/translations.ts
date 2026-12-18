@@ -183,6 +183,7 @@ export interface Translations {
   exitPlayer: string
   liveRefresh: string
   liveChannels: string
+  livePreviousChannel: string
   liveEngine: string
   liveChannelUnavailable: string
   liveSwitchingEngine: string
@@ -345,8 +346,13 @@ export interface Translations {
 
   // Stage 3: IntroDB skip & TVMaze episode schedule
   enableIntroSkip: string
+  enableIntroSkipDesc: string
   autoSkipIntro: string
   showEpisodeSchedule: string
+  showEpisodeScheduleDesc: string
+  disableExternalMetadata: string
+  disableExternalMetadataDesc: string
+  externalMetadataDisabled: string
   skipIntro: string
   skipRecap: string
   skipOutroNext: string
@@ -537,10 +543,11 @@ const en: Translations = {
   exitPlayer: 'Exit Player',
   liveRefresh: 'Refresh stream',
   liveChannels: 'Channels',
+  livePreviousChannel: 'Previous channel',
   liveEngine: 'Engine',
   liveChannelUnavailable: 'Channel stream is unavailable',
   liveSwitchingEngine: 'Switching player engine to {engine}…',
-  liveRemoteHelp: 'CH+/CH− · channels   OK · channel list   ↑ · controls   Back · exit',
+  liveRemoteHelp: 'CH+/CH− · channels   0 · prev   OK · channel list   ↑ · controls   Back · exit',
   liveStalled: 'Live stream stalled. Reconnecting…',
   liveStreamEnded: 'Live stream interrupted. Reconnecting…',
 
@@ -685,8 +692,13 @@ const en: Translations = {
   showActorPortraits: 'Actor portraits',
 
   enableIntroSkip: 'Skip intros (IntroDB)',
+  enableIntroSkipDesc: 'Contacts api.introdb.app with IMDb ID, season, and episode',
   autoSkipIntro: 'Auto-skip intro',
   showEpisodeSchedule: 'Episode schedule (TVMaze)',
+  showEpisodeScheduleDesc: 'Contacts api.tvmaze.com with IMDb ID',
+  disableExternalMetadata: 'Disable external services & clear cache',
+  disableExternalMetadataDesc: 'Turns off TVMaze and IntroDB and clears only their caches',
+  externalMetadataDisabled: 'External services disabled and caches cleared',
   skipIntro: 'Skip intro (OK)',
   skipRecap: 'Skip recap (OK)',
   skipOutroNext: 'Next episode (OK)',
@@ -876,10 +888,11 @@ const ru: Translations = {
   exitPlayer: 'Выйти из плеера',
   liveRefresh: 'Обновить эфир',
   liveChannels: 'Каналы',
+  livePreviousChannel: 'Предыдущий канал',
   liveEngine: 'Движок',
   liveChannelUnavailable: 'Поток канала недоступен',
   liveSwitchingEngine: 'Переключение движка на {engine}…',
-  liveRemoteHelp: 'CH+/CH− · каналы   OK · список   ↑ · управление   Назад · выход',
+  liveRemoteHelp: 'CH+/CH− · каналы   0 · пред.   OK · список   ↑ · управление   Назад · выход',
   liveStalled: 'Эфир завис. Переподключение…',
   liveStreamEnded: 'Трансляция прервалась. Переподключение…',
 
@@ -1024,8 +1037,13 @@ const ru: Translations = {
   showActorPortraits: 'Портреты актёров',
 
   enableIntroSkip: 'Пропуск заставок (IntroDB)',
+  enableIntroSkipDesc: 'Отправляет IMDb ID, сезон и номер серии на api.introdb.app',
   autoSkipIntro: 'Автопропуск заставки',
   showEpisodeSchedule: 'Расписание серий (TVMaze)',
+  showEpisodeScheduleDesc: 'Отправляет IMDb ID на api.tvmaze.com',
+  disableExternalMetadata: 'Отключить внешние сервисы и очистить кэш',
+  disableExternalMetadataDesc: 'Отключает TVMaze и IntroDB и очищает только их кэши',
+  externalMetadataDisabled: 'Внешние сервисы отключены, кэши очищены',
   skipIntro: 'Пропустить заставку (OK)',
   skipRecap: 'Пропустить повтор (OK)',
   skipOutroNext: 'Следующая серия (OK)',
@@ -1215,10 +1233,11 @@ const de: Translations = {
   exitPlayer: 'Player verlassen',
   liveRefresh: 'Stream aktualisieren',
   liveChannels: 'Sender',
+  livePreviousChannel: 'Vorheriger Sender',
   liveEngine: 'Engine',
   liveChannelUnavailable: 'Sender-Stream ist nicht verfügbar',
   liveSwitchingEngine: 'Wechsle Player-Engine zu {engine}…',
-  liveRemoteHelp: 'CH+/CH− · Sender   OK · Senderliste   ↑ · Steuerung   Zurück · Beenden',
+  liveRemoteHelp: 'CH+/CH− · Sender   0 · zurück   OK · Senderliste   ↑ · Steuerung   Zurück · Beenden',
   liveStalled: 'Live-Stream hängt. Verbinde neu…',
   liveStreamEnded: 'Live-Stream unterbrochen. Verbinde neu…',
 
@@ -1363,8 +1382,13 @@ const de: Translations = {
   showActorPortraits: 'Schauspieler-Porträts',
 
   enableIntroSkip: 'Intros überspringen (IntroDB)',
+  enableIntroSkipDesc: 'Sendet IMDb-ID, Staffel und Folge an api.introdb.app',
   autoSkipIntro: 'Intro automatisch überspringen',
   showEpisodeSchedule: 'Folgenplan (TVMaze)',
+  showEpisodeScheduleDesc: 'Sendet IMDb-ID an api.tvmaze.com',
+  disableExternalMetadata: 'Externe Dienste deaktivieren & Cache leeren',
+  disableExternalMetadataDesc: 'Deaktiviert TVMaze und IntroDB und leert nur deren Caches',
+  externalMetadataDisabled: 'Externe Dienste deaktiviert und Caches geleert',
   skipIntro: 'Intro überspringen (OK)',
   skipRecap: 'Rückblick überspringen (OK)',
   skipOutroNext: 'Nächste Folge (OK)',
@@ -1554,10 +1578,11 @@ const uk: Translations = {
   exitPlayer: 'Вийти з плеєра',
   liveRefresh: 'Оновити ефір',
   liveChannels: 'Канали',
+  livePreviousChannel: 'Попередній канал',
   liveEngine: 'Рушій',
   liveChannelUnavailable: 'Потік каналу недоступний',
   liveSwitchingEngine: 'Перемикання рушія на {engine}…',
-  liveRemoteHelp: 'CH+/CH− · канали   OK · список   ↑ · керування   Назад · вихід',
+  liveRemoteHelp: 'CH+/CH− · канали   0 · попер.   OK · список   ↑ · керування   Назад · вихід',
   liveStalled: 'Ефір завис. Перепідключення…',
   liveStreamEnded: 'Трансляцію перервано. Перепідключення…',
 
@@ -1702,8 +1727,13 @@ const uk: Translations = {
   showActorPortraits: 'Портрети акторів',
 
   enableIntroSkip: 'Пропуск заставок (IntroDB)',
+  enableIntroSkipDesc: 'Надсилає IMDb ID, сезон і номер серії на api.introdb.app',
   autoSkipIntro: 'Автопропуск заставки',
   showEpisodeSchedule: 'Розклад серій (TVMaze)',
+  showEpisodeScheduleDesc: 'Надсилає IMDb ID на api.tvmaze.com',
+  disableExternalMetadata: 'Вимкнути зовнішні сервіси й очистити кеш',
+  disableExternalMetadataDesc: 'Вимикає TVMaze та IntroDB й очищає лише їхні кеші',
+  externalMetadataDisabled: 'Зовнішні сервіси вимкнено, кеші очищено',
   skipIntro: 'Пропустити заставку (OK)',
   skipRecap: 'Пропустити повтор (OK)',
   skipOutroNext: 'Наступна серія (OK)',

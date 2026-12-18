@@ -2092,10 +2092,13 @@ export interface SearchParams {
 }
 
 export async function searchItems(params: SearchParams): Promise<ItemsResponse> {
+  const page = typeof params.page === 'number' && Number.isFinite(params.page) && params.page > 0
+    ? Math.floor(params.page)
+    : undefined
   const keyParts: string[] = [`q=${encodeQueryValue(params.q)}`]
   if (params.field) keyParts.push(`field=${encodeQueryValue(params.field)}`)
   if (params.type) keyParts.push(`type=${encodeQueryValue(params.type)}`)
-  if (params.page) keyParts.push(`page=${encodeQueryValue(params.page)}`)
+  if (page && page > 1) keyParts.push(`page=${encodeQueryValue(page)}`)
   if (params.perpage) keyParts.push(`perpage=${encodeQueryValue(params.perpage)}`)
   const cacheKey = `search:${keyParts.join('&')}`
   const cached = getCached<ItemsResponse>(cacheKey)
@@ -2106,7 +2109,7 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
     searchParams.set('q', params.q)
     if (params.field) searchParams.set('field', params.field)
     if (params.type) searchParams.set('type', params.type)
-    if (params.page) searchParams.set('page', params.page.toString())
+    if (page) searchParams.set('page', page.toString())
     if (params.perpage) searchParams.set('perpage', params.perpage.toString())
 
     const { response, data } = await authFetchJson<{
@@ -2120,6 +2123,7 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
       throw new ApiError('Failed to search items', response.status)
     }
 
+    const fallbackPage = page || 1
     const parsed: ItemsResponse = {
       items: (data.items || []).map(mapToMovieItem),
       pagination: data.pagination ? {
@@ -2128,10 +2132,10 @@ export async function searchItems(params: SearchParams): Promise<ItemsResponse> 
         totalItems: data.pagination.total_items,
         perpage: data.pagination.perpage
       } : {
-        current: 1,
-        total: 1,
+        current: fallbackPage,
+        total: fallbackPage,
         totalItems: data.items?.length || 0,
-        perpage: 20
+        perpage: params.perpage || 20
       }
     }
 
@@ -4131,6 +4135,12 @@ export async function refreshTVChannelUrl(channelId: number, signal?: AbortSigna
   const channels = await getTVChannels({ refresh: true, signal })
   const found = channels.find(channel => channel.id === channelId)
   return found?.url || null
+}
+
+/** Return the latest in-memory cached TV channels snapshot (populated by getTVChannels / refreshTVChannelUrl). */
+export function getCachedTVChannels(): TVChannel[] | null {
+  const cached = getCached<TVChannel[]>('tv')
+  return cached ? cached.slice() : null
 }
 
 export interface ItemCommentUser {

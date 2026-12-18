@@ -49,8 +49,14 @@
   flex-shrink: 0;
 }
 
-.movie-grid > .movie-card:last-child {
+.movie-grid > .movie-card:last-child,
+.movie-grid > .movie-card[data-last-card='true'] {
   margin-right: 0;
+}
+
+.row-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
 }
 
 .movie-grid::-webkit-scrollbar {

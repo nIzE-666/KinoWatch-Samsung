@@ -55,6 +55,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
   const [confirmFocusIndex, setConfirmFocusIndex] = useState(0)
   const [clearingSeason, setClearingSeason] = useState(false)
   const [scheduleEpisodes, setScheduleEpisodes] = useState<TvMazeEpisode[]>([])
+  const [showEpisodeSchedule, setShowEpisodeSchedule] = useState<boolean>(() => getLocalSettings().showEpisodeSchedule !== false)
   const [dayTick, setDayTick] = useState(0)
   const [unairedNotice, setUnairedNotice] = useState<string | null>(null)
   const noticeTimerRef = useRef(0)
@@ -115,13 +116,20 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
     }
   }, [itemId, retryToken, t.errorLoading])
 
+  useEffect(() => {
+    const syncSettings = () => {
+      setShowEpisodeSchedule(getLocalSettings().showEpisodeSchedule !== false)
+    }
+    window.addEventListener('kpuppy-settings-changed', syncSettings)
+    return () => window.removeEventListener('kpuppy-settings-changed', syncSettings)
+  }, [])
+
   const loadedItemId = item?.id ?? null
   const loadedImdbId = formatImdbId(item?.imdb)
 
   useEffect(() => {
     setScheduleEpisodes([])
-    if (!loadedItemId || !loadedImdbId) return
-    if (getLocalSettings().showEpisodeSchedule === false) return
+    if (!loadedItemId || !loadedImdbId || !showEpisodeSchedule) return
 
     let cancelled = false
     const abort = typeof AbortController !== 'undefined' ? new AbortController() : null
@@ -135,7 +143,7 @@ export function SeasonsScreen({ itemId, onBack, onPlay, onNavigateToMenu, isActi
       cancelled = true
       abort?.abort()
     }
-  }, [loadedItemId, loadedImdbId])
+  }, [loadedItemId, loadedImdbId, showEpisodeSchedule])
 
   useEffect(() => {
     if (scheduleEpisodes.length === 0) return
