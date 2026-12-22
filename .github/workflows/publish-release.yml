@@ -1,0 +1,150 @@
+name: Publish Samsung release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (e.g. v0.3.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate tag input
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG.Trim()
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') {
+            throw "Invalid release tag format: '$tag'. Expected vX.Y.Z."
+          }
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm.cmd ci
+
+      - name: Lint TypeScript and Preact hooks
+        run: npm.cmd run lint
+
+      - name: Lint CSS for Chrome 69
+        run: npm.cmd run lint:css
+
+      - name: TypeScript typecheck
+        run: npx.cmd tsc --noEmit
+
+      - name: Unit tests
+        run: npm.cmd run test:run
+
+      - name: Production build
+        run: npm.cmd run build
+
+      - name: Verify ES2019 JS & Chrome 69 CSS AST bundle
+        run: npm.cmd run verify:bundle
+
+      - name: Build verified public archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG.Trim()
+          $headSha = (& git rev-parse HEAD).Trim()
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-release.ps1 -SkipBuild -ExpectedTag $tag -ExpectedCommit $headSha
+
+      - name: Upload build and checksum artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: KinoWatch-release-build
+          path: |
+            artifacts/KinoWatch-*-build.zip
+            artifacts/KinoWatch-*-build.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach assets and publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG.Trim()
+          $repo = $env:GITHUB_REPOSITORY
+          $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+          $zipPath = "artifacts/KinoWatch-$ver-build.zip"
+          $shaPath = "$zipPath.sha256"
+
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "Missing release archive: $zipPath" }
+          if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) { throw "Missing checksum file: $shaPath" }
+
+          $shaLine = (Get-Content -LiteralPath $shaPath -Raw).Trim()
+          $shaHex = ($shaLine -split '\s+')[0]
+          if ($shaHex -notmatch '^[0-9a-f]{64}$') { throw "Unexpected SHA-256 file contents: $shaLine" }
+
+          $isPre = ($env:IS_PRERELEASE -eq 'true')
+
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $existingJson = (& gh release view $tag -R $repo --json databaseId,body,isDraft 2>$null | Out-String).Trim()
+          $viewExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevPref
+
+          if ($viewExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingJson)) {
+            $existing = $existingJson | ConvertFrom-Json
+            & gh release upload $tag $zipPath $shaPath -R $repo --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed.' }
+
+            $editArgs = @('release', 'edit', $tag, '-R', $repo, '--draft=false')
+            if ($isPre) {
+              $editArgs += @('--prerelease=true', '--latest=false')
+            } else {
+              $editArgs += @('--prerelease=false', '--latest=true')
+            }
+
+            $pattern = '(?m)(\*\*SHA-256 \(`KinoWatch-[^\r\n`]+-build\.zip`\):\*\*\r?\n`)[0-9a-f]{64}(`)'
+            if ($existing.body -and ($existing.body -match $pattern)) {
+              $updatedBody = [regex]::Replace($existing.body, $pattern, {
+                param($m)
+                $m.Groups[1].Value + $shaHex + $m.Groups[2].Value
+              })
+              $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+              [IO.File]::WriteAllText($notesFile, $updatedBody, (New-Object Text.UTF8Encoding($false)))
+              $editArgs += @('--notes-file', $notesFile)
+            }
+
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed.' }
+          } else {
+            $createArgs = @('release', 'create', $tag, $zipPath, $shaPath, '-R', $repo, '--title', "KinoWatch $ver — Samsung Tizen", '--generate-notes', '--verify-tag')
+            if ($isPre) {
+              $createArgs += '--prerelease'
+            } else {
+              $createArgs += '--latest'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }
+          }
+
+          Write-Output "Published GitHub Release $tag with SHA-256 $shaHex"
