@@ -636,16 +636,17 @@ ${payload}
     })
   })
 
-  describe('Finding #17 (#73): Docs accurately describe unreleased 0.3.0 from-source build and OK vs Play/Pause prompts', () => {
-    it('distinguishes unreleased 0.3.0 source builds from published Releases and separates OK from Play/Pause in README/USAGE', () => {
+  describe('Finding #17 (#73): Docs accurately describe published 0.3.0 release archive and OK vs Play/Pause prompts', () => {
+    it('documents published v0.3.0 release archive alongside from-source build and separates OK from Play/Pause in README/USAGE', () => {
       const readme = readFileSync(resolve(ROOT, 'README.md'), 'utf8')
       const install = readFileSync(resolve(ROOT, 'docs/INSTALL.md'), 'utf8')
       const usage = readFileSync(resolve(ROOT, 'docs/USAGE.md'), 'utf8')
 
-      expect(readme).toContain('ещё не опубликована в Releases')
-      expect(readme).toContain('после публикации `v0.3.0`')
-      expect(install).toContain('После публикации релиза `v0.3.0`')
-      expect(install).toContain('до публикации в Releases')
+      expect(readme).toContain('Текущий выпуск — `v0.3.0`')
+      expect(readme).toContain('KinoWatch-0.3.0-build.zip')
+      expect(readme).not.toContain('ещё не опубликована в Releases')
+      expect(install).toContain('KinoWatch-0.3.0-build.zip')
+      expect(install).not.toContain('до публикации в Releases')
 
       // OK handles IntroDB/CDN prompts; Play / Pause pauses/resumes without triggering prompts
       expect(readme).not.toContain('| OK / Play-Pause |')

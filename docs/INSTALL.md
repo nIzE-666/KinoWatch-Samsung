@@ -19,10 +19,8 @@ Samsung указывает, что для создания сертификат�
 Certificate Extension должна быть версии 2.0.73 или новее.
 [Установка SDK](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/installing-tv-sdk.html).
 
-Для сборки `0.3.0` из исходников (`main`, до публикации релиза `v0.3.0`)
-дополнительно установите Node.js 22+ с npm. Для опубликованного архива из
-Releases (будущего `KinoWatch-0.3.0-build.zip` после публикации или архивного
-`KinoWatch-0.2.2-build.zip`) Node.js не требуется.
+Для сборки из исходников дополнительно установите Node.js 22+ с npm. Для
+готового архива `KinoWatch-0.3.0-build.zip` из Releases Node.js не требуется.
 
 ## 2. Включить Developer Mode на телевизоре
 
@@ -56,13 +54,10 @@ Releases (будущего `KinoWatch-0.3.0-build.zip` после публика
 
 ## 4. Подготовить приложение
 
-### Вариант A: готовая сборка из Releases
+### Вариант A: готовая сборка из Releases (рекомендуется)
 
-После публикации релиза `v0.3.0` на странице
-[Releases](https://github.com/nIzE-666/KinoWatch-Samsung/releases) скачайте
-архив `KinoWatch-0.3.0-build.zip` (до публикации `v0.3.0` на странице доступен
-октябрьский пре-релиз `KinoWatch-0.2.2-build.zip`; для тестирования `0.3.0`
-используйте вариант B ниже) и распакуйте его.
+На странице [Releases](https://github.com/nIzE-666/KinoWatch-Samsung/releases)
+скачайте архив `KinoWatch-0.3.0-build.zip` и распакуйте его.
 Откройте PowerShell в распакованном каталоге, где находятся `dist`, `scripts`
 и `README.md`. Подпишите сборку своим профилем:
 
@@ -75,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-tizen.ps1 -S
 устанавливается на ТВ; скрипт подписывает пакет во временном каталоге, сверяет
 `config.xml` и создаёт `artifacts\KinoWatch.wgt`.
 
-### Вариант B: исходники (`main`, `0.3.0` — до публикации в Releases)
+### Вариант B: исходники (`main`)
 
 Скачайте ZIP [репозитория](https://github.com/nIzE-666/KinoWatch-Samsung)
 через Code → Download ZIP или клонируйте его.
